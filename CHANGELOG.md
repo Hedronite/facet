@@ -6,6 +6,10 @@ separate version axes and do not move with this release.
 
 ## [Unreleased]
 
+### Removed
+
+- `facet ncl` (the one-release shim to `tetractl`) is removed; use `tetractl check|eval|pack|apply`. `facet ncl ...` now exits non-zero with empty stdout, and `facet --help` no longer lists it.
+
 ## [0.9.0] - 2026-11-28
 
 Changes since v0.8.1. `facet-lattice` stays 0.5.9.

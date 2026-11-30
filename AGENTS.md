@@ -8,7 +8,7 @@ the Facet MCP surface uses the same application layer.
 
 - Facet is the OpenCollection API client, the frozen-bundle executor (`facet apply --frozen`), and the Lattice run ledger; it never hosts the Nickel VM.
 - Nickel check, eval, apply, and pack live in Tetra (`tetractl`).
-- `facet ncl` is a deprecated one-release shim that execs `tetractl` (including `export`→`eval`); do not extend it.
+- Facet exposes no Nickel verb; `facet ncl` is gone, so call `tetractl` directly.
 - `crates/facet/tests/no_vm.rs` parses the workspace `Cargo.lock` and fails if Nickel VM crates reappear.
 
 ## Read Only What the Task Needs

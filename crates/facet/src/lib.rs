@@ -12,7 +12,6 @@
 //! - `env` sets and lists machine-store environment values (metadata only on read).
 //! - `request run --expect` / `--dry-run`: the assertion (exit 1) and the preview.
 //! - `mcp` serves the same functions as Model Context Protocol tools over stdio.
-//! - `ncl` (facet binary only) is a one-release shim to `tetractl`.
 //! - `apply --frozen` executes a frozen bundle without the Nickel VM.
 //! - `tui` opens the terminal UI.
 //!
@@ -39,7 +38,6 @@ mod frozen_apply;
 mod frozen_ledger;
 mod history;
 mod mcp;
-pub mod ncl_shim;
 mod pin;
 mod presentation;
 mod replay;
@@ -246,8 +244,7 @@ pub const fn help() -> &'static str {
         "  theme list                          List built-in and discovered theme files\n",
         "  tui [<path>]                        Open the terminal UI\n",
         "  apply --frozen <path|->             Execute a schemaVersion 1 frozen bundle (file or stdin).\n",
-        "                                      --frozen here means execute this bundle, not ncl export --frozen.\n",
-        "  ncl <check|export|apply|pack>       Deprecated one-release shim; execs tetractl (export→eval). Prefer tetractl.\n",
+        "                                      --frozen here means execute this bundle, not tetractl eval --frozen.\n",
         "  mcp                                 Serve the same commands as MCP tools over stdio\n",
         "\n",
         "Options:\n",
@@ -321,8 +318,7 @@ where
         None => true,
         Some(
             "history" | "last" | "pin" | "mcp" | "session" | "replay" | "diff" | "env" | "doctor"
-            | "blob" | "gc" | "theme" | "tui" | "ncl" | "apply" | "-V" | "--version" | "-h"
-            | "--help",
+            | "blob" | "gc" | "theme" | "tui" | "apply" | "-V" | "--version" | "-h" | "--help",
         ) => true,
         Some("request") => args.get(1).map(String::as_str) == Some("run"),
         Some(_) => false,
@@ -376,9 +372,6 @@ where
         "blob" => history::blob(&args[1..]),
         "gc" => history::gc(&args[1..]),
         "theme" => theme::theme(&args[1..]),
-        "ncl" => Err(FacetError::invalid_arguments(
-            "facet ncl is handled by the facet binary entrypoint",
-        )),
         "apply" => apply_cmd(&args[1..], stdin),
         "tui" => Err(FacetError::invalid_arguments(
             "tui is interactive and must be started from the facet binary",
