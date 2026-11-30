@@ -6,9 +6,13 @@ separate version axes and do not move with this release.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-30
+
+Changes since v0.9.0. `facet-lattice` stays 0.5.9.
+
 ### Removed
 
-- `facet ncl` (the one-release shim to `tetractl`) is removed; use `tetractl check|eval|pack|apply`. `facet ncl ...` now exits non-zero with empty stdout, and `facet --help` no longer lists it.
+- `facet ncl` (the one-release shim to `tetractl`) is removed. `tetractl` 0.1.1 or newer is the replacement (`tetractl check|eval|pack|apply`). `facet ncl ...` now exits non-zero with empty stdout, and `facet --help` no longer lists it.
 
 ## [0.9.0] - 2026-11-28
 
@@ -26,7 +30,7 @@ Changes since v0.8.1. `facet-lattice` stays 0.5.9.
 
 ### Added
 
-- `facet apply --frozen <path|->` executes frozen bundles from `tetractl apply` (schemaVersion 1; shipped on `main` during T3 but unreleased until now).
+- `facet apply --frozen <path|->` executes frozen bundles from `tetractl apply` (schemaVersion 1; shipped on `main` earlier but unreleased until now).
 - A `no_vm` lockfile guard that refuses `nickel-lang-core` and `hedron-ncl` in `Cargo.lock`.
 
 ### Security
