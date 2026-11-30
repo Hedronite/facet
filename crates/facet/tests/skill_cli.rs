@@ -127,7 +127,7 @@ fn skill_source_stays_on_the_safe_command_set() {
         "request list",
         "request get",
         "tetractl",
-        "deprecated",
+        "Nickel lives only in Tetra",
         "facet apply --frozen",
         "session start",
         "session end",

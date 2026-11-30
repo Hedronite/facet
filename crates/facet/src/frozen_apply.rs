@@ -1,7 +1,7 @@
 //! Execute a `schemaVersion: 1` frozen apply bundle without Nickel.
 //!
-//! This module must not import the Nickel VM crate, `ncl_shim`, `frozen_ledger`,
-//! `args`, `run`, or `workspace`.
+//! This module must not import the Nickel VM crate, `frozen_ledger`, `args`,
+//! `run`, or `workspace`.
 
 use std::collections::BTreeMap;
 use std::io::Read;

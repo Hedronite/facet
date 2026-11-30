@@ -73,10 +73,9 @@ Reads of `runs.req_body`, `runs.res_body`, `runs.req_headers`, `runs.res_headers
 
 ## Nickel (`tetractl`)
 
-Nickel check, eval, apply, and pack run in Tetra, not through this skill. Use
-`tetractl check`, `tetractl eval`, `tetractl apply`, and `tetractl pack` on `.ncl`
-modules. `facet ncl` is a deprecated one-release shim that execs `tetractl`
-(`export` maps to `eval`); prefer `tetractl` directly.
+Nickel lives only in Tetra. Use `tetractl check`, `tetractl eval`,
+`tetractl apply`, and `tetractl pack` on `.ncl` modules; Facet exposes no
+Nickel verb. `facet apply --frozen` executes a bundle that Tetra froze.
 
 ## Not wrapped, on purpose
 

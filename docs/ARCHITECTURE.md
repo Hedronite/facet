@@ -230,8 +230,8 @@ and every operation that loads a workspace.
 Facet never evaluates Nickel in-process. Tetra's `tetractl` checks, evaluates,
 packs, and freezes bundles; `tetractl apply` emits a schemaVersion 1 frozen bundle.
 `facet apply --frozen` executes that bundle without the VM and may record an
-`ncl:apply` row in Lattice when recording is enabled. `facet ncl` is a deprecated
-one-release shim that delegates to `tetractl`; new Nickel work belongs in Tetra.
+`ncl:apply` row in Lattice when recording is enabled. Facet exposes no Nickel
+verb: Nickel lives only in `tetractl`.
 
 ## Concurrency
 
