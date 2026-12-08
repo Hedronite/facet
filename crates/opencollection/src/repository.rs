@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "repository lookups stay valid inside the same mutation"
+)]
 // Modified by Hedronite on 2026-09-26: reworded the editor description for
 // the retired desktop surface (Apache-2.0 License, Section 4(b)).
 use std::{

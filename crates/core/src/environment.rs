@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "validated parent/name lookups are guaranteed by the resolver invariants"
+)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,

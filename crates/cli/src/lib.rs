@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "command entry points unwrap validated CLI inputs"
+)]
 //! Command-line presentation adapter for Probe.
 
 #![forbid(unsafe_code)]

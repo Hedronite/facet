@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "arena keys come from the same insert/remove transaction"
+)]
 use crate::{
     Collection, CollectionItem, CollectionMetadata, Environment, HttpRequest, ItemMetadata,
     arena::{Arena, ArenaKey},

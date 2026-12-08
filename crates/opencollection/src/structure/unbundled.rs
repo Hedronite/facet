@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "workspace item paths always have a parent"
+)]
 use super::*;
 
 pub(super) fn mutate_unbundled(

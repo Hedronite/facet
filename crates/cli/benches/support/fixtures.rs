@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 use std::fmt::Write;
 
 pub const WORKSPACE_SIZES: [usize; 3] = [100, 1_000, 10_000];

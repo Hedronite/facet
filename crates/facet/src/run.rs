@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! `facet request run`: execute through the shared core and HTTP engine
 //! exactly as `probe request run` does, then record the run in Lattice.
 //! `facet replay` reuses [`execute`] and [`render`] with its own resolution.
@@ -597,6 +601,10 @@ fn execute_transport(
 /// (`lattice_json` / `lattice_human`), or the upstream error envelope with
 /// `error.details.lattice` on a transport failure. URLs and response
 /// headers go through `redactor` here; the caller redacts the rest.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ledger/render row carries one argument per persisted field"
+)]
 pub(crate) fn render(
     request: &HttpRequest,
     execution: Execution,

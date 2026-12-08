@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "serializing a serde_json::Value cannot fail"
+)]
 use std::collections::BTreeSet;
 
 use probe_core::{

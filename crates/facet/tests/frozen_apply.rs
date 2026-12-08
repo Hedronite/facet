@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! Hermetic `facet apply --frozen` tests. HOME + FACET_CONFIG_DIR live in the
 //! sandbox so nothing writes the operator `~/.facet/lattice.db`.
 

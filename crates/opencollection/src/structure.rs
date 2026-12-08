@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "structure indices and parent links are validated by the loading invariants"
+)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,

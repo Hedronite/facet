@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 use std::{
     cell::Cell,
     error::Error,

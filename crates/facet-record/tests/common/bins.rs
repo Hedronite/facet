@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! The shipped `facet` and `probe` binaries for tests that drive them.
 //!
 //! Every test process asks for them, and nextest runs each test in its own

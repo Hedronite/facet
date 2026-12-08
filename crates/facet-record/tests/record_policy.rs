@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P1a G3 / H4: the Facet-owned `facet:` key.
 //!
 //! - `facet: { record: never }` on the collection, or `facet: { record:

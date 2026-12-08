@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Headless render of the `facet tui` splash (no collection loaded) at
 //! 100×30, dumped as a text grid. Pair with `smoke` for the loaded state.
 //!

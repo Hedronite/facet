@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 pub(crate) use std::{
     fs,
     io::{Read, Write},

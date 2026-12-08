@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "repository environment lookups are validated before mutation"
+)]
 use super::*;
 
 pub(super) fn persist_environment_yaml(

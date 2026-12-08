@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! Golden-file JSON contract for every Facet-owned command (Surface 6), plus
 //! the behaviors an agent depends on: recording, the reader rule from the CLI
 //! side, read-only SQL, and a dry-run-by-default gc.

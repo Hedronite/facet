@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! Cargo.lock guard: Facet must not host the Nickel VM or its dependency tree.
 
 use std::fs;

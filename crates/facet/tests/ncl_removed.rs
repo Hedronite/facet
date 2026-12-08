@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! Guard against the removed `facet ncl` shim coming back.
 //!
 //! `facet ncl ...` must take Facet's normal unknown-command path: a non-zero

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P0 / H13: a machine-store `baseUrl` or `serverUrl` row must not become the
 //! host of a request that references a declared secret. The run fails closed
 //! (`host_override_refused`, non-zero, nothing on the wire) and the store

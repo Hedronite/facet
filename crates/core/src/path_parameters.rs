@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "the cursor always sits on a validated placeholder character"
+)]
 use std::ops::Range;
 
 use crate::{HttpRequest, QueryParameter};

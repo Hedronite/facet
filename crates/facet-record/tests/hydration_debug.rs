@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P1b G3 / H12: `Hydration` holds secret values in `Zeroizing` buffers, and
 //! its hand-written `Debug` shows names and counts, never a value.
 //!

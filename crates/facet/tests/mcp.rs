@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! `facet mcp` through the binary: JSON-RPC over stdio, every tool result
 //! the same `schemaVersion: 1` document the CLI prints, errors the same
 //! envelope, and the secret-argument refusal.

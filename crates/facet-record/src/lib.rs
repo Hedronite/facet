@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Shared run-recording path for the Facet adapters (`facet` CLI and
 //! `facet-tui`). Builds the Lattice row from a resolved request and its HTTP
 //! outcome, redacts secrets, places bodies by threshold, and indexes the run

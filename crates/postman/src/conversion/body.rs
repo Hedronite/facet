@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "serializing a serde_json::Value cannot fail"
+)]
 use probe_core::{
     Body, FileReference, FormField, ImportDiagnostic, MultipartPart, MultipartPartKind,
     MultipartValue, RawBody, RawBodyKind, RequestBody,

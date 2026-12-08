@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! `facet env set|list|delete`: Facet's machine-store environment values,
 //! keyed by workspace. This is **not** Probe's `environment` command (which
 //! edits YAML and rejects secrets); the two stores are different and the

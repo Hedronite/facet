@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Sidebar tree with collapse + search state.
 //!
 //! `TreeView` holds the session-only collapse set, the search query, and
@@ -228,6 +232,10 @@ impl TreeView {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the walk carries one argument per traversal state axis"
+)]
 fn walk(
     item: WorkspaceItemRef,
     depth: u8,

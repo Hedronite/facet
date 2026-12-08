@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! Offline checks for the TypeSafe Jev example collection.
 //!
 //! Parses the shipped YAML and dry-runs every selector. No live TypeSafe

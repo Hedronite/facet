@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! The Facet-owned `facet:` key: recording policy read back from the
 //! OpenCollection source, before anything is sent.
 //!

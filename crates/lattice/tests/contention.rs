@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Concurrency fixture: N writers and M readers on one workspace store.
 //! WAL + busy_timeout must let every write land and every read succeed.
 
