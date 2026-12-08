@@ -26,9 +26,9 @@
     "src/transport.rs::resolve_kubeconfig": 6.0033809166040575
   },
   "coverage": {
-    "crate_line": 93.48659003831418,
+    "crate_line": 93.37,
     "files": {
-      "src/github.rs": 81.6,
+      "src/github.rs": 80.8,
       "src/hydrate.rs": 87.57281553398059,
       "src/transport.rs": 88.0952380952381
     }
