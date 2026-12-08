@@ -15,20 +15,20 @@
     "src/machine.rs::MachineStore::environment_with": 6.003887269193392,
     "src/machine.rs::MachineStore::set_environment_with": 10.313402301185416,
     "src/secrets.rs::SecretError::fmt": 10.5,
-    "src/secrets.rs::delete_secret_with": 7.048702776513427,
+    "src/secrets.rs::delete_secret_with": 9.54,
     "src/secrets.rs::get_secret_with": 7.602184797451068,
     "src/store.rs::WorkspaceStore::gc": 14.004986769794424,
     "src/store.rs::WorkspaceStore::history": 11.005512026239067
   },
   "coverage": {
-    "crate_line": 84.53217955651704,
-    "crate_region": 80.67364290385873,
+    "crate_line": 84.48,
+    "crate_region": 80.64,
     "files": {
       "src/blobs.rs": 75.53191489361703,
       "src/database.rs": 82.45614035087719,
       "src/lib.rs": 54.54545454545455,
       "src/machine.rs": 88.76080691642652,
-      "src/secrets.rs": 68.75
+      "src/secrets.rs": 68.3
     }
   },
   "lints": {

@@ -54,7 +54,7 @@
     "src/ui.rs::render_env_overlay": 23.38570515244426,
     "src/ui.rs::render_footer": 28.914419011517715,
     "src/ui.rs::render_history_grid": 27.992610460728223,
-    "src/ui.rs::render_open_picker": 13.091381195335275,
+    "src/ui.rs::render_open_picker": 14.25,
     "src/ui.rs::render_response_pane": 8.406442107402327,
     "src/ui.rs::render_section_editor": 18.365953573054167,
     "src/ui.rs::render_section_tabs": 15.081997084548105,
@@ -64,12 +64,12 @@
   },
   "coverage": {
     "files": {
-      "src/app.rs": 81.93347690835128,
+      "src/app.rs": 81.86,
       "src/main.rs": 0.0,
       "src/theme.rs": 72.91280148423006,
       "src/theme_file.rs": 86.65749656121045,
       "src/tree.rs": 88.31168831168831,
-      "src/ui.rs": 80.90452261306532
+      "src/ui.rs": 80.72
     }
   },
   "lints": {
