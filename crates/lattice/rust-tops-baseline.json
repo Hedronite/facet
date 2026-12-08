@@ -1,0 +1,72 @@
+{
+  "version": 2,
+  "crate": "facet-lattice",
+  "functions": {
+    "src/blobs.rs::place": 7.089962515618493,
+    "src/blobs.rs::place_hashed": 8.999416909620994,
+    "src/config.rs::ConfigError::fmt": 11.442524417731027,
+    "src/config.rs::LatticeConfig::apply_source": 6.0045,
+    "src/database.rs::authorize_sql": 7.014518518518519,
+    "src/database.rs::verify_engine": 34.48156577150661,
+    "src/lib.rs::LatticeError::fmt": 19.125,
+    "src/lib.rs::LatticeError::is_query_error": 8.323,
+    "src/lib.rs::LatticeError::source": 56.0,
+    "src/machine.rs::MachineStore::delete_environment_with": 7.017857142857143,
+    "src/machine.rs::MachineStore::environment_with": 6.003887269193392,
+    "src/machine.rs::MachineStore::set_environment_with": 10.313402301185416,
+    "src/secrets.rs::SecretError::fmt": 10.5,
+    "src/secrets.rs::delete_secret_with": 7.048702776513427,
+    "src/secrets.rs::get_secret_with": 7.602184797451068,
+    "src/store.rs::WorkspaceStore::gc": 14.004986769794424,
+    "src/store.rs::WorkspaceStore::history": 11.005512026239067
+  },
+  "coverage": {
+    "crate_line": 84.53217955651704,
+    "crate_region": 80.67364290385873,
+    "files": {
+      "src/blobs.rs": 75.53191489361703,
+      "src/database.rs": 82.45614035087719,
+      "src/lib.rs": 54.54545454545455,
+      "src/machine.rs": 88.76080691642652,
+      "src/secrets.rs": 68.75
+    }
+  },
+  "lints": {
+    "src/blobs.rs::clippy::exhaustive_enums": 2,
+    "src/blobs.rs::clippy::indexing_slicing": 2,
+    "src/blobs.rs::clippy::let_underscore_must_use": 2,
+    "src/blobs.rs::clippy::too_many_lines": 2,
+    "src/config.rs::clippy::exhaustive_enums": 6,
+    "src/config.rs::clippy::missing_errors_doc": 10,
+    "src/config.rs::unreachable_pub": 4,
+    "src/database.rs::clippy::fn_params_excessive_bools": 4,
+    "src/database.rs::clippy::let_underscore_must_use": 2,
+    "src/database.rs::clippy::too_many_lines": 4,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/machine.rs::clippy::fn_params_excessive_bools": 4,
+    "src/machine.rs::clippy::let_underscore_must_use": 6,
+    "src/machine.rs::clippy::missing_errors_doc": 48,
+    "src/secrets.rs::clippy::exhaustive_enums": 4,
+    "src/secrets.rs::clippy::let_underscore_must_use": 1,
+    "src/secrets.rs::clippy::missing_errors_doc": 14,
+    "src/store.rs::clippy::fn_params_excessive_bools": 2,
+    "src/store.rs::clippy::missing_errors_doc": 24,
+    "src/store.rs::clippy::too_many_lines": 6,
+    "src/ulid.rs::clippy::indexing_slicing": 4,
+    "tests/contention.rs::clippy::too_many_lines": 1,
+    "tests/duckdb.rs::clippy::unwrap_used": 2,
+    "tests/store.rs::clippy::indexing_slicing": 36,
+    "tests/store.rs::clippy::panic": 3,
+    "tests/store.rs::clippy::redundant_clone": 6,
+    "tests/store.rs::clippy::too_many_lines": 6,
+    "tests/store.rs::clippy::unwrap_used": 1
+  },
+  "suppressions": {
+    "src/machine.rs::expect(clippy::too_many_arguments)": 1,
+    "src/secrets.rs::expect(clippy::expect_used)": 1,
+    "src/ulid.rs::expect(clippy::expect_used)": 1,
+    "tests/contention.rs::expect(clippy::expect_used)": 1,
+    "tests/duckdb.rs::expect(clippy::expect_used)": 1,
+    "tests/store.rs::expect(clippy::expect_used)": 1
+  }
+}

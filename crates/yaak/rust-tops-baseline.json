@@ -1,0 +1,51 @@
+{
+  "version": 2,
+  "crate": "probe-yaak",
+  "functions": {
+    "src/adapter/convert/diagnostics.rs::convert_templates": 10.876751714677642,
+    "src/adapter/convert/mod.rs::convert_environments": 7.951847251904316,
+    "src/adapter/convert/mod.rs::validate_folder_graph": 9.81874716206345,
+    "src/adapter/convert/request.rs::convert_body": 63.019241288817625,
+    "src/adapter/convert/request.rs::effective_authentication": 27.80154756486117,
+    "src/adapter/convert/request.rs::json_auth_value": 14.951915852742296,
+    "src/adapter/mod.rs::YaakImportError::diagnostics": 12.0,
+    "src/adapter/mod.rs::YaakImportError::fmt": 42.0,
+    "src/adapter/mod.rs::YaakImportError::source": 12.0,
+    "src/adapter/source.rs::inspect_sync_directory": 15.596526172052798,
+    "src/adapter/source.rs::migrate_resources": 16.726273148148145,
+    "src/tests.rs::totality_case": 132.0
+  },
+  "coverage": {
+    "crate_line": 68.45878136200717,
+    "crate_region": 67.84073506891271,
+    "files": {
+      "src/adapter/convert/diagnostics.rs": 56.0,
+      "src/adapter/convert/mod.rs": 83.33333333333333,
+      "src/adapter/convert/request.rs": 60.09732360097323,
+      "src/adapter/mod.rs": 66.66666666666667,
+      "src/adapter/source.rs": 68.61702127659575
+    }
+  },
+  "lints": {
+    "src/adapter/convert/diagnostics.rs::clippy::too_many_lines": 2,
+    "src/adapter/convert/diagnostics.rs::clippy::wildcard_imports": 1,
+    "src/adapter/convert/mod.rs::clippy::fn_params_excessive_bools": 2,
+    "src/adapter/convert/mod.rs::clippy::too_many_lines": 6,
+    "src/adapter/convert/mod.rs::clippy::wildcard_imports": 1,
+    "src/adapter/convert/request.rs::clippy::cast_sign_loss": 2,
+    "src/adapter/convert/request.rs::clippy::too_many_lines": 8,
+    "src/adapter/convert/request.rs::clippy::wildcard_imports": 1,
+    "src/adapter/mod.rs::clippy::exhaustive_enums": 4,
+    "src/adapter/mod.rs::clippy::fn_params_excessive_bools": 2,
+    "src/adapter/mod.rs::clippy::missing_errors_doc": 4,
+    "src/adapter/mod.rs::missing_docs": 6,
+    "src/adapter/source.rs::clippy::too_many_lines": 2,
+    "src/adapter/source.rs::clippy::wildcard_imports": 1,
+    "src/tests.rs::clippy::cast_possible_truncation": 1,
+    "src/tests.rs::clippy::indexing_slicing": 7,
+    "src/tests.rs::clippy::panic": 3
+  },
+  "suppressions": {
+    "src/adapter/convert/request.rs::expect(clippy::expect_used)": 1
+  }
+}

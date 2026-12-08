@@ -1,0 +1,60 @@
+{
+  "version": 2,
+  "crate": "probe-http",
+  "functions": {
+    "src/cache.rs::ResponseCache::ensure_session": 6.00801402454295,
+    "src/cache.rs::ResponseCache::reserve": 7.077037242003849,
+    "src/cache.rs::recover_orphaned_sessions": 6.007327498473438,
+    "src/cluster_tls.rs::ClusterTls::from_pem": 9.00460855712335,
+    "src/engine.rs::build_client": 6.00091593730918,
+    "src/error.rs::HttpError::fmt": 105.20916526952192,
+    "src/request.rs::apply_body": 9.11111111111111,
+    "src/request.rs::apply_multipart_part": 7.333333333333336,
+    "src/request.rs::selected_body": 14.41786694101509,
+    "src/request.rs::strip_json_comments": 22.233515013079433,
+    "src/request.rs::supported_method": 6.013119533527696,
+    "src/response.rs::collect_bounded": 21.69384288272783
+  },
+  "coverage": {
+    "crate_line": 82.35908141962422,
+    "crate_region": 78.24858757062147,
+    "files": {
+      "src/cache.rs": 88.55421686746988,
+      "src/error.rs": 38.70967741935484,
+      "src/request.rs": 80.6896551724138,
+      "src/response.rs": 75.84541062801932
+    }
+  },
+  "lints": {
+    "src/cache.rs::clippy::let_underscore_must_use": 8,
+    "src/cache.rs::clippy::missing_errors_doc": 2,
+    "src/cache.rs::clippy::too_many_lines": 2,
+    "src/cluster_tls.rs::clippy::missing_errors_doc": 2,
+    "src/engine.rs::clippy::fn_params_excessive_bools": 8,
+    "src/engine.rs::clippy::missing_errors_doc": 16,
+    "src/engine.rs::clippy::too_many_lines": 2,
+    "src/error.rs::clippy::exhaustive_enums": 2,
+    "src/request.rs::clippy::fn_params_excessive_bools": 4,
+    "src/request.rs::clippy::needless_pass_by_value": 2,
+    "src/request.rs::clippy::too_many_lines": 4,
+    "src/response.rs::clippy::indexing_slicing": 4,
+    "src/response.rs::clippy::let_underscore_must_use": 2,
+    "src/response.rs::clippy::needless_pass_by_value": 6,
+    "src/response.rs::clippy::too_many_lines": 2,
+    "tests/cluster_tls.rs::clippy::clone_on_ref_ptr": 1,
+    "tests/cluster_tls.rs::clippy::indexing_slicing": 6,
+    "tests/cluster_tls.rs::clippy::too_many_lines": 2,
+    "tests/cluster_tls.rs::clippy::unwrap_used": 13,
+    "tests/cluster_tls.rs::missing_docs": 1,
+    "tests/execution.rs::clippy::indexing_slicing": 1,
+    "tests/execution.rs::clippy::too_many_lines": 5,
+    "tests/execution.rs::missing_docs": 1,
+    "tests/execution/response.rs::clippy::indexing_slicing": 3,
+    "tests/execution/response.rs::clippy::too_many_lines": 2,
+    "tests/execution/support.rs::clippy::indexing_slicing": 5,
+    "tests/execution/support.rs::clippy::unwrap_used": 3
+  },
+  "suppressions": {
+    "tests/execution/response.rs::expect(clippy::expect_used)": 1
+  }
+}
