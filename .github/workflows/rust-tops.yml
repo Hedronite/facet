@@ -82,6 +82,11 @@ jobs:
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore the cargo target marker
+        run: |
+          target="${CARGO_TARGET_DIR:-target}"
+          mkdir -p "$target"
+          printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$target/CACHEDIR.TAG"
       - name: Install native Linux build dependencies
         run: |
           sudo apt-get update
@@ -167,6 +172,11 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore the cargo target marker
+        run: |
+          target="${CARGO_TARGET_DIR:-target}"
+          mkdir -p "$target"
+          printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$target/CACHEDIR.TAG"
       - name: Install native Linux build dependencies
         run: |
           sudo apt-get update
@@ -185,7 +195,7 @@ jobs:
           fallback: none
       - run: |
           mkdir -p target/coverage
-          cargo llvm-cov nextest --workspace --all-features \
+          cargo llvm-cov nextest --workspace --all-features --profile ci \
             --lcov --output-path target/coverage/lcov.info
           test -s target/coverage/lcov.info
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -247,6 +257,11 @@ jobs:
           toolchain: ${{ steps.toolchain.outputs.channel }}
           components: clippy, rustfmt, llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Restore the cargo target marker
+        run: |
+          target="${CARGO_TARGET_DIR:-target}"
+          mkdir -p "$target"
+          printf 'Signature: 8a477f597d28d172789f06886806bc55\n' > "$target/CACHEDIR.TAG"
       - name: Install native Linux build dependencies
         run: |
           sudo apt-get update
