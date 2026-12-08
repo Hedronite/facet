@@ -1,0 +1,31 @@
+# Pin CLI versions used to evaluate gates. Copy to repo root as rust-tops.lock.
+# Bump deliberately; a silent tool upgrade is a methodology change.
+
+[tools]
+rustc = "1.95.0"
+clippy = "1.95.0"
+rustfmt = "1.95.0"
+# cargo-nextest 0.9.145 is the release taiki-e/install-action can fetch.
+# nextest-runner 0.124.0 shipped the same day (2026-09-16) and is not a
+# cargo-nextest version. The old lock line named the runner.
+cargo-nextest = "0.9.145"
+cargo-llvm-cov = "0.9.1"
+cargo-mutants = "27.1.0"
+cargo-crap = "0.9.0"
+cargo-deny = "0.18.9"
+cargo-fuzz = "0.12"
+proptest = "1"
+kani-verifier = "0.68.0"
+criterion = "0.8"
+# callgrind runner: track the crate you actually install (gungraun-runner or iai-callgrind-runner)
+callgrind-runner = "gungraun-runner"
+# Nushell runs the skill scripts; the version CI already uses.
+nushell = "0.108.0"
+
+[notes]
+schema = "1.6.0"
+installed_with = "cargo install --locked <tool>"
+# Date of the one nightly the Miri and fuzz overlays use; bump it as a pin, never a bare `nightly`.
+nightly = "nightly-2026-11-16"
+[upstream]
+beautifulrust = "v1.5.0 40db61c6fee84bd121cf288755f0e2f22a50e995"

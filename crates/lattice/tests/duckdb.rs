@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! DuckDB in-process analytics smoke (`lattice-duckdb` feature).
 //!
 //! Proves the DuckDB Rust crate can, in-process, ATTACH the SQLite lattice

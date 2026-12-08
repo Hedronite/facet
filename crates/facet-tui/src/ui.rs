@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! TUI rendering: title, collection tree, request editor, response
 //! pane, and footer status line. All colors come from `Theme`/`Palette`
 //! so a single switch on `Appearance` restyles every pane.

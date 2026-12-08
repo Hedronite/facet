@@ -29,3 +29,37 @@ ignore = [
   { id = "RUSTSEC-2026-0371", reason = "zbus_names was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0 (and zbus_macros). keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive was merged into zbus 6 and has no patched standalone release. It is only used by zvariant 5.14.0, which arrives via keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> zbus 5.19.0. keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
 ]
+
+[licenses]
+# Truthful allow-list for the workspace dependency graph; cargo-deny reports
+# any crate whose SPDX expression is not covered here.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT-0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]
+confidence-threshold = 0.8
+# Internal workspace/git crates are publish = false and carry no SPDX field.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Internal workspace path/git edges carry no version; registry wildcards stay denied.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/VirtualMachinist/hedrondb.git"]

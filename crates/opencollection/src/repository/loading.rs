@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "the folder key came from the workspace being loaded"
+)]
 use super::*;
 
 pub fn load_workspace(path: impl AsRef<Path>) -> Result<LoadedWorkspace, LoadError> {

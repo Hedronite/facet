@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 use super::*;
 
 #[test]

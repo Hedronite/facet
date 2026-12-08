@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Workspace-store behavior: schema, threshold placement, the reader rule,
 //! read-only SQL, and mark-and-sweep gc.
 

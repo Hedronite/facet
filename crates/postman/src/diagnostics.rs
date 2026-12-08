@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "serializing a serde_json::Value cannot fail"
+)]
 use std::collections::BTreeMap;
 
 use probe_core::ImportDiagnostic;
@@ -60,6 +64,10 @@ pub(super) fn nonempty_description(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the diagnostic row spans the request, response, and probe fields"
+)]
 pub(super) fn meaningful_value(
     code: &'static str,
     resource_type: &str,

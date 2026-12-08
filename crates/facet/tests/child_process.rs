@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! P1b G1 / H1: every `gh` and `git` Facet starts goes through
 //! `facet_record::child`.
 //!

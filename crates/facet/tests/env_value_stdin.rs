@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! P1b G3 / H12: `facet env set --value-stdin`, and the `--value --secret`
 //! warning.
 //!

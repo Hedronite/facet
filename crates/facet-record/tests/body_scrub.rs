@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P1a G4 / H5a: request bodies are scrubbed of known secrets at write.
 //!
 //! A raw JSON body and a form-urlencoded body each carry a declared secret,

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Headless smoke render for the Probe TUI.
 //!
 //! Renders the TUI into a virtual 120×32 buffer using `ratatui::backend::TestBackend`,

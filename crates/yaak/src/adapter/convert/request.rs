@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "the folder key came from the same loaded workspace"
+)]
 use super::*;
 
 pub(super) fn convert_request(

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "request assembly invariants are guaranteed by the resolved workspace"
+)]
 use std::{borrow::Cow, io::Read, path::PathBuf};
 
 use probe_core::{
@@ -177,6 +181,10 @@ pub(crate) fn update(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the command runner takes one argument per resolved input layer"
+)]
 pub(crate) fn run(
     input: &WorkspaceInput,
     selector: &str,

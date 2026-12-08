@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! One redactor for every surface that shows a run: stdout, stderr, MCP and
 //! the Lattice store. It is built from the secret values a run knows (the
 //! hydrated secrets, `--var` secrets, and any token the run sends) and

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P1a G2 / H3, H3a: one redactor on every output surface.
 //!
 //! Each run's known secret values (hydrated from the store, passed with

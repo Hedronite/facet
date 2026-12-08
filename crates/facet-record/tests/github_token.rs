@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P1a G5 / FN-2: the `githubToken` Facet takes from `gh` goes only to
 //! `https://api.github.com`.
 //!

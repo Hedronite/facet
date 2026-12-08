@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "workspace structure indices come from the same loaded workspace"
+)]
 use std::{collections::BTreeMap, io::Read};
 
 use probe_core::{FolderKey, WorkspaceItemRef};

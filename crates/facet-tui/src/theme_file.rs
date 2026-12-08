@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Versioned, human-editable theme files (the Theme files section in
 //! `docs/FACET.md`), for `facet tui` only. No GPUI desktop theme files are
 //! shipped in this workspace.

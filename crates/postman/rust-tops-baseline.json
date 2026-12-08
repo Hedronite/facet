@@ -1,0 +1,64 @@
+{
+  "version": 2,
+  "crate": "probe-postman",
+  "functions": {
+    "src/conversion/authentication.rs::auth_value": 12.46933902352284,
+    "src/conversion/authentication.rs::authentication_kind": 17.233796296296294,
+    "src/conversion/authentication.rs::convert_authentication": 8.712114531178882,
+    "src/conversion/authentication.rs::convert_properties": 6.893229166666665,
+    "src/conversion/authentication.rs::typed_auth_value": 25.79373383610053,
+    "src/conversion/body.rs::convert_body": 14.184,
+    "src/conversion/body.rs::diagnose_body_options": 42.986471075232,
+    "src/conversion/body.rs::diagnose_inactive_body_data": 9.404928,
+    "src/conversion/body.rs::multipart_file_value": 6.755750543277708,
+    "src/conversion/url.rs::convert_url": 9.221241314490952,
+    "src/conversion/url.rs::reconstruct_url": 14.588124932512688,
+    "src/conversion/variables.rs::inferred_variable_value": 15.145333333333332,
+    "src/conversion/variables.rs::variable_value": 8.296296296296296,
+    "src/diagnostics.rs::meaningful": 8.814814814814817,
+    "src/diagnostics.rs::value_string": 10.5,
+    "src/errors.rs::PostmanImportError::diagnostics": 12.0,
+    "src/errors.rs::PostmanImportError::fmt": 20.0,
+    "src/errors.rs::PostmanImportError::source": 12.0,
+    "src/tests.rs::totality_case": 132.0
+  },
+  "coverage": {
+    "crate_line": 73.13546423135465,
+    "crate_region": 71.83462532299741,
+    "files": {
+      "src/conversion.rs": 83.9080459770115,
+      "src/conversion/authentication.rs": 56.58536585365854,
+      "src/conversion/body.rs": 69.5364238410596,
+      "src/conversion/url.rs": 74.50980392156863,
+      "src/conversion/variables.rs": 71.15384615384616,
+      "src/errors.rs": 0.0,
+      "src/lib.rs": 82.3529411764706
+    }
+  },
+  "lints": {
+    "src/conversion.rs::clippy::allow_attributes": 4,
+    "src/conversion.rs::clippy::allow_attributes_without_reason": 4,
+    "src/conversion.rs::clippy::fn_params_excessive_bools": 2,
+    "src/conversion.rs::clippy::too_many_lines": 8,
+    "src/conversion/authentication.rs::clippy::too_many_lines": 2,
+    "src/conversion/body.rs::clippy::too_many_lines": 6,
+    "src/conversion/url.rs::clippy::too_many_lines": 4,
+    "src/conversion/variables.rs::clippy::too_many_lines": 2,
+    "src/errors.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::exhaustive_enums": 2,
+    "src/lib.rs::clippy::fn_params_excessive_bools": 2,
+    "src/lib.rs::clippy::too_many_lines": 2,
+    "src/tests.rs::clippy::cast_possible_truncation": 1,
+    "src/tests.rs::clippy::indexing_slicing": 35,
+    "src/tests.rs::clippy::panic": 13,
+    "src/tests.rs::clippy::too_many_lines": 2
+  },
+  "suppressions": {
+    "src/conversion.rs::allow(clippy::cast_precision_loss)": 1,
+    "src/conversion.rs::allow(clippy::too_many_arguments)": 1,
+    "src/conversion/body.rs::expect(clippy::expect_used)": 1,
+    "src/conversion/variables.rs::expect(clippy::expect_used)": 1,
+    "src/diagnostics.rs::expect(clippy::expect_used)": 1,
+    "src/diagnostics.rs::expect(clippy::too_many_arguments)": 1
+  }
+}

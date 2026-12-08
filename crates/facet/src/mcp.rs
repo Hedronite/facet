@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! `facet mcp`: a Model Context Protocol server over stdio.
 //!
 //! A typed adapter over the same functions the CLI uses. Every tool maps its

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Secret hydration (Goal 5): overlay Lattice machine-store environment
 //! values as `--var` overrides **before** resolve.
 //!

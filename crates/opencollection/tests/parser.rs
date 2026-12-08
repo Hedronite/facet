@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 use std::{fs, path::PathBuf, time::Duration};
 
 use probe_core::{

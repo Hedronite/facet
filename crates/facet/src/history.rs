@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! `facet history`, `facet blob`, and `facet gc`: the agent-facing reads and
 //! the one maintenance command over the workspace Lattice store.
 //! Metadata is cheap and returned by default; payloads are explicit pulls.

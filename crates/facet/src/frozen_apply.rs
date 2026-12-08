@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Execute a `schemaVersion: 1` frozen apply bundle without Nickel.
 //!
 //! This module must not import the Nickel VM crate, `frozen_ledger`, `args`,

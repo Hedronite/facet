@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! P1b G2 / H7: a file body or multipart file part is sent only from inside
 //! the collection root.
 //!

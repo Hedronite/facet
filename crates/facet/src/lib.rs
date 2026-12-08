@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Facet command-line adapter.
 //!
 //! Facet is Probe cut for the terminal with Lattice underneath. Every Probe

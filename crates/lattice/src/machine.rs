@@ -369,6 +369,10 @@ impl MachineStore {
     }
 
     /// [`Self::set_environment`] with an explicit secrets config (for tests).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the environment update takes one argument per persisted axis"
+    )]
     pub fn set_environment_with(
         &self,
         workspace_id: &str,

@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good responses"
+)]
 use std::time::Duration;
 
 use probe_core::RequestSettings;

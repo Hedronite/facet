@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! Lattice eval ledger for `facet apply --frozen` (T3/T4).
 
 use std::path::{Path, PathBuf};
@@ -14,6 +18,10 @@ const METHOD: &str = "NCL";
 const APPLY_SELECTOR: &str = "ncl:apply";
 
 /// Best-effort Lattice row for a successful frozen apply. Never fails the apply.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ledger/render row carries one argument per persisted field"
+)]
 pub(crate) fn record_frozen_apply(
     path: &Path,
     module_hash: &str,
@@ -70,6 +78,10 @@ fn index_run(store: &WorkspaceStore, run: &RunRow) {
     let _ = machine.index_run(run, store.workspace_id());
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the ledger/render row carries one argument per persisted field"
+)]
 fn try_record_frozen(
     path: &Path,
     module_hash: &str,

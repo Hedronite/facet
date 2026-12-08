@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "test fixtures operate on known-good inputs"
+)]
 //! The agent skill in `.agents/skills/facet/` is a thin wrapper over Facet CLI reads.
 //! These tests lock the argv it is allowed to build and the CLI facts that
 //! wrapper depends on: `--json` after the subcommand, metadata history, env

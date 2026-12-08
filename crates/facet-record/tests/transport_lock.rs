@@ -1,3 +1,7 @@
+#![expect(
+    clippy::expect_used,
+    reason = "pre-existing expect() sites encode validated invariants in this module"
+)]
 //! P1a G1 / N2b: one transport-lock predicate decides, for `facet` and
 //! `probe` alike, whether a send is locked (no redirects, no env proxy).
 //!
