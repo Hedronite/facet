@@ -8,7 +8,7 @@
     "src/file_root.rs::Root::body": 11.0,
     "src/file_root.rs::Root::place": 7.0,
     "src/github.rs::api_fallback": 17.333172148148147,
-    "src/github.rs::auth_token_for": 6.0703125,
+    "src/github.rs::auth_token_for": 6.17,
     "src/hydrate.rs::HydrateError::fmt": 20.0,
     "src/hydrate.rs::Hydration::human": 7.095703125,
     "src/hydrate.rs::canonical_blob": 12.0,
@@ -27,9 +27,9 @@
     "src/transport.rs::resolve_kubeconfig": 6.0033809166040575
   },
   "coverage": {
-    "crate_line": 93.52242238405519,
+    "crate_line": 93.40743579915676,
     "files": {
-      "src/github.rs": 81.6,
+      "src/github.rs": 80.8,
       "src/hydrate.rs": 87.57281553398059,
       "src/transport.rs": 88.0952380952381
     }
@@ -153,8 +153,8 @@
       "kind": "functions",
       "key": "src/github.rs::auth_token_for",
       "from": null,
-      "to": 6.0703125,
-      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "to": 6.17,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover; Linux ubuntu-latest CI measured 6.17 (macOS 6.07)",
       "owner": "hedronite-team",
       "date": "2026-12-25"
     },

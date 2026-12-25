@@ -1262,6 +1262,7 @@ dependencies = [
 name = "facet-cli"
 version = "0.10.0"
 dependencies = [
+ "base64",
  "crossterm",
  "facet-lattice",
  "facet-record",
@@ -1272,6 +1273,7 @@ dependencies = [
  "probe-http",
  "probe-opencollection",
  "ratatui",
+ "rcgen",
  "rusqlite",
  "serde",
  "serde_json",

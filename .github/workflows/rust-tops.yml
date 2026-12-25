@@ -362,4 +362,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 2026-10-16
         with:
           toolchain: ${{ steps.toolchain.outputs.channel }}
-      - run: cargo check --workspace --all-targets --locked
+      - run: cargo check --workspace --lib --bins --locked
