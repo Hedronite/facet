@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 mod convert;
 mod source;
 
+/// Supported Yaak import input layouts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum YaakSourceFormat {
     /// A single Yaak JSON export document.

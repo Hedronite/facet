@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::{ASSERTION_EXIT_CODE, FacetError};
 
 /// Tag stamped on a recorded run that missed its expectation.
-pub(crate) const EXPECT_FAIL_TAG: &str = "expect:fail";
+pub(crate) const EXPECT_FAIL_LABEL: &str = "expect:fail";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Token {

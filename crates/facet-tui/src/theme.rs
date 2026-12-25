@@ -449,6 +449,7 @@ pub fn ansi(appearance: Appearance, kind: Role16) -> Color {
     }
 }
 
+/// Semantic palette role mapped to an ANSI 256-color index.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role256 {
     Window,
@@ -475,6 +476,7 @@ pub enum Role256 {
     StatusError,
 }
 
+/// Semantic palette role mapped to a basic 16-color ANSI slot.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Role16 {
     Background,
@@ -629,6 +631,7 @@ impl PaletteToken {
     }
 }
 
+/// Resolved ratatui styles derived from the active theme and color mode.
 #[derive(Clone, Copy, Debug)]
 pub struct Styles {
     pub base: Style,

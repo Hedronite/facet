@@ -37,6 +37,7 @@ const REQUIRED: &[&str] = &[
     "calls",
 ];
 
+/// Summary of projections executed for a frozen apply bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApplyAction {
     pub cluster: ClusterAction,
@@ -44,6 +45,7 @@ pub struct ApplyAction {
     pub calls: CallsAction,
 }
 
+/// Outcome of applying cluster resources from a frozen bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterAction {
     pub skipped: bool,
@@ -51,6 +53,7 @@ pub struct ClusterAction {
     pub results: Vec<ClusterPostResult>,
 }
 
+/// HTTP status recorded for a single resource posted to the cluster.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterPostResult {
     pub kind: String,
@@ -58,6 +61,7 @@ pub struct ClusterPostResult {
     pub status: u16,
 }
 
+/// Outcome of recording desired-state intent entries from a frozen bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IntentAction {
     pub skipped: bool,
@@ -65,6 +69,7 @@ pub struct IntentAction {
     pub names: Vec<String>,
 }
 
+/// Outcome of executing API call definitions from a frozen bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallsAction {
     pub skipped: bool,
@@ -114,6 +119,7 @@ impl CallsAction {
     }
 }
 
+/// Validated metadata and payloads persisted for a frozen apply run.
 pub struct FrozenRecord {
     pub path: PathBuf,
     pub module_hash: String,
@@ -615,28 +621,72 @@ fn hedron_env(name: &str, default: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::sha256_hex;
     use serde_json::json;
+    use std::path::Path;
 
-    #[test]
-    fn docs_eod_sha256_is_pinned() {
-        let src = include_str!("docs_eod.rs");
-        assert_eq!(
-            sha256_hex(src.as_bytes()),
-            "e013d039590950065a0006aaf8868e3eee97af154e59aad1ab8c67cda5b9b33d"
-        );
-        let needle = ["hedron", "ncl"].join("_");
-        assert!(!src.contains(&format!("use {needle}")));
-        assert!(!src.contains(&format!("{needle}::")));
+    fn lockfile_package_names(lock: &str) -> Vec<&str> {
+        let mut names = Vec::new();
+        let mut in_package = false;
+        for line in lock.lines() {
+            let trimmed = line.trim();
+            if trimmed == "[[package]]" {
+                in_package = true;
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                in_package = false;
+                continue;
+            }
+            if in_package
+                && let Some(name) = trimmed
+                    .strip_prefix("name = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+            {
+                names.push(name);
+            }
+        }
+        names
     }
 
     #[test]
-    fn frozen_apply_source_has_no_hedron_ncl() {
-        let src = include_str!("frozen_apply.rs");
-        let prod = src.split("#[cfg(test)]").next().unwrap();
-        let needle = ["hedron", "ncl"].join("_");
-        assert!(!prod.contains(&format!("use {needle}")));
-        assert!(!prod.contains(&format!("{needle}::")));
+    fn lockfile_excludes_hedron_ncl_and_nickel_vm() {
+        let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let lock = std::fs::read_to_string(&lock_path).expect("Cargo.lock should be readable");
+        let names = lockfile_package_names(&lock);
+        assert!(
+            !names.is_empty(),
+            "Cargo.lock should contain package entries"
+        );
+        for name in names {
+            assert!(
+                name != "hedron-ncl" && !name.starts_with("nickel-lang-"),
+                "forbidden package present in Cargo.lock: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn docs_eod_contract_validates_required_fields() {
+        assert_eq!(
+            crate::docs_eod::KIND,
+            "docs_eod",
+            "kind constant must match"
+        );
+        let missing_kind = json!({"date":"2026-09-12","required_briefs":[]});
+        let missing_date = json!({"kind":"docs_eod","required_briefs":[]});
+        let bad_briefs = json!({"kind":"docs_eod","date":"2026-09-12","required_briefs":[1]});
+        assert!(
+            crate::docs_eod::check_shape(&missing_kind).is_err(),
+            "missing kind must be rejected"
+        );
+        assert!(
+            crate::docs_eod::check_shape(&missing_date).is_err(),
+            "missing date must be rejected"
+        );
+        assert!(
+            crate::docs_eod::check_shape(&bad_briefs).is_err(),
+            "non-string required_briefs entry must be rejected"
+        );
     }
 
     #[test]
