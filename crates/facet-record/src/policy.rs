@@ -170,15 +170,13 @@ fn request_policy(document: &Value, selector: &str) -> Result<RecordPolicy, Poli
 /// the selector does not name a request document the loader produced.
 fn walk_selector<'a>(document: &'a Value, selector: &str) -> Option<&'a Value> {
     let tokens = selector.split('/').collect::<Vec<_>>();
-    if tokens.len() % 2 != 0 {
+    let (pairs, remainder) = tokens.as_chunks::<2>();
+    if !remainder.is_empty() {
         // A selector is whole key/index pairs; nothing dangling.
         return None;
     }
     let mut node = document;
-    for pair in tokens.chunks_exact(2) {
-        let [key, index] = pair else {
-            return None;
-        };
+    for [key, index] in pairs {
         let sequence = node.get(key)?.as_sequence()?;
         node = sequence.get(index.parse::<usize>().ok()?)?;
     }
