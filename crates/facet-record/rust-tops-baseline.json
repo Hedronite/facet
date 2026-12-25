@@ -2,33 +2,34 @@
   "version": 2,
   "crate": "facet-record",
   "functions": {
-    "src/diff.rs::diff_response_bodies": 13.41705328410953,
-    "src/diff.rs::edit_script": 10.07513148009016,
+    "src/diff.rs::diff_response_bodies": 11.298600280338777,
+    "src/diff.rs::edit_script": 10.075131480090159,
     "src/diff.rs::unified_diff": 16.022981550257178,
-    "src/file_root.rs::Root::body": 9.0,
-    "src/file_root.rs::Root::place": 8.0,
+    "src/file_root.rs::Root::body": 11.0,
+    "src/file_root.rs::Root::place": 7.0,
     "src/github.rs::api_fallback": 17.333172148148147,
+    "src/github.rs::auth_token_for": 6.0703125,
     "src/hydrate.rs::HydrateError::fmt": 20.0,
     "src/hydrate.rs::Hydration::human": 7.095703125,
     "src/hydrate.rs::canonical_blob": 12.0,
     "src/hydrate.rs::declared_secret_names": 8.020993070646602,
-    "src/hydrate.rs::hosts_differ": 8.4274010013655,
-    "src/hydrate.rs::overlay_secrets": 34.21453680841336,
-    "src/hydrate.rs::parse_authority": 14.143898527482143,
+    "src/hydrate.rs::hosts_differ": 7.048702776513427,
+    "src/hydrate.rs::overlay_secrets": 34.21453680841335,
+    "src/hydrate.rs::parse_authority": 14.143898527482138,
     "src/hydrate.rs::refused_host_name": 7.200704,
-    "src/lib.rs::Recording::warning": 6.743484224965707,
     "src/lib.rs::index_run": 6.058619987787503,
     "src/lib.rs::record": 14.053367753899304,
     "src/lib.rs::request_preview_json": 6.027047332832457,
+    "src/redact.rs::Redactor::url": 7.0,
     "src/redact.rs::encoded_forms": 7.002787892580792,
-    "src/transport.rs::http_engine_from_env": 6.442421483841601,
+    "src/transport.rs::http_engine_from_env": 6.442421483841603,
     "src/transport.rs::kube_api_base_from_env": 6.5625,
     "src/transport.rs::resolve_kubeconfig": 6.0033809166040575
   },
   "coverage": {
-    "crate_line": 93.37,
+    "crate_line": 93.52242238405519,
     "files": {
-      "src/github.rs": 80.8,
+      "src/github.rs": 81.6,
       "src/hydrate.rs": 87.57281553398059,
       "src/transport.rs": 88.0952380952381
     }
@@ -137,5 +138,43 @@
     "tests/record_policy.rs::expect(clippy::expect_used)": 1,
     "tests/redaction.rs::expect(clippy::expect_used)": 1,
     "tests/transport_lock.rs::expect(clippy::expect_used)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "functions",
+      "key": "src/file_root.rs::Root::body",
+      "from": 9.0,
+      "to": 11.0,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/github.rs::auth_token_for",
+      "from": null,
+      "to": 6.0703125,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/redact.rs::Redactor::url",
+      "from": null,
+      "to": 7.0,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/transport.rs::http_engine_from_env",
+      "from": 6.442421483841601,
+      "to": 6.442421483841603,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }

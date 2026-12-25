@@ -2686,6 +2686,9 @@ dependencies = [
 [[package]]
 name = "probe-core"
 version = "0.5.9"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "probe-http"
@@ -2697,6 +2700,7 @@ dependencies = [
  "rustls",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

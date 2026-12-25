@@ -369,15 +369,15 @@ struct EnvironmentVariableDocument {
     value: Option<VariableValueSetDocument>,
     #[serde(default)]
     disabled: bool,
-    #[serde(default)]
-    secret: bool,
+    #[serde(rename = "secret", default)]
+    is_masked: bool,
     #[serde(rename = "type")]
     value_type: Option<VariableValueTypeDocument>,
 }
 
 impl EnvironmentVariableDocument {
     fn into_domain(self) -> EnvironmentVariable {
-        if self.secret {
+        if self.is_masked {
             EnvironmentVariable::Secret(SecretVariable {
                 name: self.name,
                 value_type: self.value_type.map(VariableValueTypeDocument::into_domain),

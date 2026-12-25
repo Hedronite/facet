@@ -6,22 +6,23 @@
     "src/cache.rs::ResponseCache::reserve": 7.077037242003849,
     "src/cache.rs::recover_orphaned_sessions": 6.007327498473438,
     "src/cluster_tls.rs::ClusterTls::from_pem": 9.00460855712335,
-    "src/engine.rs::build_client": 6.00091593730918,
-    "src/error.rs::HttpError::fmt": 105.20916526952192,
+    "src/engine.rs::HttpEngine::execute_inner": 7.0,
+    "src/engine.rs::build_client": 10.002544270303277,
+    "src/error.rs::HttpError::fmt": 105.20916526952193,
     "src/request.rs::apply_body": 9.11111111111111,
-    "src/request.rs::apply_multipart_part": 7.333333333333336,
+    "src/request.rs::apply_multipart_part": 7.333333333333332,
     "src/request.rs::selected_body": 14.41786694101509,
-    "src/request.rs::strip_json_comments": 22.233515013079433,
+    "src/request.rs::strip_json_comments": 19.174171321739,
     "src/request.rs::supported_method": 6.013119533527696,
     "src/response.rs::collect_bounded": 21.69384288272783
   },
   "coverage": {
-    "crate_line": 82.35908141962422,
-    "crate_region": 78.24858757062147,
+    "crate_line": 82.39583333333333,
+    "crate_region": 78.34036568213783,
     "files": {
       "src/cache.rs": 88.55421686746988,
       "src/error.rs": 38.70967741935484,
-      "src/request.rs": 80.6896551724138,
+      "src/request.rs": 80.82191780821918,
       "src/response.rs": 75.84541062801932
     }
   },
@@ -56,5 +57,34 @@
   },
   "suppressions": {
     "tests/execution/response.rs::expect(clippy::expect_used)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "functions",
+      "key": "src/engine.rs::HttpEngine::execute_inner",
+      "from": null,
+      "to": 7.0,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/engine.rs::build_client",
+      "from": 6.00091593730918,
+      "to": 10.002544270303277,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/error.rs::HttpError::fmt",
+      "from": 105.20916526952192,
+      "to": 105.20916526952193,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }

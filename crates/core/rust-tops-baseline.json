@@ -4,13 +4,13 @@
   "functions": {
     "src/environment.rs::EnvironmentResolutionError::fmt": 50.39903657811117,
     "src/environment.rs::effective_variable_declarations": 8.0,
-    "src/environment.rs::raw_variables": 8.087791495198903,
+    "src/environment.rs::raw_variables": 8.07871720116618,
     "src/environment.rs::resolve_variable": 6.085333333333334,
     "src/environment_edit.rs::assign_variable_value": 34.480244933663805,
     "src/environment_edit.rs::effective_environment_variables": 11.031467015979118,
     "src/environment_edit.rs::replace_environment": 7.06721536351166,
     "src/environment_model.rs::VariableValueType::as_str": 6.0703125,
-    "src/path_parameters.rs::rewrite_path_segments": 12.0,
+    "src/path_parameters.rs::rewrite_path_segments": 13.0,
     "src/request.rs::AuthenticationKind::as_str": 30.0,
     "src/request.rs::RequestUpdate::apply": 9.00460855712335,
     "src/request.rs::RequestUpdate::is_empty": 8.0,
@@ -21,9 +21,9 @@
     "src/workspace.rs::WorkspaceEditError::fmt": 30.0
   },
   "coverage": {
-    "crate_line": 90.97399286078532,
+    "crate_line": 90.9877800407332,
     "files": {
-      "src/environment.rs": 86.44578313253012,
+      "src/environment.rs": 86.56716417910448,
       "src/environment_model.rs": 87.5,
       "src/request.rs": 84.0,
       "src/workspace.rs": 88.15566835871404
@@ -71,5 +71,16 @@
     "src/environment.rs::expect(clippy::expect_used)": 1,
     "src/path_parameters.rs::expect(clippy::expect_used)": 1,
     "src/workspace.rs::expect(clippy::expect_used)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "functions",
+      "key": "src/path_parameters.rs::rewrite_path_segments",
+      "from": 12.0,
+      "to": 13.0,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }

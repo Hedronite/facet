@@ -5,19 +5,17 @@
     "src/adapter/convert/diagnostics.rs::convert_templates": 10.876751714677642,
     "src/adapter/convert/mod.rs::convert_environments": 7.951847251904316,
     "src/adapter/convert/mod.rs::validate_folder_graph": 9.81874716206345,
-    "src/adapter/convert/request.rs::convert_body": 63.019241288817625,
+    "src/adapter/convert/request.rs::convert_body": 76.69042134421929,
     "src/adapter/convert/request.rs::effective_authentication": 27.80154756486117,
     "src/adapter/convert/request.rs::json_auth_value": 14.951915852742296,
-    "src/adapter/mod.rs::YaakImportError::diagnostics": 12.0,
     "src/adapter/mod.rs::YaakImportError::fmt": 42.0,
-    "src/adapter/mod.rs::YaakImportError::source": 12.0,
-    "src/adapter/source.rs::inspect_sync_directory": 15.596526172052798,
-    "src/adapter/source.rs::migrate_resources": 16.726273148148145,
-    "src/tests.rs::totality_case": 132.0
+    "src/adapter/source.rs::inspect_sync_directory": 14.022081019572143,
+    "src/adapter/source.rs::migrate_resources": 13.145833333333336,
+    "src/tests.rs::totality_case": 10.0
   },
   "coverage": {
-    "crate_line": 68.45878136200717,
-    "crate_region": 67.84073506891271,
+    "crate_line": 72.37354085603113,
+    "crate_region": 73.78461538461538,
     "files": {
       "src/adapter/convert/diagnostics.rs": 56.0,
       "src/adapter/convert/mod.rs": 83.33333333333333,
@@ -38,7 +36,7 @@
     "src/adapter/mod.rs::clippy::exhaustive_enums": 4,
     "src/adapter/mod.rs::clippy::fn_params_excessive_bools": 2,
     "src/adapter/mod.rs::clippy::missing_errors_doc": 4,
-    "src/adapter/mod.rs::missing_docs": 6,
+    "src/adapter/mod.rs::missing_docs": 4,
     "src/adapter/source.rs::clippy::too_many_lines": 2,
     "src/adapter/source.rs::clippy::wildcard_imports": 1,
     "src/tests.rs::clippy::cast_possible_truncation": 1,
@@ -47,5 +45,16 @@
   },
   "suppressions": {
     "src/adapter/convert/request.rs::expect(clippy::expect_used)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "functions",
+      "key": "src/adapter/convert/request.rs::convert_body",
+      "from": 63.019241288817625,
+      "to": 76.69042134421929,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }

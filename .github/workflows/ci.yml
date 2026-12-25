@@ -19,7 +19,7 @@ jobs:
       matrix:
         # Windows CI is a known skip (not a release-blocker):
         # facet goldens compare exact bytes and fail on CRLF (\r\n vs \n)
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-15]
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
