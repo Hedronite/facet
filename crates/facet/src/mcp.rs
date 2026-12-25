@@ -135,7 +135,7 @@ fn read_frame<R: BufRead>(input: &mut R, frame: &mut Vec<u8>) -> io::Result<Opti
             }
             let newline = buffer.iter().position(|byte| *byte == b'\n');
             let consumed = newline.map_or(buffer.len(), |index| index + 1);
-            let payload_len = newline.map_or(consumed, |index| index);
+            let payload_len = newline.unwrap_or(consumed);
             let room = MAX_FRAME_BYTES.saturating_sub(frame.len());
             let copied = payload_len.min(room);
             frame.extend_from_slice(&buffer[..copied]);

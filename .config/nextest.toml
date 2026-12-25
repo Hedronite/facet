@@ -16,8 +16,16 @@ path = "junit.xml"
 # nextest processes. Prefer isolation (tempdir, random port) over this.
 [test-groups]
 exclusive-fs = { max-threads = 1 }
+shipped-bins = { max-threads = 1 }
 
-# overrides must be an array (nextest rejects an empty table).
-# [[profile.ci.overrides]]
-# filter = 'test(exclusive_fs)'
-# group = "exclusive-fs"
+# facet-record shipped-binary tests run a cold nested `cargo build` once under
+# a file lock in tests/common/bins.rs; serialize them and allow the initial
+# build to finish before nextest enforces slow-timeout.
+[[profile.default.overrides]]
+filter = "package(facet-record) & (binary(body_scrub) | binary(github_token) | binary(host_override) | binary(record_policy) | binary(redaction) | binary(transport_lock))"
+test-group = "shipped-bins"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.ci.overrides]]
+filter = "package(facet-record) & (binary(body_scrub) | binary(github_token) | binary(host_override) | binary(record_policy) | binary(redaction) | binary(transport_lock))"
+test-group = "shipped-bins"

@@ -2,9 +2,9 @@
 # Bump deliberately; a silent tool upgrade is a methodology change.
 
 [tools]
-rustc = "1.95.0"
-clippy = "1.95.0"
-rustfmt = "1.95.0"
+rustc = "1.99.1"
+clippy = "1.99.1"
+rustfmt = "1.99.1"
 # cargo-nextest 0.9.145 is the release taiki-e/install-action can fetch.
 # nextest-runner 0.124.0 shipped the same day (2026-09-16) and is not a
 # cargo-nextest version. The old lock line named the runner.
