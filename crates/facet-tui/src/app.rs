@@ -296,6 +296,7 @@ pub struct Editor {
     pub auth_label: String,
 }
 
+/// Body representation displayed and edited in the request pane.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum BodyKind {
     #[default]
@@ -494,6 +495,7 @@ pub struct App {
     should_quit: bool,
 }
 
+/// Summary row shown in the environment picker.
 #[derive(Clone, Debug)]
 pub struct EnvironmentEntry {
     pub name: String,
@@ -501,6 +503,7 @@ pub struct EnvironmentEntry {
     pub variable_count: usize,
 }
 
+/// Result returned from a background HTTP request execution.
 #[derive(Debug)]
 pub enum RunResult {
     Ok(ResponseView),

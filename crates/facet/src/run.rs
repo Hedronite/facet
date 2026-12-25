@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 
 use crate::{
     CommandOutput, FacetError, args,
-    expect::{EXPECT_FAIL_TAG, Expectation},
+    expect::{EXPECT_FAIL_LABEL, Expectation},
     presentation::{response_human, response_json},
     workspace::{WorkspaceInput, load, overrides_from_parsed},
 };
@@ -159,7 +159,7 @@ fn run_unredacted(
     if miss.is_some() {
         // Auto-tag, no schema: `history --tag expect:fail` answers "what
         // failed this session" without --sql.
-        tags.push(EXPECT_FAIL_TAG.to_owned());
+        tags.push(EXPECT_FAIL_LABEL.to_owned());
     }
 
     let recording = if should_record {

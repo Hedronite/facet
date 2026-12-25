@@ -22,7 +22,7 @@ use serde_json::json;
 
 use crate::{
     CommandOutput, FacetError, args,
-    expect::{EXPECT_FAIL_TAG, Expectation},
+    expect::{EXPECT_FAIL_LABEL, Expectation},
     run::{
         add_auth_token, case_warnings, confine_files, hydrate, lookup_request, parse_vars,
         policy_for, render, resolve_selected, send, var_names, with_secrets,
@@ -206,8 +206,8 @@ fn replay_unredacted(
         .map(|response| response.status);
     let miss = expect.as_ref().and_then(|expect| expect.miss(status));
     let mut tags = merged_tags(row.tags.as_deref(), &extra_tags);
-    if miss.is_some() && !tags.iter().any(|tag| tag == EXPECT_FAIL_TAG) {
-        tags.push(EXPECT_FAIL_TAG.to_owned());
+    if miss.is_some() && !tags.iter().any(|label| label == EXPECT_FAIL_LABEL) {
+        tags.push(EXPECT_FAIL_LABEL.to_owned());
     }
     let recording = if should_record {
         let actor = actor_from_env();

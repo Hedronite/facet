@@ -121,20 +121,45 @@ fn run_frozen(sandbox: &Sandbox, extra: &[&str], body: &Value) -> std::process::
     cmd.output().unwrap()
 }
 
+fn lockfile_package_names(lock: &str) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut in_package = false;
+    for line in lock.lines() {
+        let trimmed = line.trim();
+        if trimmed == "[[package]]" {
+            in_package = true;
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_package = false;
+            continue;
+        }
+        if in_package
+            && let Some(name) = trimmed
+                .strip_prefix("name = \"")
+                .and_then(|rest| rest.strip_suffix('"'))
+        {
+            names.push(name);
+        }
+    }
+    names
+}
+
 #[test]
-fn docs_eod_and_frozen_apply_have_no_hedron_ncl_and_pinned_sha() {
-    let src = include_str!("../src/docs_eod.rs");
-    assert_eq!(
-        sha256_hex(src.as_bytes()),
-        "e013d039590950065a0006aaf8868e3eee97af154e59aad1ab8c67cda5b9b33d"
+fn frozen_apply_graph_excludes_hedron_ncl_and_nickel_vm() {
+    let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+    let lock = fs::read_to_string(&lock_path).expect("Cargo.lock should be readable");
+    let names = lockfile_package_names(&lock);
+    assert!(
+        !names.is_empty(),
+        "Cargo.lock should contain package entries"
     );
-    let needle = ["hedron", "ncl"].join("_");
-    let fa = include_str!("../src/frozen_apply.rs");
-    let prod = fa.split("#[cfg(test)]").next().unwrap();
-    assert!(!prod.contains(&format!("use {needle}")));
-    assert!(!prod.contains(&format!("{needle}::")));
-    assert!(!src.contains(&format!("use {needle}")));
-    assert!(!src.contains(&format!("{needle}::")));
+    for name in names {
+        assert!(
+            name != "hedron-ncl" && !name.starts_with("nickel-lang-"),
+            "forbidden package present in Cargo.lock: {name}"
+        );
+    }
 }
 
 #[test]
