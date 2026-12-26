@@ -554,3 +554,77 @@ pub(super) fn yaml_string_field<'a>(
 pub(super) fn yaml_bool_field(mapping: &serde_yaml_ng::Mapping, name: &str) -> Option<bool> {
     mapping.get(string_key(name)).and_then(Value::as_bool)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probe_core::{SecretVariable, VariableValueType};
+
+    #[test]
+    fn variable_value_set_yaml_covers_single_typed_and_variants() {
+        let single = variable_value_set_yaml(&VariableValueSet::Single(VariableValue::String(
+            "v".to_owned(),
+        )));
+        assert_eq!(single.as_str(), Some("v"));
+        let typed = variable_value_set_yaml(&VariableValueSet::Single(VariableValue::Typed {
+            kind: VariableValueType::Number,
+            data: "7".to_owned(),
+        }));
+        assert_eq!(typed.get("data").and_then(Value::as_str), Some("7"));
+        let variants =
+            variable_value_set_yaml(&VariableValueSet::Variants(vec![VariableValueVariant {
+                title: "a".to_owned(),
+                selected: true,
+                value: VariableValue::String("1".to_owned()),
+            }]));
+        assert!(variants.is_sequence());
+    }
+
+    fn plain_var(name: Option<&str>, value: Option<&str>) -> EnvironmentVariable {
+        EnvironmentVariable::Plain(Variable {
+            name: name.map(str::to_owned),
+            value: value.map(|v| VariableValueSet::Single(VariableValue::String(v.to_owned()))),
+            disabled: false,
+        })
+    }
+
+    #[test]
+    fn environment_replacement_retains_secrets_and_rejects_collision() {
+        let original = Environment {
+            name: "dev".to_owned(),
+            color: None,
+            extends: None,
+            dot_env_file_path: None,
+            variables: vec![
+                EnvironmentVariable::Secret(SecretVariable {
+                    name: Some("tok".to_owned()),
+                    value_type: None,
+                    disabled: false,
+                }),
+                plain_var(None, None),
+                plain_var(Some("drop"), None),
+                plain_var(Some("keep"), Some("old")),
+            ],
+        };
+        let replacement = Environment {
+            name: "dev".to_owned(),
+            color: None,
+            extends: None,
+            dot_env_file_path: None,
+            variables: vec![
+                plain_var(Some("keep"), Some("new")),
+                plain_var(None, None),
+                plain_var(Some("added"), None),
+            ],
+        };
+        assert!(environment_replacement_with_retained_secrets(&original, replacement).is_ok());
+        let conflict = Environment {
+            name: "dev".to_owned(),
+            color: None,
+            extends: None,
+            dot_env_file_path: None,
+            variables: vec![plain_var(Some("tok"), None)],
+        };
+        assert!(environment_replacement_with_retained_secrets(&original, conflict).is_err());
+    }
+}

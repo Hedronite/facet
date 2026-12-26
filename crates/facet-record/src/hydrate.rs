@@ -742,6 +742,21 @@ mod tests {
     }
 
     #[test]
+    fn declared_secrets_stop_on_cycles_and_missing_parents() {
+        let a = environment_with("a", Some("b"), vec![secret("alpha", false)]);
+        let b = environment_with("b", Some("a"), vec![secret("beta", false)]);
+        assert_eq!(
+            declared_secret_names(&[a, b], "a"),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        let orphan = environment_with("orphan", Some("missing"), vec![secret("gamma", false)]);
+        assert_eq!(
+            declared_secret_names(&[orphan], "orphan"),
+            vec!["gamma".to_owned()]
+        );
+    }
+
+    #[test]
     fn case_collisions_name_both_sides_without_values() {
         let environments = vec![environment_with(
             "prod",

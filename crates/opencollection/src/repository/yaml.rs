@@ -239,30 +239,31 @@ pub(super) fn form_field_value(field: &FormField) -> Value {
     ])
 }
 
+const fn multipart_part_kind(kind: &MultipartPartKind) -> &'static str {
+    match kind {
+        MultipartPartKind::File => "file",
+        _ => "text",
+    }
+}
+
+fn multipart_value_yaml(value: &MultipartValue) -> Value {
+    match value {
+        MultipartValue::Single(value) => Value::String(value.clone()),
+        MultipartValue::Multiple(values) => {
+            Value::Sequence(values.iter().cloned().map(Value::String).collect())
+        }
+        _ => Value::Null,
+    }
+}
+
 pub(super) fn multipart_part_value(part: &MultipartPart) -> Value {
     let mut value = match map([
         ("name", Value::String(part.name.clone())),
         (
             "type",
-            Value::String(
-                match part.kind {
-                    MultipartPartKind::Text => "text",
-                    MultipartPartKind::File => "file",
-                    _ => "text",
-                }
-                .to_owned(),
-            ),
+            Value::String(multipart_part_kind(&part.kind).to_owned()),
         ),
-        (
-            "value",
-            match &part.value {
-                MultipartValue::Single(value) => Value::String(value.clone()),
-                MultipartValue::Multiple(values) => {
-                    Value::Sequence(values.iter().cloned().map(Value::String).collect())
-                }
-                _ => Value::Null,
-            },
-        ),
+        ("value", multipart_value_yaml(&part.value)),
         ("disabled", Value::Bool(part.disabled)),
     ]) {
         Value::Mapping(value) => value,
@@ -322,5 +323,86 @@ pub(super) fn auth_property_value(value: &AuthenticationValue) -> Value {
                 .collect(),
         ),
         _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probe_core::{BodyVariant, RawBody};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn yaml_body_helpers_cover_known_variants() {
+        let raw = |kind| {
+            body_value(&Body::Raw(RawBody {
+                kind,
+                data: "x".to_owned(),
+            }))
+        };
+        assert_eq!(
+            raw(RawBodyKind::Json).get("type").and_then(Value::as_str),
+            Some("json")
+        );
+        assert_eq!(
+            raw(RawBodyKind::Text).get("type").and_then(Value::as_str),
+            Some("text")
+        );
+        assert_eq!(
+            raw(RawBodyKind::Xml).get("type").and_then(Value::as_str),
+            Some("xml")
+        );
+        assert_eq!(
+            raw(RawBodyKind::Sparql).get("type").and_then(Value::as_str),
+            Some("sparql")
+        );
+        assert!(
+            request_body_value(&RequestBody::Variants(vec![BodyVariant {
+                title: "v".to_owned(),
+                selected: true,
+                body: Body::FormUrlEncoded(Vec::new()),
+            }]))
+            .is_sequence()
+        );
+        assert!(body_value(&Body::Multipart(Vec::new())).is_mapping());
+        assert!(body_value(&Body::File(Vec::new())).is_mapping());
+    }
+
+    #[test]
+    fn yaml_multipart_and_auth_helpers_cover_known_variants() {
+        let part = multipart_part_value(&MultipartPart {
+            name: "upload".to_owned(),
+            kind: MultipartPartKind::File,
+            value: MultipartValue::Multiple(vec!["a".to_owned()]),
+            content_type: Some("text/plain".to_owned()),
+            disabled: false,
+        });
+        assert_eq!(part.get("type").and_then(Value::as_str), Some("file"));
+        assert_eq!(
+            part.get("contentType").and_then(Value::as_str),
+            Some("text/plain")
+        );
+        let text_part = multipart_part_value(&MultipartPart {
+            name: "note".to_owned(),
+            kind: MultipartPartKind::Text,
+            value: MultipartValue::Single("hi".to_owned()),
+            content_type: None,
+            disabled: true,
+        });
+        assert_eq!(text_part.get("type").and_then(Value::as_str), Some("text"));
+        assert_eq!(text_part.get("value").and_then(Value::as_str), Some("hi"));
+        assert_eq!(text_part.get("contentType"), Some(&Value::Null));
+        let mut obj = BTreeMap::new();
+        obj.insert("n".to_owned(), AuthenticationValue::Number("3".to_owned()));
+        obj.insert("b".to_owned(), AuthenticationValue::Boolean(true));
+        obj.insert("u".to_owned(), AuthenticationValue::Null);
+        obj.insert(
+            "s".to_owned(),
+            AuthenticationValue::Sequence(vec![AuthenticationValue::String("x".to_owned())]),
+        );
+        let rendered = auth_property_value(&AuthenticationValue::Object(obj));
+        assert_eq!(rendered.get("b").and_then(Value::as_bool), Some(true));
+        assert_eq!(rendered.get("u"), Some(&Value::Null));
+        assert!(rendered.get("s").is_some_and(Value::is_sequence));
     }
 }

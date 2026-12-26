@@ -307,3 +307,66 @@ fn response_output(
         json: response_json(request, response, output),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variable_usage_human_and_json_cover_request_locations() {
+        let s = str::to_owned;
+        for (u, h, j) in [
+            (
+                VariableUsage::Method,
+                "method",
+                json!({ "location": "method" }),
+            ),
+            (VariableUsage::Url, "url", json!({ "location": "url" })),
+            (
+                VariableUsage::Header { name: s("h") },
+                "header: h",
+                json!({ "location": "header", "name": "h" }),
+            ),
+            (
+                VariableUsage::QueryParameter { name: s("q") },
+                "query parameter: q",
+                json!({ "location": "query_parameter", "name": "q" }),
+            ),
+            (
+                VariableUsage::PathParameter { name: s("p") },
+                "path parameter: p",
+                json!({ "location": "path_parameter", "name": "p" }),
+            ),
+        ] {
+            assert_eq!(variable_usage_human(&u), h);
+            assert_eq!(variable_usage_json(&u), j);
+        }
+    }
+
+    #[test]
+    fn variable_usage_human_and_json_cover_body_and_auth_locations() {
+        let s = str::to_owned;
+        for (u, h, j) in [
+            (VariableUsage::Body, "body", json!({ "location": "body" })),
+            (
+                VariableUsage::FormUrlEncoded { name: s("f") },
+                "form field: f",
+                json!({ "location": "form_urlencoded", "name": "f" }),
+            ),
+            (
+                VariableUsage::Multipart { name: s("m") },
+                "multipart: m",
+                json!({ "location": "multipart", "name": "m" }),
+            ),
+            (VariableUsage::File, "file", json!({ "location": "file" })),
+            (
+                VariableUsage::Authentication { name: s("a") },
+                "authentication: a",
+                json!({ "location": "authentication", "name": "a" }),
+            ),
+        ] {
+            assert_eq!(variable_usage_human(&u), h);
+            assert_eq!(variable_usage_json(&u), j);
+        }
+    }
+}

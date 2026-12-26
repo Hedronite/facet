@@ -334,3 +334,51 @@ fn environment_variable_value(variable: &EnvironmentVariable) -> Value {
         _ => Value::Null,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probe_core::{
+        SecretVariable, Variable, VariableValue, VariableValueSet, VariableValueType,
+    };
+
+    #[test]
+    fn environment_variable_value_serializes_plain_and_secret() {
+        let plain = EnvironmentVariable::Plain(Variable {
+            name: Some("base".to_owned()),
+            value: Some(VariableValueSet::Single(VariableValue::String(
+                "https://a.test".to_owned(),
+            ))),
+            disabled: false,
+        });
+        let plain_yaml = environment_variable_value(&plain);
+        assert_eq!(plain_yaml.get("name").and_then(Value::as_str), Some("base"));
+        assert_eq!(
+            plain_yaml.get("value").and_then(Value::as_str),
+            Some("https://a.test")
+        );
+
+        let secret = EnvironmentVariable::Secret(SecretVariable {
+            name: Some("token".to_owned()),
+            value_type: Some(VariableValueType::String),
+            disabled: true,
+        });
+        let secret_yaml = environment_variable_value(&secret);
+        assert_eq!(
+            secret_yaml.get("name").and_then(Value::as_str),
+            Some("token")
+        );
+        assert_eq!(
+            secret_yaml.get("secret").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            secret_yaml.get("type").and_then(Value::as_str),
+            Some("string")
+        );
+        assert_eq!(
+            secret_yaml.get("disabled").and_then(Value::as_bool),
+            Some(true)
+        );
+    }
+}

@@ -346,3 +346,117 @@ fn authentication_value(value: &AuthenticationValue) -> Value {
         _ => Value::Null,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probe_core::{BodyVariant, FileReference, FormField, MultipartPart, RawBody};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn body_summary_and_raw_kind_cover_all_known_variants() {
+        let raw = |kind| {
+            RequestBody::Single(Body::Raw(RawBody {
+                kind,
+                data: "x".to_owned(),
+            }))
+        };
+        assert_eq!(body_summary(None), "<unset>");
+        assert_eq!(body_summary(Some(&raw(RawBodyKind::Json))), "json");
+        assert_eq!(body_summary(Some(&raw(RawBodyKind::Text))), "text");
+        assert_eq!(body_summary(Some(&raw(RawBodyKind::Xml))), "xml");
+        assert_eq!(body_summary(Some(&raw(RawBodyKind::Sparql))), "sparql");
+        assert_eq!(
+            body_summary(Some(&RequestBody::Single(Body::FormUrlEncoded(vec![])))),
+            "form-urlencoded"
+        );
+        assert_eq!(
+            body_summary(Some(&RequestBody::Single(Body::Multipart(vec![])))),
+            "multipart-form"
+        );
+        assert_eq!(
+            body_summary(Some(&RequestBody::Single(Body::File(vec![])))),
+            "file"
+        );
+        assert_eq!(
+            body_summary(Some(&RequestBody::Variants(vec![]))),
+            "variants"
+        );
+    }
+
+    #[test]
+    fn body_json_and_multipart_helpers_preserve_exact_shapes() {
+        assert_eq!(multipart_part_kind(&MultipartPartKind::Text), "text");
+        assert_eq!(multipart_part_kind(&MultipartPartKind::File), "file");
+        assert_eq!(
+            multipart_value_json(&MultipartValue::Single("a".to_owned())),
+            json!("a")
+        );
+        assert_eq!(
+            multipart_value_json(&MultipartValue::Multiple(vec![
+                "a".to_owned(),
+                "b".to_owned()
+            ])),
+            json!(["a", "b"])
+        );
+        let multipart = body_json(&Body::Multipart(vec![MultipartPart {
+            name: "f".to_owned(),
+            kind: MultipartPartKind::File,
+            value: MultipartValue::Multiple(vec!["p1".to_owned()]),
+            content_type: Some("text/plain".to_owned()),
+            disabled: false,
+        }]));
+        assert_eq!(
+            multipart,
+            json!({
+                "type": "multipart-form",
+                "data": [{
+                    "contentType": "text/plain",
+                    "disabled": false,
+                    "name": "f",
+                    "type": "file",
+                    "value": ["p1"],
+                }]
+            })
+        );
+    }
+
+    #[test]
+    fn request_body_json_and_authentication_value_cover_all_variants() {
+        let raw = body_json(&Body::Raw(RawBody {
+            kind: RawBodyKind::Json,
+            data: "{}".to_owned(),
+        }));
+        assert_eq!(raw.get("type"), Some(&json!("json")));
+        assert_eq!(raw_body_kind(&RawBodyKind::Text), "text");
+        let variant = request_body_json(&RequestBody::Variants(vec![BodyVariant {
+            title: "v1".to_owned(),
+            selected: true,
+            body: Body::FormUrlEncoded(vec![FormField {
+                name: "k".to_owned(),
+                value: "v".to_owned(),
+                disabled: false,
+            }]),
+        }]));
+        assert_eq!(variant.get("mode"), Some(&json!("variants")));
+        let file = body_json(&Body::File(vec![FileReference {
+            file_path: "a.bin".to_owned(),
+            content_type: "application/octet-stream".to_owned(),
+            selected: true,
+        }]));
+        assert_eq!(file.get("type"), Some(&json!("file")));
+        let mut map = BTreeMap::new();
+        map.insert("n".to_owned(), AuthenticationValue::Number("42".to_owned()));
+        map.insert("b".to_owned(), AuthenticationValue::Boolean(true));
+        map.insert("u".to_owned(), AuthenticationValue::Null);
+        map.insert(
+            "s".to_owned(),
+            AuthenticationValue::Sequence(vec![AuthenticationValue::String("ok".to_owned())]),
+        );
+        let obj = authentication_value(&AuthenticationValue::Object(map));
+        assert_eq!(obj.get("b"), Some(&json!(true)));
+        assert_eq!(obj.get("n").and_then(|v| v.get("data")), Some(&json!("42")));
+        assert_eq!(obj.get("u"), Some(&Value::Null));
+        assert_eq!(obj.get("s"), Some(&json!(["ok"])));
+    }
+}

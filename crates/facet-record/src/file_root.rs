@@ -94,14 +94,13 @@ pub fn confine(
         outside,
     };
     match confined.body.as_mut() {
-        None => {}
         Some(RequestBody::Single(body)) => root.body(body)?,
         Some(RequestBody::Variants(variants)) => {
             for variant in variants.iter_mut().filter(|variant| variant.selected) {
                 root.body(&mut variant.body)?;
             }
         }
-        Some(_) => {}
+        _ => {}
     }
     Ok(confined)
 }
@@ -244,12 +243,14 @@ mod tests {
 
     fn sent_path(request: &HttpRequest) -> &str {
         let path = match request.body.as_ref() {
-            Some(RequestBody::Single(Body::File(files))) => Some(&files[0].file_path),
-            Some(RequestBody::Single(Body::Multipart(parts))) => match &parts[0].value {
-                MultipartValue::Single(path) => Some(path),
-                MultipartValue::Multiple(paths) => Some(&paths[0]),
-                _ => None,
-            },
+            Some(RequestBody::Single(Body::File(files))) => files.first().map(|f| &f.file_path),
+            Some(RequestBody::Single(Body::Multipart(parts))) => {
+                parts.first().and_then(|part| match &part.value {
+                    MultipartValue::Single(path) => Some(path),
+                    MultipartValue::Multiple(paths) => paths.first(),
+                    _ => None,
+                })
+            }
             _ => None,
         };
         path.map_or_else(|| panic!("no file body"), String::as_str)
