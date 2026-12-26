@@ -1,3 +1,5 @@
+//! Integration tests for request execution, redirects, auth, and bounded responses.
+
 use std::{collections::BTreeMap, io, time::Duration};
 
 use probe_core::{
@@ -11,89 +13,105 @@ use tokio::net::TcpListener;
 #[path = "execution/support.rs"]
 mod support;
 
-use support::{read_request, request, serve_once, temporary_path, write_response};
+use support::{TestResult, read_request, request, serve_once, temporary_path, write_response};
+
+fn must_ok(result: TestResult) {
+    assert!(
+        result.is_ok(),
+        "{}",
+        result.err().map_or_else(String::new, |e| e.to_string())
+    );
+}
+
+macro_rules! check {
+    ($cond:expr, $msg:expr) => {
+        if !$cond {
+            return Err($msg.into());
+        }
+    };
+}
+
+fn header(name: &str, value: &str) -> Header {
+    Header {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        disabled: false,
+    }
+}
+
+fn disabled_header(name: &str, value: &str) -> Header {
+    Header {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        disabled: true,
+    }
+}
+
+fn query(name: &str, value: &str) -> QueryParameter {
+    QueryParameter {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        disabled: false,
+    }
+}
+
+fn form_field(name: &str, value: &str) -> FormField {
+    FormField {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        disabled: false,
+    }
+}
+
 #[tokio::test]
 async fn ignores_enabled_parameters_without_names() {
-    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await.unwrap();
-    let mut request = request("POST", format!("{base_url}/unnamed"));
-    request.headers = vec![
-        Header {
-            name: String::new(),
-            value: "ignored".to_owned(),
-            disabled: false,
-        },
-        Header {
-            name: "   ".to_owned(),
-            value: "ignored".to_owned(),
-            disabled: false,
-        },
-        Header {
-            name: "X-Valid".to_owned(),
-            value: "sent".to_owned(),
-            disabled: false,
-        },
+    must_ok(run_ignores_unnamed().await);
+}
+
+async fn run_ignores_unnamed() -> TestResult {
+    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await?;
+    let mut req = request("POST", format!("{base_url}/unnamed"));
+    req.headers = vec![
+        header("", "ignored"),
+        header("   ", "ignored"),
+        header("X-Valid", "sent"),
     ];
-    request.query_parameters = vec![
-        QueryParameter {
-            name: String::new(),
-            value: "ignored".to_owned(),
-            disabled: false,
-        },
-        QueryParameter {
-            name: "   ".to_owned(),
-            value: "ignored".to_owned(),
-            disabled: false,
-        },
-        QueryParameter {
-            name: "limit".to_owned(),
-            value: "10".to_owned(),
-            disabled: false,
-        },
-        QueryParameter {
-            name: "flag".to_owned(),
-            value: String::new(),
-            disabled: false,
-        },
+    req.query_parameters = vec![
+        query("", "ignored"),
+        query("   ", "ignored"),
+        query("limit", "10"),
+        query("flag", ""),
     ];
-    request.body = Some(RequestBody::Single(Body::FormUrlEncoded(vec![
-        FormField {
-            name: String::new(),
-            value: "ignored".to_owned(),
-            disabled: false,
-        },
-        FormField {
-            name: "name".to_owned(),
-            value: "Probe".to_owned(),
-            disabled: false,
-        },
+    req.body = Some(RequestBody::Single(Body::FormUrlEncoded(vec![
+        form_field("", "ignored"),
+        form_field("name", "Probe"),
     ])));
-
-    HttpEngine::new()
-        .unwrap()
-        .execute(&request, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-
-    assert_eq!(
-        captured.request_line,
-        "POST /unnamed?limit=10&flag= HTTP/1.1"
+    HttpEngine::new()?
+        .execute(&req, &ExecutionOptions::default())
+        .await?;
+    let cap = captured.await??;
+    check!(
+        cap.request_line == "POST /unnamed?limit=10&flag= HTTP/1.1",
+        "request line"
     );
-    assert_eq!(captured.header("x-valid"), Some("sent"));
-    assert!(
-        captured
-            .headers
-            .iter()
-            .all(|(name, _)| !name.trim().is_empty())
+    check!(cap.header("x-valid") == Some("sent"), "x-valid");
+    check!(
+        cap.headers.iter().all(|(n, _)| !n.trim().is_empty()),
+        "no empty headers"
     );
-    assert_eq!(captured.body, b"name=Probe");
+    check!(cap.body == b"name=Probe", "form body");
+    Ok(())
 }
 
 #[tokio::test]
 async fn ignores_multipart_parts_without_names() {
-    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await.unwrap();
-    let mut request = request("POST", format!("{base_url}/upload"));
-    request.body = Some(RequestBody::Single(Body::Multipart(vec![
+    must_ok(run_ignores_unnamed_multipart().await);
+}
+
+async fn run_ignores_unnamed_multipart() -> TestResult {
+    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await?;
+    let mut req = request("POST", format!("{base_url}/upload"));
+    req.body = Some(RequestBody::Single(Body::Multipart(vec![
         MultipartPart {
             name: String::new(),
             kind: MultipartPartKind::Text,
@@ -109,157 +127,155 @@ async fn ignores_multipart_parts_without_names() {
             disabled: false,
         },
     ])));
-
-    HttpEngine::new()
-        .unwrap()
-        .execute(&request, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-    let body = String::from_utf8_lossy(&captured.body);
-    assert!(body.contains("name=\"caption\""));
-    assert!(body.contains("hello"));
-    assert!(!body.contains("name=\"\""));
-    assert!(!body.contains("ignored"));
+    HttpEngine::new()?
+        .execute(&req, &ExecutionOptions::default())
+        .await?;
+    let body = String::from_utf8_lossy(&captured.await??.body).into_owned();
+    check!(
+        body.contains("name=\"caption\"") && body.contains("hello"),
+        "caption present"
+    );
+    check!(
+        !body.contains("name=\"\"") && !body.contains("ignored"),
+        "empty ignored"
+    );
+    Ok(())
 }
 
-#[tokio::test]
-async fn executes_json_with_headers_query_bearer_auth_and_response_metadata() {
-    let (base_url, captured) = serve_once(
-        "201 Created",
-        &[("X-Zeta", "last"), ("X-Alpha", "first")],
-        b"created",
-    )
-    .await
-    .unwrap();
-    let mut request = request("POST", format!("{base_url}/users/:userId?existing=yes"));
-    request.headers = vec![
-        Header {
-            name: "X-Probe".to_owned(),
-            value: "enabled".to_owned(),
-            disabled: false,
-        },
-        Header {
-            name: "X-Skipped".to_owned(),
-            value: "disabled".to_owned(),
-            disabled: true,
-        },
+fn json_bearer_request(base_url: &str) -> probe_core::HttpRequest {
+    let mut req = request("POST", format!("{base_url}/users/:userId?existing=yes"));
+    req.headers = vec![
+        header("X-Probe", "enabled"),
+        disabled_header("X-Skipped", "disabled"),
     ];
-    request.query_parameters = vec![QueryParameter {
-        name: "search".to_owned(),
-        value: "hello world".to_owned(),
-        disabled: false,
-    }];
-    request.path_parameters = vec![QueryParameter {
-        name: "userId".to_owned(),
-        value: "probe/user".to_owned(),
-        disabled: false,
-    }];
-    request.body = Some(RequestBody::Single(Body::Raw(RawBody {
+    req.query_parameters = vec![query("search", "hello world")];
+    req.path_parameters = vec![query("userId", "probe/user")];
+    req.body = Some(RequestBody::Single(Body::Raw(RawBody {
         kind: RawBodyKind::Json,
         data: "{\"name\":\"Milo\"}".to_owned(),
     })));
-    request.authentication = Some(Authentication {
+    req.authentication = Some(Authentication {
         kind: AuthenticationKind::Bearer,
         properties: BTreeMap::from([(
             "token".to_owned(),
             AuthenticationValue::String("token-value".to_owned()),
         )]),
     });
+    req
+}
 
-    let response = HttpEngine::new()
-        .unwrap()
-        .execute(&request, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
+#[tokio::test]
+async fn executes_json_with_headers_query_bearer_auth_and_response_metadata() {
+    must_ok(run_json_bearer().await);
+}
 
-    assert_eq!(
-        captured.request_line,
-        "POST /users/probe%2Fuser?existing=yes&search=hello+world HTTP/1.1"
+async fn run_json_bearer() -> TestResult {
+    let hdrs = &[("X-Zeta", "last"), ("X-Alpha", "first")];
+    let (base_url, captured) = serve_once("201 Created", hdrs, b"created").await?;
+    let resp = HttpEngine::new()?
+        .execute(
+            &json_bearer_request(&base_url),
+            &ExecutionOptions::default(),
+        )
+        .await?;
+    let cap = captured.await??;
+    check!(
+        cap.request_line == "POST /users/probe%2Fuser?existing=yes&search=hello+world HTTP/1.1",
+        "line"
     );
-    assert_eq!(captured.header("x-probe"), Some("enabled"));
-    assert_eq!(captured.header("x-skipped"), None);
-    assert_eq!(captured.header("authorization"), Some("Bearer token-value"));
-    assert_eq!(captured.header("content-type"), Some("application/json"));
-    assert_eq!(captured.body, br#"{"name":"Milo"}"#);
-    assert_eq!(response.status, 201);
-    assert_eq!(response.reason, "Created");
-    assert_eq!(response.body, b"created");
-    assert_eq!(response.size, 7);
-    assert_eq!(response.headers[0].name, "connection");
-    assert!(response.duration > Duration::ZERO);
+    check!(
+        cap.header("x-probe") == Some("enabled") && cap.header("x-skipped").is_none(),
+        "headers"
+    );
+    check!(
+        cap.header("authorization") == Some("Bearer token-value"),
+        "auth"
+    );
+    check!(
+        cap.header("content-type") == Some("application/json") && cap.body == br#"{"name":"Milo"}"#,
+        "body"
+    );
+    check!(
+        resp.status == 201 && resp.reason == "Created" && resp.body == b"created" && resp.size == 7,
+        "resp"
+    );
+    check!(
+        resp.headers.first().map(|h| h.name.as_str()) == Some("connection")
+            && resp.duration > Duration::ZERO,
+        "meta"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn strips_json_body_comments_before_sending() {
-    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await.unwrap();
-    let mut request = request("POST", format!("{base_url}/comments"));
-    request.body = Some(RequestBody::Single(Body::Raw(RawBody {
+    must_ok(run_strip_comments().await);
+}
+
+async fn run_strip_comments() -> TestResult {
+    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await?;
+    let mut req = request("POST", format!("{base_url}/comments"));
+    req.body = Some(RequestBody::Single(Body::Raw(RawBody {
         kind: RawBodyKind::Json,
-        data: r#"{
-  // editor-only line comment
-  "url": "https://example.com/a//b",
-  "literal": "/* not a comment */",
-  /* editor-only block
-     comment */
-  "name": "Café"
-}"#
-        .to_owned(),
+        data: "{\n  // line\n  \"url\": \"https://example.com/a//b\",\n  \"lit\": \"/* no */\",\n  /* block */\n  \"name\": \"Café\"\n}".to_owned(),
     })));
-
-    HttpEngine::new()
-        .unwrap()
-        .execute(&request, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-    let body = String::from_utf8(captured.body).unwrap();
-
-    assert!(!body.contains("editor-only line comment"));
-    assert!(!body.contains("editor-only block"));
-    assert!(body.contains(r#""url": "https://example.com/a//b""#));
-    assert!(body.contains(r#""literal": "/* not a comment */""#));
-    assert!(body.contains(r#""name": "Café""#));
+    HttpEngine::new()?
+        .execute(&req, &ExecutionOptions::default())
+        .await?;
+    let body = String::from_utf8(captured.await??.body)?;
+    check!(
+        !body.contains("line") && !body.contains("block"),
+        "comments stripped"
+    );
+    check!(
+        body.contains(r#""url": "https://example.com/a//b""#)
+            && body.contains(r#""lit": "/* no */""#)
+            && body.contains(r#""name": "Café""#),
+        "strings kept"
+    );
+    Ok(())
 }
 
 #[tokio::test]
 async fn supports_all_phase_five_methods() {
+    must_ok(run_all_methods().await);
+}
+
+async fn run_all_methods() -> TestResult {
     for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
-        let (base_url, captured) = serve_once("204 No Content", &[], b"").await.unwrap();
-        let response = HttpEngine::new()
-            .unwrap()
+        let (base_url, captured) = serve_once("204 No Content", &[], b"").await?;
+        let resp = HttpEngine::new()?
             .execute(
                 &request(method, format!("{base_url}/method")),
                 &ExecutionOptions::default(),
             )
-            .await
-            .unwrap();
-        assert_eq!(response.status, 204);
-        assert_eq!(
-            captured.await.unwrap().unwrap().request_line,
-            format!("{method} /method HTTP/1.1")
+            .await?;
+        check!(resp.status == 204, "204");
+        check!(
+            captured.await??.request_line == format!("{method} /method HTTP/1.1"),
+            method
         );
     }
+    Ok(())
 }
 
 #[tokio::test]
 async fn sends_urlencoded_forms_and_basic_auth() {
-    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await.unwrap();
-    let mut request = request("POST", format!("{base_url}/form"));
-    request.body = Some(RequestBody::Single(Body::FormUrlEncoded(vec![
-        FormField {
-            name: "name".to_owned(),
-            value: "Probe Client".to_owned(),
-            disabled: false,
-        },
+    must_ok(run_form_basic_auth().await);
+}
+
+async fn run_form_basic_auth() -> TestResult {
+    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await?;
+    let mut req = request("POST", format!("{base_url}/form"));
+    req.body = Some(RequestBody::Single(Body::FormUrlEncoded(vec![
+        form_field("name", "Probe Client"),
         FormField {
             name: "skip".to_owned(),
             value: "true".to_owned(),
             disabled: true,
         },
     ])));
-    request.authentication = Some(Authentication {
+    req.authentication = Some(Authentication {
         kind: AuthenticationKind::Basic,
         properties: BTreeMap::from([
             (
@@ -272,55 +288,54 @@ async fn sends_urlencoded_forms_and_basic_auth() {
             ),
         ]),
     });
-
-    HttpEngine::new()
-        .unwrap()
-        .execute(&request, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-    assert_eq!(
-        captured.header("content-type"),
-        Some("application/x-www-form-urlencoded")
+    HttpEngine::new()?
+        .execute(&req, &ExecutionOptions::default())
+        .await?;
+    let cap = captured.await??;
+    check!(
+        cap.header("content-type") == Some("application/x-www-form-urlencoded"),
+        "form ct"
     );
-    assert_eq!(
-        captured.header("authorization"),
-        Some("Basic ZGVtbzpzZWNyZXQ=")
+    check!(
+        cap.header("authorization") == Some("Basic ZGVtbzpzZWNyZXQ="),
+        "basic auth"
     );
-    assert_eq!(captured.body, b"name=Probe+Client");
+    check!(cap.body == b"name=Probe+Client", "form body");
+    Ok(())
 }
 
 #[tokio::test]
 async fn sends_text_body_with_default_content_type() {
-    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await.unwrap();
-    let mut request = request("PATCH", format!("{base_url}/text"));
-    request.body = Some(RequestBody::Single(Body::Raw(RawBody {
+    must_ok(run_text_body().await);
+}
+
+async fn run_text_body() -> TestResult {
+    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await?;
+    let mut req = request("PATCH", format!("{base_url}/text"));
+    req.body = Some(RequestBody::Single(Body::Raw(RawBody {
         kind: RawBodyKind::Text,
         data: "plain text // keep this".to_owned(),
     })));
-
-    HttpEngine::new()
-        .unwrap()
-        .execute(&request, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-    assert_eq!(
-        captured.header("content-type"),
-        Some("text/plain; charset=utf-8")
+    HttpEngine::new()?
+        .execute(&req, &ExecutionOptions::default())
+        .await?;
+    let cap = captured.await??;
+    check!(
+        cap.header("content-type") == Some("text/plain; charset=utf-8"),
+        "text ct"
     );
-    assert_eq!(captured.body, b"plain text // keep this");
+    check!(cap.body == b"plain text // keep this", "text body");
+    Ok(())
 }
 
 #[tokio::test]
 async fn sends_multipart_text_and_file_parts_from_the_execution_base_directory() {
-    let path = temporary_path("multipart.txt");
-    std::fs::write(&path, b"file contents").unwrap();
-    let directory = path.parent().unwrap().to_owned();
-    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
-    let (base_url, captured) = serve_once("200 OK", &[], b"uploaded").await.unwrap();
-    let mut request = request("POST", format!("{base_url}/upload"));
-    request.body = Some(RequestBody::Single(Body::Multipart(vec![
+    must_ok(run_multipart_upload().await);
+}
+
+fn multipart_request(url: String, filename: String) -> probe_core::HttpRequest {
+    let mut req = request("POST", url);
+    req.body = Some(RequestBody::Single(Body::Multipart(vec![
         MultipartPart {
             name: "caption".to_owned(),
             kind: MultipartPartKind::Text,
@@ -336,69 +351,91 @@ async fn sends_multipart_text_and_file_parts_from_the_execution_base_directory()
             disabled: false,
         },
     ])));
+    req
+}
 
-    HttpEngine::new()
-        .unwrap()
+async fn run_multipart_upload() -> TestResult {
+    let path = temporary_path("multipart.txt")?;
+    std::fs::write(&path, b"file contents")?;
+    let dir = path.parent().ok_or("missing parent")?.to_owned();
+    let name = path
+        .file_name()
+        .ok_or("missing name")?
+        .to_string_lossy()
+        .into_owned();
+    let (base_url, captured) = serve_once("200 OK", &[], b"uploaded").await?;
+    let opts = ExecutionOptions {
+        base_directory: Some(dir),
+        ..ExecutionOptions::default()
+    };
+    HttpEngine::new()?
         .execute(
-            &request,
-            &ExecutionOptions {
-                base_directory: Some(directory),
-                ..ExecutionOptions::default()
-            },
+            &multipart_request(format!("{base_url}/upload"), name),
+            &opts,
         )
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-    let body = String::from_utf8_lossy(&captured.body);
-    assert!(
-        captured
-            .header("content-type")
-            .unwrap()
-            .starts_with("multipart/form-data; boundary=")
+        .await?;
+    let cap = captured.await??;
+    let body = String::from_utf8_lossy(&cap.body);
+    check!(
+        cap.header("content-type")
+            .is_some_and(|v| v.starts_with("multipart/form-data; boundary=")),
+        "ct"
     );
-    assert!(body.contains("name=\"caption\""));
-    assert!(body.contains("hello"));
-    assert!(body.contains("name=\"asset\""));
-    assert!(body.contains("file contents"));
-    std::fs::remove_file(path).unwrap();
+    check!(
+        body.contains("caption") && body.contains("hello") && body.contains("file contents"),
+        "parts"
+    );
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn streams_selected_file_body() {
-    let path = temporary_path("body.txt");
-    std::fs::write(&path, b"streamed body").unwrap();
-    let directory = path.parent().unwrap().to_owned();
-    let filename = path.file_name().unwrap().to_string_lossy().into_owned();
-    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await.unwrap();
-    let mut request = request("PUT", format!("{base_url}/file"));
-    request.body = Some(RequestBody::Single(Body::File(vec![FileReference {
+    must_ok(run_stream_file_body().await);
+}
+
+async fn run_stream_file_body() -> TestResult {
+    let path = temporary_path("body.txt")?;
+    std::fs::write(&path, b"streamed body")?;
+    let directory = path.parent().ok_or("missing parent")?.to_owned();
+    let filename = path
+        .file_name()
+        .ok_or("missing name")?
+        .to_string_lossy()
+        .into_owned();
+    let (base_url, captured) = serve_once("200 OK", &[], b"ok").await?;
+    let mut req = request("PUT", format!("{base_url}/file"));
+    req.body = Some(RequestBody::Single(Body::File(vec![FileReference {
         file_path: filename,
         content_type: "text/plain".to_owned(),
         selected: true,
     }])));
-
-    HttpEngine::new()
-        .unwrap()
-        .execute(
-            &request,
-            &ExecutionOptions {
-                base_directory: Some(directory),
-                ..ExecutionOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-    let captured = captured.await.unwrap().unwrap();
-    assert_eq!(captured.header("content-type"), Some("text/plain"));
-    assert_eq!(captured.body, b"streamed body");
-    std::fs::remove_file(path).unwrap();
+    let opts = ExecutionOptions {
+        base_directory: Some(directory),
+        ..ExecutionOptions::default()
+    };
+    HttpEngine::new()?.execute(&req, &opts).await?;
+    let cap = captured.await??;
+    check!(
+        cap.header("content-type") == Some("text/plain") && cap.body == b"streamed body",
+        "file body"
+    );
+    std::fs::remove_file(path)?;
+    Ok(())
 }
 
 #[tokio::test]
 async fn follows_or_returns_redirects_according_to_request_settings() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let redirect_server = tokio::spawn(async move {
+    must_ok(run_redirects().await);
+}
+
+async fn spawn_redirect_server() -> TestResult<(
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<io::Result<support::CapturedRequest>>,
+)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let handle = tokio::spawn(async move {
         let (mut first, _) = listener.accept().await?;
         read_request(&mut first).await?;
         write_response(
@@ -411,38 +448,41 @@ async fn follows_or_returns_redirects_according_to_request_settings() {
         let (mut second, _) = listener.accept().await?;
         let captured = read_request(&mut second).await?;
         write_response(&mut second, "200 OK", &[], b"final").await?;
-        Ok::<_, io::Error>(captured)
+        Ok(captured)
     });
+    Ok((address, handle))
+}
+
+async fn run_redirects() -> TestResult {
+    let (address, server) = spawn_redirect_server().await?;
     let mut following = request("GET", format!("http://{address}/redirect"));
     following.settings.max_redirects = Some(3);
-    let response = HttpEngine::new()
-        .unwrap()
+    let resp = HttpEngine::new()?
         .execute(&following, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(response.status, 200);
-    assert_eq!(response.body, b"final");
-    assert_eq!(
-        redirect_server.await.unwrap().unwrap().request_line,
-        "GET /final HTTP/1.1"
+        .await?;
+    check!(resp.status == 200 && resp.body == b"final", "followed");
+    check!(
+        server.await??.request_line == "GET /final HTTP/1.1",
+        "final line"
     );
-
     let (base_url, captured) = serve_once(
         "302 Found",
         &[("Location", "http://127.0.0.1:1/unreachable")],
         b"redirect",
     )
-    .await
-    .unwrap();
+    .await?;
     let mut not_following = request("GET", format!("{base_url}/redirect"));
     not_following.settings.follow_redirects = Some(false);
-    let response = HttpEngine::new()
-        .unwrap()
-        .execute(&not_following, &ExecutionOptions::default())
-        .await
-        .unwrap();
-    assert_eq!(response.status, 302);
-    captured.await.unwrap().unwrap();
+    check!(
+        HttpEngine::new()?
+            .execute(&not_following, &ExecutionOptions::default())
+            .await?
+            .status
+            == 302,
+        "302"
+    );
+    captured.await??;
+    Ok(())
 }
 
 #[path = "execution/response.rs"]

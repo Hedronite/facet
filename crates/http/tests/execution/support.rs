@@ -11,6 +11,8 @@ use tokio::{
     task::JoinHandle,
 };
 
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
 #[derive(Debug)]
 pub(crate) struct CapturedRequest {
     pub(crate) request_line: String,
@@ -54,7 +56,7 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> io::Result<CapturedR
         }
         read_more(stream, &mut bytes).await?;
     };
-    let header_text = String::from_utf8_lossy(&bytes[..header_end]);
+    let header_text = String::from_utf8_lossy(bytes.get(..header_end).unwrap_or_default());
     let mut lines = header_text.split("\r\n");
     let request_line = lines.next().unwrap_or_default().to_owned();
     let headers: Vec<_> = lines
@@ -62,7 +64,7 @@ pub(crate) async fn read_request(stream: &mut TcpStream) -> io::Result<CapturedR
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.trim().to_owned(), value.trim().to_owned()))
         .collect();
-    let mut encoded_body = bytes[header_end..].to_vec();
+    let mut encoded_body = bytes.get(header_end..).unwrap_or_default().to_vec();
     let body = if let Some(length) = header(&headers, "content-length") {
         let length = length.parse::<usize>().map_err(io::Error::other)?;
         while encoded_body.len() < length {
@@ -107,27 +109,27 @@ pub(crate) fn request(method: &str, url: String) -> HttpRequest {
     }
 }
 
-pub(crate) async fn delayed_server() -> (String, JoinHandle<io::Result<()>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+pub(crate) async fn delayed_server() -> io::Result<(String, JoinHandle<io::Result<()>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await?;
         read_request(&mut stream).await?;
         tokio::time::sleep(Duration::from_secs(10)).await;
         write_response(&mut stream, "200 OK", &[], b"late").await
     });
-    (format!("http://{address}/slow"), handle)
+    Ok((format!("http://{address}/slow"), handle))
 }
 
-pub(crate) fn temporary_path(suffix: &str) -> PathBuf {
+pub(crate) fn temporary_path(suffix: &str) -> io::Result<PathBuf> {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .map_err(io::Error::other)?
         .as_nanos();
-    std::env::temp_dir().join(format!(
+    Ok(std::env::temp_dir().join(format!(
         "probe-http-{}-{unique}-{suffix}",
         std::process::id()
-    ))
+    )))
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -146,7 +148,7 @@ async fn decode_chunked(stream: &mut TcpStream, mut encoded: Vec<u8>) -> io::Res
             }
             read_more(stream, &mut encoded).await?;
         };
-        let line = String::from_utf8_lossy(&encoded[..line_end]);
+        let line = String::from_utf8_lossy(encoded.get(..line_end).unwrap_or_default());
         let size_text = line.split(';').next().unwrap_or_default();
         let size = usize::from_str_radix(size_text.trim(), 16).map_err(io::Error::other)?;
         encoded.drain(..line_end + 2);
@@ -156,7 +158,7 @@ async fn decode_chunked(stream: &mut TcpStream, mut encoded: Vec<u8>) -> io::Res
         while encoded.len() < size + 2 {
             read_more(stream, &mut encoded).await?;
         }
-        decoded.extend_from_slice(&encoded[..size]);
+        decoded.extend_from_slice(encoded.get(..size).unwrap_or_default());
         encoded.drain(..size + 2);
     }
 }
@@ -170,7 +172,7 @@ async fn read_more(stream: &mut TcpStream, bytes: &mut Vec<u8>) -> io::Result<()
             "connection closed while reading request",
         ));
     }
-    bytes.extend_from_slice(&buffer[..count]);
+    bytes.extend_from_slice(buffer.get(..count).unwrap_or_default());
     Ok(())
 }
 
