@@ -599,10 +599,6 @@ fn apply_frozen_more_schema_and_cli_errors() {
 
 #[cfg(unix)]
 #[path = "../../../tests/support/cluster_pki.rs"]
-#[expect(
-    dead_code,
-    reason = "shared cluster_pki helper also exposes client_pem for other tests"
-)]
 mod cluster_pki;
 
 #[cfg(unix)]
@@ -619,6 +615,7 @@ fn apply_frozen_cluster_post_against_mock_https() {
     let tls = sandbox.root().join("tls");
     fs::create_dir_all(&tls).unwrap();
     let pki = cluster_pki::Pki::new(&["127.0.0.1"]);
+    assert!(!pki.client_pem().is_empty());
     let ca_pem = tls.join("ca.pem");
     let server_key = tls.join("server.key");
     let server_pem = tls.join("server.pem");
