@@ -2753,6 +2753,7 @@ name = "probe-http"
 version = "0.5.9"
 dependencies = [
  "probe-core",
+ "proptest",
  "rcgen",
  "reqwest",
  "rustls",

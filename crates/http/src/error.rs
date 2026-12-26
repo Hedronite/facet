@@ -2,6 +2,7 @@ use std::{error::Error, fmt, path::PathBuf};
 
 /// A request-construction, cancellation, timeout, or transport failure.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum HttpError {
     /// Request method is absent.
     MissingMethod,
@@ -72,46 +73,191 @@ impl HttpError {
                 | Self::InvalidRequest(_)
         )
     }
-}
 
-impl fmt::Display for HttpError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn static_message(&self) -> Option<&'static str> {
         match self {
-            Self::MissingMethod => formatter.write_str("HTTP request method is not set"),
-            Self::MissingUrl => formatter.write_str("HTTP request URL is not set"),
+            Self::MissingMethod => Some("HTTP request method is not set"),
+            Self::MissingUrl => Some("HTTP request URL is not set"),
+            Self::Timeout => Some("HTTP request timed out"),
+            Self::Cancelled => Some("HTTP request was cancelled"),
+            _ => None,
+        }
+    }
+
+    fn fmt_request_error(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        match self {
             Self::UnsupportedMethod(method) => {
-                write!(formatter, "unsupported HTTP method: {method}")
+                Some(write!(formatter, "unsupported HTTP method: {method}"))
             }
-            Self::InvalidHeaderName(name) => write!(formatter, "invalid header name: {name}"),
-            Self::InvalidHeaderValue(name) => write!(formatter, "invalid value for header: {name}"),
+            Self::InvalidHeaderName(name) => Some(write!(formatter, "invalid header name: {name}")),
+            Self::InvalidHeaderValue(name) => {
+                Some(write!(formatter, "invalid value for header: {name}"))
+            }
             Self::InvalidBodySelection(message) | Self::InvalidBody(message) => {
-                formatter.write_str(message)
+                Some(formatter.write_str(message))
             }
-            Self::MissingAuthenticationProperty { scheme, property } => {
-                write!(formatter, "{scheme} authentication requires '{property}'")
-            }
-            Self::UnsupportedAuthentication(scheme) => {
-                write!(formatter, "unsupported authentication scheme: {scheme}")
-            }
-            Self::File { path, message } => {
-                write!(formatter, "cannot read '{}': {message}", path.display())
-            }
+            Self::UnsupportedAuthentication(scheme) => Some(write!(
+                formatter,
+                "unsupported authentication scheme: {scheme}"
+            )),
+            _ => None,
+        }
+    }
+
+    fn fmt_auth_or_file(&self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        match self {
+            Self::MissingAuthenticationProperty { scheme, property } => Some(write!(
+                formatter,
+                "{scheme} authentication requires '{property}'"
+            )),
+            Self::File { path, message } => Some(write!(
+                formatter,
+                "cannot read '{}': {message}",
+                path.display()
+            )),
+            Self::ResponseOutput { path, message } => Some(write!(
+                formatter,
+                "cannot write response body to '{}': {message}",
+                path.display()
+            )),
+            _ => None,
+        }
+    }
+
+    fn fmt_transport_error(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
             Self::ClientConfiguration(message) => {
                 write!(formatter, "cannot configure HTTP client: {message}")
             }
             Self::InvalidRequest(message) => {
                 write!(formatter, "cannot construct HTTP request: {message}")
             }
-            Self::Timeout => formatter.write_str("HTTP request timed out"),
-            Self::Cancelled => formatter.write_str("HTTP request was cancelled"),
             Self::Transport(message) => write!(formatter, "HTTP execution failed: {message}"),
-            Self::ResponseOutput { path, message } => write!(
-                formatter,
-                "cannot write response body to '{}': {message}",
-                path.display()
-            ),
+            _ => Ok(()),
         }
     }
 }
 
+impl fmt::Display for HttpError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(message) = self.static_message() {
+            return formatter.write_str(message);
+        }
+        if let Some(result) = self
+            .fmt_request_error(formatter)
+            .or_else(|| self.fmt_auth_or_file(formatter))
+        {
+            return result;
+        }
+        self.fmt_transport_error(formatter)
+    }
+}
+
 impl Error for HttpError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_cases(cases: &[(HttpError, bool, &str)]) {
+        for (error, is_config, expected) in cases {
+            assert_eq!(error.is_configuration(), *is_config, "{expected}");
+            assert_eq!(error.to_string(), *expected, "display mismatch");
+        }
+    }
+
+    #[test]
+    fn display_and_classification_cover_static_and_request_variants() {
+        assert_cases(&[
+            (
+                HttpError::MissingMethod,
+                true,
+                "HTTP request method is not set",
+            ),
+            (HttpError::MissingUrl, true, "HTTP request URL is not set"),
+            (
+                HttpError::UnsupportedMethod("TRACE".to_owned()),
+                true,
+                "unsupported HTTP method: TRACE",
+            ),
+            (
+                HttpError::InvalidHeaderName("bad name".to_owned()),
+                true,
+                "invalid header name: bad name",
+            ),
+            (
+                HttpError::InvalidHeaderValue("x-bad".to_owned()),
+                true,
+                "invalid value for header: x-bad",
+            ),
+            (
+                HttpError::InvalidBodySelection("pick one".to_owned()),
+                true,
+                "pick one",
+            ),
+            (
+                HttpError::InvalidBody("bad body".to_owned()),
+                true,
+                "bad body",
+            ),
+            (
+                HttpError::UnsupportedAuthentication("oauth".to_owned()),
+                true,
+                "unsupported authentication scheme: oauth",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn display_and_classification_cover_io_variants() {
+        assert_cases(&[
+            (
+                HttpError::MissingAuthenticationProperty {
+                    scheme: "basic",
+                    property: "password",
+                },
+                true,
+                "basic authentication requires 'password'",
+            ),
+            (
+                HttpError::File {
+                    path: PathBuf::from("a.bin"),
+                    message: "missing".to_owned(),
+                },
+                true,
+                "cannot read 'a.bin': missing",
+            ),
+            (
+                HttpError::ClientConfiguration("tls".to_owned()),
+                true,
+                "cannot configure HTTP client: tls",
+            ),
+            (
+                HttpError::InvalidRequest("bad url".to_owned()),
+                true,
+                "cannot construct HTTP request: bad url",
+            ),
+        ]);
+    }
+
+    #[test]
+    fn display_and_classification_cover_transport_variants() {
+        assert_cases(&[
+            (HttpError::Timeout, false, "HTTP request timed out"),
+            (HttpError::Cancelled, false, "HTTP request was cancelled"),
+            (
+                HttpError::Transport("reset".to_owned()),
+                false,
+                "HTTP execution failed: reset",
+            ),
+            (
+                HttpError::ResponseOutput {
+                    path: PathBuf::from("out.bin"),
+                    message: "denied".to_owned(),
+                },
+                false,
+                "cannot write response body to 'out.bin': denied",
+            ),
+        ]);
+    }
+}
