@@ -127,6 +127,7 @@ fn variable_usage_human(usage: &VariableUsage) -> String {
         VariableUsage::Multipart { name } => format!("multipart: {name}"),
         VariableUsage::File => "file".to_owned(),
         VariableUsage::Authentication { name } => format!("authentication: {name}"),
+        _ => "unknown".to_owned(),
     }
 }
 
@@ -152,6 +153,7 @@ fn variable_usage_json(usage: &VariableUsage) -> serde_json::Value {
         VariableUsage::Authentication { name } => {
             json!({ "location": "authentication", "name": name })
         }
+        _ => json!({ "location": "unknown" }),
     }
 }
 

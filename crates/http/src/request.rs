@@ -106,6 +106,9 @@ fn selected_body(body: Option<&RequestBody>) -> Result<Option<&Body>, HttpError>
             }
             Ok(Some(&body.body))
         }
+        Some(_) => Err(HttpError::InvalidBodySelection(
+            "unsupported request body variant".to_owned(),
+        )),
     }
 }
 
@@ -159,6 +162,9 @@ async fn apply_body(
             }
             Ok(builder.body(reqwest::Body::from(handle)))
         }
+        _ => Err(HttpError::InvalidBody(
+            "unsupported request body kind".to_owned(),
+        )),
     }
 }
 
@@ -188,9 +194,19 @@ async fn apply_multipart_part(
                         form = add_multipart_file(form, part, path, options).await?;
                     }
                 }
+                _ => {
+                    return Err(HttpError::InvalidBody(format!(
+                        "unsupported multipart value for '{}'",
+                        part.name
+                    )));
+                }
             }
             Ok(form)
         }
+        _ => Err(HttpError::InvalidBody(format!(
+            "unsupported multipart part kind for '{}'",
+            part.name
+        ))),
     }
 }
 
@@ -278,13 +294,14 @@ const fn raw_content_type(kind: &RawBodyKind) -> &'static str {
         RawBodyKind::Text => "text/plain; charset=utf-8",
         RawBodyKind::Xml => "application/xml",
         RawBodyKind::Sparql => "application/sparql-query",
+        _ => "application/octet-stream",
     }
 }
 
 fn raw_body_data(body: &RawBody) -> String {
     match body.kind {
         RawBodyKind::Json => strip_json_comments(&body.data),
-        RawBodyKind::Text | RawBodyKind::Xml | RawBodyKind::Sparql => body.data.clone(),
+        _ => body.data.clone(),
     }
 }
 

@@ -241,6 +241,7 @@ fn body_summary(body: Option<&RequestBody>) -> &'static str {
         Some(RequestBody::Single(Body::Multipart(_))) => "multipart-form",
         Some(RequestBody::Single(Body::File(_))) => "file",
         Some(RequestBody::Variants(_)) => "variants",
+        Some(_) => "<unknown>",
     }
 }
 
@@ -258,6 +259,7 @@ fn request_body_json(body: &RequestBody) -> Value {
                 "title": variant.title,
             })).collect::<Vec<_>>(),
         }),
+        _ => Value::Null,
     }
 }
 
@@ -280,14 +282,8 @@ fn body_json(body: &Body) -> Value {
                 "contentType": part.content_type,
                 "disabled": part.disabled,
                 "name": part.name,
-                "type": match part.kind {
-                    MultipartPartKind::Text => "text",
-                    MultipartPartKind::File => "file",
-                },
-                "value": match &part.value {
-                    MultipartValue::Single(value) => json!(value),
-                    MultipartValue::Multiple(values) => json!(values),
-                },
+                "type": multipart_part_kind(&part.kind),
+                "value": multipart_value_json(&part.value),
             })).collect::<Vec<_>>(),
             "type": "multipart-form",
         }),
@@ -299,6 +295,23 @@ fn body_json(body: &Body) -> Value {
             })).collect::<Vec<_>>(),
             "type": "file",
         }),
+        _ => Value::Null,
+    }
+}
+
+const fn multipart_part_kind(kind: &MultipartPartKind) -> &'static str {
+    match kind {
+        MultipartPartKind::Text => "text",
+        MultipartPartKind::File => "file",
+        _ => "unknown",
+    }
+}
+
+fn multipart_value_json(value: &MultipartValue) -> Value {
+    match value {
+        MultipartValue::Single(value) => json!(value),
+        MultipartValue::Multiple(values) => json!(values),
+        _ => Value::Null,
     }
 }
 
@@ -308,6 +321,7 @@ const fn raw_body_kind(kind: &RawBodyKind) -> &'static str {
         RawBodyKind::Text => "text",
         RawBodyKind::Xml => "xml",
         RawBodyKind::Sparql => "sparql",
+        _ => "unknown",
     }
 }
 
@@ -329,5 +343,6 @@ fn authentication_value(value: &AuthenticationValue) -> Value {
                 .map(|(name, value)| (name.clone(), authentication_value(value)))
                 .collect(),
         ),
+        _ => Value::Null,
     }
 }

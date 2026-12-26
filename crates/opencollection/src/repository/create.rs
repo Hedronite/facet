@@ -249,6 +249,7 @@ fn collection_item_value(item: &CollectionItem) -> Value {
             }
             Value::Mapping(item)
         }
+        _ => Value::Null,
     }
 }
 
@@ -330,5 +331,6 @@ fn environment_variable_value(variable: &EnvironmentVariable) -> Value {
             }
             Value::Mapping(value)
         }
+        _ => Value::Null,
     }
 }

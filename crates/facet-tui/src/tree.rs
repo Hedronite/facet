@@ -295,6 +295,7 @@ fn walk(
                 out.push(Row::Request { key, depth });
             }
         }
+        _ => {}
     }
 }
 
@@ -320,6 +321,7 @@ fn count_requests(folder: &WorkspaceFolder, workspace: &Workspace) -> u32 {
                     }
                 }
                 WorkspaceItemRef::Request(_) => total += 1,
+                _ => {}
             }
         }
     }
@@ -350,24 +352,24 @@ mod tests {
     }
 
     fn request(name: &str) -> CollectionItem {
-        CollectionItem::HttpRequest(HttpRequest {
+        CollectionItem::HttpRequest(Box::new(HttpRequest {
             metadata: ItemMetadata {
                 name: Some(name.to_string()),
                 ..Default::default()
             },
             ..Default::default()
-        })
+        }))
     }
 
     fn request_with_url(name: &str, url: &str) -> CollectionItem {
-        CollectionItem::HttpRequest(HttpRequest {
+        CollectionItem::HttpRequest(Box::new(HttpRequest {
             metadata: ItemMetadata {
                 name: Some(name.to_string()),
                 ..Default::default()
             },
             url: Some(url.to_string()),
             ..Default::default()
-        })
+        }))
     }
 
     #[test]

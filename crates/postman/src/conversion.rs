@@ -149,7 +149,7 @@ fn convert_items(
                             "saved Postman response examples cannot be represented by the current Probe domain",
                         ));
                     }
-                    Ok(CollectionItem::HttpRequest(convert_request(
+                    Ok(CollectionItem::HttpRequest(Box::new(convert_request(
                         item,
                         request,
                         inherited_auth,
@@ -157,7 +157,7 @@ fn convert_items(
                         index,
                         format,
                         diagnostics,
-                    )?))
+                    )?)))
                 }
                 (Some(_), Some(_)) => Err(PostmanImportError::Invalid(format!(
                     "Postman item '{resource_id}' cannot contain both request and child items"

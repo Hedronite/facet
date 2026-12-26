@@ -7,6 +7,7 @@ use crate::{
 };
 
 /// A stable, human-oriented location where a request references a variable.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum VariableUsage {
     /// The HTTP method.
@@ -14,21 +15,39 @@ pub enum VariableUsage {
     /// The request URL.
     Url,
     /// A header name or value.
-    Header { name: String },
+    Header {
+        /// Header name containing the variable reference.
+        name: String,
+    },
     /// A query-parameter name or value.
-    QueryParameter { name: String },
+    QueryParameter {
+        /// Query-parameter name containing the variable reference.
+        name: String,
+    },
     /// A path-parameter name or value.
-    PathParameter { name: String },
+    PathParameter {
+        /// Path-parameter name containing the variable reference.
+        name: String,
+    },
     /// A raw request body.
     Body,
     /// A form-urlencoded field name or value.
-    FormUrlEncoded { name: String },
+    FormUrlEncoded {
+        /// Form field name containing the variable reference.
+        name: String,
+    },
     /// A multipart part name, value, or content type.
-    Multipart { name: String },
+    Multipart {
+        /// Multipart part name containing the variable reference.
+        name: String,
+    },
     /// A file-body path or content type.
     File,
     /// An authentication property, including values nested below it.
-    Authentication { name: String },
+    Authentication {
+        /// Authentication property name containing the variable reference.
+        name: String,
+    },
 }
 
 /// Metadata about one variable referenced by a request.
@@ -49,6 +68,11 @@ pub struct RequestVariableInfo {
 /// A selected environment is inspected through the same validated inheritance chain used by
 /// normal resolution. Disabled declarations shadow inherited declarations but are not defined.
 /// No variable values (including secrets) are read or interpolated.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if environment validation fails, the selected
+/// environment is missing, or a request value contains malformed interpolation syntax.
 pub fn discover_request_variables(
     request: &HttpRequest,
     environments: &[Environment],
@@ -88,6 +112,7 @@ pub fn discover_request_variables(
 /// Transport-locking classification for a request about to leave the
 /// process, decided from variable names only. No variable value enters the
 /// decision or an error.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TransportLock {
     /// Discovery classified every referenced variable: with a selected
@@ -150,6 +175,11 @@ pub fn transport_lock(
 }
 
 /// Clones a request and interpolates every currently supported request-value field.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if a referenced secret is unavailable or
+/// interpolation syntax is malformed.
 pub fn resolve_request(
     request: &HttpRequest,
     environment: &ResolvedEnvironment,
@@ -159,6 +189,11 @@ pub fn resolve_request(
 
 /// Clones a request and interpolates every supported request-value field, rejecting
 /// references that do not have an available value.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if any referenced variable is missing,
+/// a referenced secret is unavailable, or interpolation syntax is malformed.
 pub fn resolve_request_strict(
     request: &HttpRequest,
     environment: &ResolvedEnvironment,
@@ -188,35 +223,60 @@ fn transform_request_strings<E>(
     if let Some(url) = &mut request.url {
         transform(url, &VariableUsage::Url)?;
     }
-    for header in &mut request.headers {
+    transform_header_pairs(&mut request.headers, &mut transform)?;
+    transform_param_pairs(
+        &mut request.query_parameters,
+        |name| VariableUsage::QueryParameter { name },
+        &mut transform,
+    )?;
+    transform_param_pairs(
+        &mut request.path_parameters,
+        |name| VariableUsage::PathParameter { name },
+        &mut transform,
+    )?;
+    if let Some(body) = &mut request.body {
+        transform_body(body, &mut transform)?;
+    }
+    if let Some(authentication) = &mut request.authentication {
+        transform_auth_map(&mut authentication.properties, &mut transform)?;
+    }
+    Ok(())
+}
+
+fn transform_header_pairs<E>(
+    headers: &mut [crate::Header],
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for header in headers {
         let usage = VariableUsage::Header {
             name: header.name.clone(),
         };
         transform(&mut header.name, &usage)?;
         transform(&mut header.value, &usage)?;
     }
-    for parameter in &mut request.query_parameters {
-        let usage = VariableUsage::QueryParameter {
-            name: parameter.name.clone(),
-        };
+    Ok(())
+}
+
+fn transform_param_pairs<E>(
+    parameters: &mut [crate::QueryParameter],
+    make_usage: impl Fn(String) -> VariableUsage,
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for parameter in parameters {
+        let usage = make_usage(parameter.name.clone());
         transform(&mut parameter.name, &usage)?;
         transform(&mut parameter.value, &usage)?;
     }
-    for parameter in &mut request.path_parameters {
-        let usage = VariableUsage::PathParameter {
-            name: parameter.name.clone(),
-        };
-        transform(&mut parameter.name, &usage)?;
-        transform(&mut parameter.value, &usage)?;
-    }
-    if let Some(body) = &mut request.body {
-        transform_body(body, &mut transform)?;
-    }
-    if let Some(authentication) = &mut request.authentication {
-        for (name, value) in &mut authentication.properties {
-            let usage = VariableUsage::Authentication { name: name.clone() };
-            transform_authentication_value(value, &usage, &mut transform)?;
-        }
+    Ok(())
+}
+
+fn transform_auth_map<E>(
+    properties: &mut BTreeMap<String, AuthenticationValue>,
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for (name, value) in properties {
+        let usage = VariableUsage::Authentication { name: name.clone() };
+        transform_authentication_value(value, &usage, transform)?;
     }
     Ok(())
 }
@@ -241,41 +301,58 @@ fn transform_body_value<E>(
     transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
 ) -> Result<(), E> {
     match body {
-        Body::Raw(body) => transform(&mut body.data, &VariableUsage::Body)?,
-        Body::FormUrlEncoded(fields) => {
-            for field in fields {
-                let usage = VariableUsage::FormUrlEncoded {
-                    name: field.name.clone(),
-                };
-                transform(&mut field.name, &usage)?;
-                transform(&mut field.value, &usage)?;
-            }
-        }
-        Body::Multipart(parts) => {
-            for part in parts {
-                let usage = VariableUsage::Multipart {
-                    name: part.name.clone(),
-                };
-                transform(&mut part.name, &usage)?;
-                match &mut part.value {
-                    MultipartValue::Single(value) => transform(value, &usage)?,
-                    MultipartValue::Multiple(values) => {
-                        for value in values {
-                            transform(value, &usage)?;
-                        }
-                    }
+        Body::Raw(body) => transform(&mut body.data, &VariableUsage::Body),
+        Body::FormUrlEncoded(fields) => transform_form_fields(fields, transform),
+        Body::Multipart(parts) => transform_multipart_parts(parts, transform),
+        Body::File(files) => transform_file_refs(files, transform),
+    }
+}
+
+fn transform_form_fields<E>(
+    fields: &mut [crate::FormField],
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for field in fields {
+        let usage = VariableUsage::FormUrlEncoded {
+            name: field.name.clone(),
+        };
+        transform(&mut field.name, &usage)?;
+        transform(&mut field.value, &usage)?;
+    }
+    Ok(())
+}
+
+fn transform_multipart_parts<E>(
+    parts: &mut [crate::MultipartPart],
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for part in parts {
+        let usage = VariableUsage::Multipart {
+            name: part.name.clone(),
+        };
+        transform(&mut part.name, &usage)?;
+        match &mut part.value {
+            MultipartValue::Single(value) => transform(value, &usage)?,
+            MultipartValue::Multiple(values) => {
+                for value in values {
+                    transform(value, &usage)?;
                 }
-                if let Some(content_type) = &mut part.content_type {
-                    transform(content_type, &usage)?;
-                }
             }
         }
-        Body::File(files) => {
-            for file in files {
-                transform(&mut file.file_path, &VariableUsage::File)?;
-                transform(&mut file.content_type, &VariableUsage::File)?;
-            }
+        if let Some(content_type) = &mut part.content_type {
+            transform(content_type, &usage)?;
         }
+    }
+    Ok(())
+}
+
+fn transform_file_refs<E>(
+    files: &mut [crate::FileReference],
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for file in files {
+        transform(&mut file.file_path, &VariableUsage::File)?;
+        transform(&mut file.content_type, &VariableUsage::File)?;
     }
     Ok(())
 }
@@ -287,19 +364,23 @@ fn transform_authentication_value<E>(
 ) -> Result<(), E> {
     match value {
         AuthenticationValue::String(value) | AuthenticationValue::Number(value) => {
-            transform(value, usage)?
+            transform(value, usage)
         }
-        AuthenticationValue::Sequence(values) => {
-            for value in values {
-                transform_authentication_value(value, usage, transform)?;
-            }
-        }
+        AuthenticationValue::Sequence(values) => transform_auth_sequence(values, usage, transform),
         AuthenticationValue::Object(values) => {
-            for value in values.values_mut() {
-                transform_authentication_value(value, usage, transform)?;
-            }
+            transform_auth_sequence(values.values_mut(), usage, transform)
         }
-        AuthenticationValue::Boolean(_) | AuthenticationValue::Null => {}
+        AuthenticationValue::Boolean(_) | AuthenticationValue::Null => Ok(()),
+    }
+}
+
+fn transform_auth_sequence<'a, E>(
+    values: impl IntoIterator<Item = &'a mut AuthenticationValue>,
+    usage: &VariableUsage,
+    transform: &mut impl FnMut(&mut String, &VariableUsage) -> Result<(), E>,
+) -> Result<(), E> {
+    for value in values {
+        transform_authentication_value(value, usage, transform)?;
     }
     Ok(())
 }

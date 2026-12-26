@@ -164,7 +164,7 @@ fn read_items(
             );
             let mut folder = match read.item {
                 Some(CollectionItem::Folder(folder)) => folder,
-                Some(CollectionItem::HttpRequest(_)) => {
+                Some(_) => {
                     return Err(LoadError::InvalidItem {
                         path: folder_config,
                         message: "folder.yml must describe a folder".to_owned(),
@@ -207,7 +207,7 @@ fn read_items(
                             },
                         ));
                     }
-                    CollectionItem::Folder(_) => {
+                    _ => {
                         return Err(LoadError::InvalidItem {
                             path,
                             message: "folders must be represented by directories with folder.yml"
@@ -414,6 +414,7 @@ fn item_sequence(item: &CollectionItem) -> f64 {
     match item {
         CollectionItem::Folder(folder) => folder.metadata.sequence,
         CollectionItem::HttpRequest(request) => request.metadata.sequence,
+        _ => None,
     }
     .unwrap_or(f64::INFINITY)
 }

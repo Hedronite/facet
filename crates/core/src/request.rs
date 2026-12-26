@@ -52,42 +52,46 @@ impl RequestUpdate {
     /// Returns whether every field is unchanged.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.name.is_none()
-            && self.method.is_none()
-            && self.url.is_none()
-            && self.headers.is_none()
-            && self.query_parameters.is_none()
-            && self.path_parameters.is_none()
-            && self.body.is_none()
-            && self.authentication.is_none()
+        matches!(
+            self,
+            Self {
+                name: None,
+                method: None,
+                url: None,
+                headers: None,
+                query_parameters: None,
+                path_parameters: None,
+                body: None,
+                authentication: None,
+            }
+        )
     }
 
     /// Applies the update to a domain request.
     pub fn apply(&self, request: &mut HttpRequest) {
-        if let Some(name) = &self.name {
-            request.metadata.name = Some(name.clone());
-        }
-        if let Some(method) = &self.method {
-            request.method = Some(method.clone());
-        }
-        if let Some(url) = &self.url {
-            request.url = Some(url.clone());
-        }
-        if let Some(headers) = &self.headers {
-            request.headers.clone_from(headers);
-        }
-        if let Some(parameters) = &self.query_parameters {
-            request.query_parameters.clone_from(parameters);
-        }
-        if let Some(parameters) = &self.path_parameters {
-            request.path_parameters.clone_from(parameters);
-        }
-        if let Some(body) = &self.body {
-            request.body.clone_from(body);
-        }
-        if let Some(authentication) = &self.authentication {
-            request.authentication.clone_from(authentication);
-        }
+        apply_cloned(&mut request.metadata.name, self.name.as_ref());
+        apply_cloned(&mut request.method, self.method.as_ref());
+        apply_cloned(&mut request.url, self.url.as_ref());
+        apply_from(&mut request.headers, self.headers.as_ref());
+        apply_from(
+            &mut request.query_parameters,
+            self.query_parameters.as_ref(),
+        );
+        apply_from(&mut request.path_parameters, self.path_parameters.as_ref());
+        apply_from(&mut request.body, self.body.as_ref());
+        apply_from(&mut request.authentication, self.authentication.as_ref());
+    }
+}
+
+fn apply_cloned<T: Clone>(slot: &mut Option<T>, update: Option<&T>) {
+    if let Some(value) = update {
+        *slot = Some(value.clone());
+    }
+}
+
+fn apply_from<T: Clone>(slot: &mut T, update: Option<&T>) {
+    if let Some(value) = update {
+        slot.clone_from(value);
     }
 }
 
@@ -125,6 +129,7 @@ pub struct QueryParameter {
 }
 
 /// A request body represented directly or as selectable variants.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RequestBody {
     /// One body definition.
@@ -145,6 +150,7 @@ pub struct BodyVariant {
 }
 
 /// A supported OpenCollection HTTP body.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Body {
     /// JSON, text, XML, or SPARQL data.
@@ -167,6 +173,7 @@ pub struct RawBody {
 }
 
 /// Raw body types defined by OpenCollection.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RawBodyKind {
     /// JSON text.
@@ -206,6 +213,7 @@ pub struct MultipartPart {
 }
 
 /// Multipart part types.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MultipartPartKind {
     /// A text part.
@@ -215,6 +223,7 @@ pub enum MultipartPartKind {
 }
 
 /// A multipart part value.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MultipartValue {
     /// A single text value or path.
@@ -244,6 +253,7 @@ pub struct Authentication {
 }
 
 /// Authentication schemes defined by OpenCollection.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthenticationKind {
     /// Inherit authentication.
@@ -274,23 +284,30 @@ impl AuthenticationKind {
     /// Returns the OpenCollection scheme name.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        match self {
-            Self::Inherit => "inherit",
-            Self::AwsV4 => "awsv4",
-            Self::Basic => "basic",
-            Self::Wsse => "wsse",
-            Self::Bearer => "bearer",
-            Self::Digest => "digest",
-            Self::Ntlm => "ntlm",
-            Self::ApiKey => "apikey",
-            Self::OAuth1 => "oauth1",
-            Self::OAuth2 => "oauth2",
-            Self::Other(kind) => kind,
+        if let Self::Other(kind) = self {
+            return kind;
         }
+        const NAMES: &[(AuthenticationKind, &str)] = &[
+            (AuthenticationKind::Inherit, "inherit"),
+            (AuthenticationKind::AwsV4, "awsv4"),
+            (AuthenticationKind::Basic, "basic"),
+            (AuthenticationKind::Wsse, "wsse"),
+            (AuthenticationKind::Bearer, "bearer"),
+            (AuthenticationKind::Digest, "digest"),
+            (AuthenticationKind::Ntlm, "ntlm"),
+            (AuthenticationKind::ApiKey, "apikey"),
+            (AuthenticationKind::OAuth1, "oauth1"),
+            (AuthenticationKind::OAuth2, "oauth2"),
+        ];
+        NAMES
+            .iter()
+            .find(|(kind, _)| kind == self)
+            .map_or("", |(_, name)| *name)
     }
 }
 
 /// A serialization-independent authentication property value.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AuthenticationValue {
     /// A string value.

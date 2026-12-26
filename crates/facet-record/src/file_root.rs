@@ -101,6 +101,7 @@ pub fn confine(
                 root.body(&mut variant.body)?;
             }
         }
+        Some(_) => {}
     }
     Ok(confined)
 }
@@ -133,10 +134,11 @@ impl Root<'_> {
                                 self.place(path)?;
                             }
                         }
+                        _ => {}
                     }
                 }
             }
-            Body::Raw(_) | Body::FormUrlEncoded(_) => {}
+            _ => {}
         }
         Ok(())
     }
@@ -241,14 +243,16 @@ mod tests {
     }
 
     fn sent_path(request: &HttpRequest) -> &str {
-        match request.body.as_ref() {
-            Some(RequestBody::Single(Body::File(files))) => &files[0].file_path,
+        let path = match request.body.as_ref() {
+            Some(RequestBody::Single(Body::File(files))) => Some(&files[0].file_path),
             Some(RequestBody::Single(Body::Multipart(parts))) => match &parts[0].value {
-                MultipartValue::Single(path) => path,
-                MultipartValue::Multiple(paths) => &paths[0],
+                MultipartValue::Single(path) => Some(path),
+                MultipartValue::Multiple(paths) => Some(&paths[0]),
+                _ => None,
             },
-            _ => panic!("no file body"),
-        }
+            _ => None,
+        };
+        path.map_or_else(|| panic!("no file body"), String::as_str)
     }
 
     fn refuse(tree: &Tree, request: &HttpRequest) -> Result<HttpRequest, FileRootError> {

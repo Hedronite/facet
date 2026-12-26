@@ -805,7 +805,7 @@ fn project_item(value: Value) -> Result<Option<CollectionItem>, serde_yaml_ng::E
                     _ => {}
                 }
             }
-            Ok(Some(CollectionItem::HttpRequest(HttpRequest {
+            Ok(Some(CollectionItem::HttpRequest(Box::new(HttpRequest {
                 metadata: item.info.into_domain(),
                 method: http.method,
                 url: http.url,
@@ -819,7 +819,7 @@ fn project_item(value: Value) -> Result<Option<CollectionItem>, serde_yaml_ng::E
                 body,
                 authentication,
                 settings,
-            })))
+            }))))
         }
         _ => Ok(None),
     }

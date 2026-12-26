@@ -287,6 +287,7 @@ pub(super) fn environment_replacement_with_retained_secrets(
                 seen.insert(name.to_owned());
                 merged.push(EnvironmentVariable::Plain(updated));
             }
+            _ => {}
         }
     }
     for variable in replacement.variables {
@@ -330,7 +331,7 @@ pub(super) fn apply_environment_replace(
         .iter()
         .filter_map(|variable| match variable {
             EnvironmentVariable::Plain(variable) => Some(variable),
-            EnvironmentVariable::Secret(_) => None,
+            _ => None,
         })
         .collect::<Vec<_>>();
     let mut retained = Vec::new();
@@ -514,6 +515,7 @@ pub(super) fn variable_value_set_yaml(value: &VariableValueSet) -> Value {
                 })
                 .collect(),
         ),
+        _ => Value::Null,
     }
 }
 
@@ -524,6 +526,7 @@ pub(super) fn variable_value_yaml(value: &VariableValue) -> Value {
             ("type", Value::String(kind.as_str().to_owned())),
             ("data", Value::String(data.clone())),
         ]),
+        _ => Value::Null,
     }
 }
 

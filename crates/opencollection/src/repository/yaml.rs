@@ -184,6 +184,7 @@ pub(super) fn request_body_value(body: &RequestBody) -> Value {
                 })
                 .collect(),
         ),
+        _ => Value::Null,
     }
 }
 
@@ -198,6 +199,7 @@ pub(super) fn body_value(body: &Body) -> Value {
                         RawBodyKind::Text => "text",
                         RawBodyKind::Xml => "xml",
                         RawBodyKind::Sparql => "sparql",
+                        _ => "text",
                     }
                     .to_owned(),
                 ),
@@ -225,6 +227,7 @@ pub(super) fn body_value(body: &Body) -> Value {
                 Value::Sequence(files.iter().map(file_reference_value).collect()),
             ),
         ]),
+        _ => Value::Null,
     }
 }
 
@@ -245,6 +248,7 @@ pub(super) fn multipart_part_value(part: &MultipartPart) -> Value {
                 match part.kind {
                     MultipartPartKind::Text => "text",
                     MultipartPartKind::File => "file",
+                    _ => "text",
                 }
                 .to_owned(),
             ),
@@ -256,6 +260,7 @@ pub(super) fn multipart_part_value(part: &MultipartPart) -> Value {
                 MultipartValue::Multiple(values) => {
                     Value::Sequence(values.iter().cloned().map(Value::String).collect())
                 }
+                _ => Value::Null,
             },
         ),
         ("disabled", Value::Bool(part.disabled)),
@@ -316,5 +321,6 @@ pub(super) fn auth_property_value(value: &AuthenticationValue) -> Value {
                 .map(|(name, value)| (Value::String(name.clone()), auth_property_value(value)))
                 .collect(),
         ),
+        _ => Value::Null,
     }
 }

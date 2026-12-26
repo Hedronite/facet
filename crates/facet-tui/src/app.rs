@@ -411,6 +411,7 @@ fn body_kind(request: &HttpRequest) -> BodyKind {
             probe_core::RawBodyKind::Text => BodyKind::Text,
             probe_core::RawBodyKind::Xml => BodyKind::Xml,
             probe_core::RawBodyKind::Sparql => BodyKind::Sparql,
+            _ => BodyKind::Text,
         },
         Some(probe_core::RequestBody::Single(probe_core::Body::FormUrlEncoded(_))) => {
             BodyKind::Form

@@ -433,6 +433,7 @@ fn declared_secret_names(environments: &[Environment], selected: &str) -> Vec<St
                 EnvironmentVariable::Secret(variable) => {
                     (variable.name.as_ref(), !variable.disabled)
                 }
+                _ => (None, false),
             };
             if let Some(name) = name {
                 declarations.insert(name.clone(), secret);
