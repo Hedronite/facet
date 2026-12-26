@@ -13,7 +13,7 @@ cargo-llvm-cov = "0.9.1"
 cargo-mutants = "27.1.0"
 cargo-deny = "0.18.9"
 cargo-fuzz = "0.13.2"
-proptest = "1"
+proptest = "1.12.0"
 kani-verifier = "0.68.0"
 criterion = "0.8"
 # callgrind runner: track the crate you actually install (gungraun-runner or iai-callgrind-runner)

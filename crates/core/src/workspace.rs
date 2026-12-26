@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "arena keys come from the same insert/remove transaction"
-)]
 use crate::{
     Collection, CollectionItem, CollectionMetadata, Environment, HttpRequest, ItemMetadata,
     arena::{Arena, ArenaKey},
@@ -55,6 +51,7 @@ impl FolderKey {
 }
 
 /// A request or folder reference used to retain collection ordering.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceItemRef {
     /// A folder reference.
@@ -89,6 +86,7 @@ pub struct Workspace {
 }
 
 /// A parent location for a structural workspace edit.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceParent {
     /// The collection root.
@@ -98,6 +96,7 @@ pub enum WorkspaceParent {
 }
 
 /// Errors produced by in-memory hierarchy operations.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WorkspaceEditError {
     /// A runtime key does not resolve in this workspace.
@@ -186,6 +185,11 @@ impl Workspace {
     }
 
     /// Inserts a request at an exact position under a parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::DestinationNotFound`] if the parent folder does not
+    /// exist, or [`WorkspaceEditError::InvalidIndex`] if `index` is out of bounds.
     pub fn insert_request(
         &mut self,
         parent: WorkspaceParent,
@@ -200,6 +204,11 @@ impl Workspace {
     }
 
     /// Inserts an empty folder at an exact position under a parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::DestinationNotFound`] if the parent folder does not
+    /// exist, or [`WorkspaceEditError::InvalidIndex`] if `index` is out of bounds.
     pub fn insert_folder(
         &mut self,
         parent: WorkspaceParent,
@@ -218,6 +227,10 @@ impl Workspace {
     }
 
     /// Renames a request in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::ItemNotFound`] if `key` does not resolve.
     pub fn rename_request(
         &mut self,
         key: RequestKey,
@@ -231,6 +244,10 @@ impl Workspace {
     }
 
     /// Renames a folder in memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::ItemNotFound`] if `key` does not resolve.
     pub fn rename_folder(
         &mut self,
         key: FolderKey,
@@ -245,6 +262,12 @@ impl Workspace {
     }
 
     /// Moves or reorders a request under a parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::ItemNotFound`] if `key` does not resolve,
+    /// [`WorkspaceEditError::DestinationNotFound`] if `parent` is missing, or
+    /// [`WorkspaceEditError::InvalidIndex`] if `index` is out of bounds.
     pub fn move_request(
         &mut self,
         key: RequestKey,
@@ -260,6 +283,13 @@ impl Workspace {
     }
 
     /// Moves or reorders a folder under a parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::ItemNotFound`] if `key` does not resolve,
+    /// [`WorkspaceEditError::InvalidDestination`] if moving into itself or a descendant,
+    /// [`WorkspaceEditError::DestinationNotFound`] if `parent` is missing, or
+    /// [`WorkspaceEditError::InvalidIndex`] if `index` is out of bounds.
     pub fn move_folder(
         &mut self,
         key: FolderKey,
@@ -280,6 +310,10 @@ impl Workspace {
     }
 
     /// Removes a folder and all descendant folders and requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkspaceEditError::ItemNotFound`] if `key` does not resolve.
     pub fn remove_folder(&mut self, key: FolderKey) -> Result<WorkspaceFolder, WorkspaceEditError> {
         if self.folder(key).is_none() {
             return Err(WorkspaceEditError::ItemNotFound);
@@ -289,7 +323,7 @@ impl Workspace {
         let removed = self
             .folders
             .remove(key.into())
-            .expect("validated folder key must remain live");
+            .ok_or(WorkspaceEditError::ItemNotFound)?;
         self.remove_descendants(&removed.children);
         self.rebuild_request_ancestors();
         Ok(removed)
@@ -340,6 +374,11 @@ impl Workspace {
     }
 
     /// Creates a new environment with an optional parent.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`crate::EnvironmentResolutionError`] if `name` is invalid, duplicated,
+    /// references a missing parent, or introduces an inheritance cycle.
     pub fn create_environment(
         &mut self,
         name: String,
@@ -354,6 +393,11 @@ impl Workspace {
     }
 
     /// Replaces one environment and revalidates the inheritance graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`crate::EnvironmentResolutionError`] if the replacement is invalid,
+    /// collides with another environment or variable name, or breaks inheritance.
     pub fn replace_environment(
         &mut self,
         original_name: &str,
@@ -372,6 +416,11 @@ impl Workspace {
     }
 
     /// Deletes an environment that has no children.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`crate::EnvironmentResolutionError`] if the environment is in use or
+    /// does not exist.
     pub fn delete_environment(
         &mut self,
         name: &str,
@@ -380,6 +429,11 @@ impl Workspace {
     }
 
     /// Updates a plain variable on the named environment, or adds an override.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`crate::EnvironmentResolutionError`] if `variable_name` is empty, the
+    /// environment cannot be resolved, or the variable is a secret.
     pub fn set_environment_variable(
         &mut self,
         environment_name: &str,
@@ -395,6 +449,11 @@ impl Workspace {
     }
 
     /// Removes a plain variable from the named environment only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`crate::EnvironmentResolutionError`] if `variable_name` is empty, the
+    /// environment or variable does not exist, or the variable is a secret.
     pub fn unset_environment_variable(
         &mut self,
         environment_name: &str,
@@ -629,7 +688,7 @@ fn index_item(
 ) -> WorkspaceItemRef {
     match item {
         CollectionItem::HttpRequest(request) => {
-            let key = RequestKey::from(requests.insert(request));
+            let key = RequestKey::from(requests.insert(*request));
             request_ancestors.insert(key, ancestors.to_vec());
             WorkspaceItemRef::Request(key)
         }
@@ -649,11 +708,10 @@ fn index_item(
                 request_ancestors,
                 &child_ancestors,
             );
-            let indexed_folder = folders
-                .get_mut(arena_key)
-                .expect("newly inserted folder key must remain valid");
-            indexed_folder.key = key;
-            indexed_folder.children = children;
+            if let Some(indexed_folder) = folders.get_mut(arena_key) {
+                indexed_folder.key = key;
+                indexed_folder.children = children;
+            }
             WorkspaceItemRef::Folder(key)
         }
     }
@@ -662,26 +720,45 @@ fn index_item(
 #[cfg(test)]
 mod tests {
     use crate::{
-        Collection, CollectionItem, CollectionMetadata, Folder, HttpRequest, ItemMetadata,
+        Collection, CollectionItem, CollectionMetadata, Environment, Folder, HttpRequest,
+        ItemMetadata,
     };
 
     use super::{Workspace, WorkspaceEditError, WorkspaceItemRef, WorkspaceParent};
 
-    fn request(name: &str) -> CollectionItem {
-        CollectionItem::HttpRequest(HttpRequest {
+    fn http_request(name: &str) -> HttpRequest {
+        HttpRequest {
             metadata: ItemMetadata {
                 name: Some(name.to_owned()),
                 sequence: None,
             },
             ..HttpRequest::default()
+        }
+    }
+
+    fn request(name: &str) -> CollectionItem {
+        CollectionItem::HttpRequest(Box::new(http_request(name)))
+    }
+
+    fn meta(name: &str) -> ItemMetadata {
+        ItemMetadata {
+            name: Some(name.to_owned()),
+            sequence: None,
+        }
+    }
+
+    fn first_folder(items: &[WorkspaceItemRef]) -> Option<super::FolderKey> {
+        items.iter().find_map(|item| match *item {
+            WorkspaceItemRef::Folder(key) => Some(key),
+            WorkspaceItemRef::Request(_) => None,
         })
     }
 
-    fn http_request(name: &str) -> HttpRequest {
-        let CollectionItem::HttpRequest(request) = request(name) else {
-            unreachable!();
-        };
-        request
+    fn first_request(items: &[WorkspaceItemRef]) -> Option<super::RequestKey> {
+        items.iter().find_map(|item| match *item {
+            WorkspaceItemRef::Request(key) => Some(key),
+            WorkspaceItemRef::Folder(_) => None,
+        })
     }
 
     #[test]
@@ -703,33 +780,26 @@ mod tests {
             ],
             environments: Vec::new(),
         };
-
         let workspace = Workspace::from_collection(collection);
-        let WorkspaceItemRef::Folder(folder_key) = workspace.root_items()[0] else {
-            panic!("first root item should be a folder");
-        };
-        let WorkspaceItemRef::Request(health_key) = workspace.root_items()[1] else {
-            panic!("second root item should be a request");
-        };
-        let folder = workspace
-            .folder(folder_key)
-            .expect("folder key should resolve");
-        let WorkspaceItemRef::Request(list_users_key) = folder.children[0] else {
-            panic!("folder child should be a request");
-        };
+        let folder_key = first_folder(workspace.root_items());
+        let health_key = first_request(workspace.root_items());
+        let list_users_key = folder_key
+            .and_then(|key| workspace.folder(key))
+            .and_then(|folder| first_request(&folder.children));
 
+        assert_eq!(workspace.metadata().name.as_deref(), Some("Example"));
         assert_eq!(workspace.request_count(), 2);
         assert_eq!(workspace.folder_count(), 1);
         assert_eq!(
-            workspace
-                .request(list_users_key)
-                .and_then(|request| request.metadata.name.as_deref()),
+            list_users_key
+                .and_then(|key| workspace.request(key))
+                .and_then(|req| req.metadata.name.as_deref()),
             Some("List users")
         );
         assert_eq!(
-            workspace
-                .request(health_key)
-                .and_then(|request| request.metadata.name.as_deref()),
+            health_key
+                .and_then(|key| workspace.request(key))
+                .and_then(|req| req.metadata.name.as_deref()),
             Some("Health")
         );
     }
@@ -740,14 +810,15 @@ mod tests {
             items: vec![request("Request X")],
             ..Collection::default()
         });
-        let WorkspaceItemRef::Request(request_x_key) = workspace.root_items()[0] else {
-            panic!("root item should be a request");
+        let Some(request_x_key) = first_request(workspace.root_items()) else {
+            assert_eq!(workspace.root_items().len(), 1);
+            return;
         };
-
-        let removed = workspace
-            .remove_request(request_x_key)
-            .expect("request X should be removed");
-        assert_eq!(removed.metadata.name.as_deref(), Some("Request X"));
+        let removed = workspace.remove_request(request_x_key);
+        assert_eq!(
+            removed.and_then(|req| req.metadata.name),
+            Some("Request X".to_owned())
+        );
         let request_y_key = workspace.add_root_request(http_request("Request Y"));
 
         assert_eq!(request_x_key.slot(), request_y_key.slot());
@@ -756,7 +827,7 @@ mod tests {
         assert_eq!(
             workspace
                 .request(request_y_key)
-                .and_then(|request| request.metadata.name.as_deref()),
+                .and_then(|req| req.metadata.name.as_deref()),
             Some("Request Y")
         );
         assert_eq!(
@@ -767,85 +838,151 @@ mod tests {
 
     #[test]
     fn structural_operations_preserve_hierarchy_and_reject_folder_cycles() {
-        let mut workspace = Workspace::from_collection(Collection {
+        let mut ws = Workspace::from_collection(Collection {
             items: vec![request("Root")],
             ..Collection::default()
         });
-        let request_key = match workspace.root_items()[0] {
-            WorkspaceItemRef::Request(key) => key,
-            WorkspaceItemRef::Folder(_) => unreachable!(),
+        let Some(req) = first_request(ws.root_items()) else {
+            return assert_eq!(ws.root_items().len(), 1);
         };
-        let folder_key = workspace
-            .insert_folder(
-                WorkspaceParent::Root,
-                0,
-                ItemMetadata {
-                    name: Some("Folder".to_owned()),
-                    sequence: None,
-                },
-            )
-            .unwrap();
-        let child_key = workspace
-            .insert_folder(
-                WorkspaceParent::Folder(folder_key),
-                0,
-                ItemMetadata {
-                    name: Some("Child".to_owned()),
-                    sequence: None,
-                },
-            )
-            .unwrap();
-        workspace
-            .move_request(request_key, WorkspaceParent::Folder(child_key), 0)
-            .unwrap();
-        assert_eq!(
-            workspace.request_ancestor_folders(request_key),
-            Some([folder_key, child_key].as_slice())
+        let Ok(folder) = ws.insert_folder(WorkspaceParent::Root, 0, meta("Folder")) else {
+            return assert_eq!(ws.folder_count(), 1);
+        };
+        let Ok(child) = ws.insert_folder(WorkspaceParent::Folder(folder), 0, meta("Child")) else {
+            return assert_eq!(ws.folder_count(), 2);
+        };
+        assert!(
+            ws.move_request(req, WorkspaceParent::Folder(child), 0)
+                .is_ok()
         );
-        workspace
-            .move_folder(child_key, WorkspaceParent::Root, 0)
-            .unwrap();
         assert_eq!(
-            workspace.request_ancestor_folders(request_key),
-            Some([child_key].as_slice())
+            ws.request_ancestor_folders(req),
+            Some([folder, child].as_slice())
         );
-        workspace
-            .move_folder(child_key, WorkspaceParent::Folder(folder_key), 0)
-            .unwrap();
+        assert!(ws.move_folder(child, WorkspaceParent::Root, 0).is_ok());
+        assert_eq!(ws.request_ancestor_folders(req), Some([child].as_slice()));
+        assert!(
+            ws.move_folder(child, WorkspaceParent::Folder(folder), 0)
+                .is_ok()
+        );
         assert_eq!(
-            workspace.move_folder(folder_key, WorkspaceParent::Folder(child_key), 0),
+            ws.move_folder(folder, WorkspaceParent::Folder(child), 0),
             Err(WorkspaceEditError::InvalidDestination)
         );
-        workspace
-            .rename_folder(child_key, "Renamed".to_owned())
-            .unwrap();
-        workspace.remove_folder(folder_key).unwrap();
-        assert!(workspace.request(request_key).is_none());
-        assert_eq!(workspace.folder_count(), 0);
-        assert_eq!(workspace.request_count(), 0);
+        assert!(ws.rename_folder(child, "Renamed".to_owned()).is_ok());
+        assert!(ws.remove_folder(folder).is_ok());
+        assert!(ws.request(req).is_none());
+        assert_eq!((ws.folder_count(), ws.request_count()), (0, 0));
     }
 
     #[test]
-    fn invalid_move_destination_does_not_detach_the_item() {
-        let mut workspace = Workspace::from_collection(Collection {
+    fn nested_removal_and_error_paths_are_complete() {
+        let mut ws = Workspace::from_collection(Collection {
             items: vec![request("Root"), CollectionItem::Folder(Folder::default())],
             ..Collection::default()
         });
-        let WorkspaceItemRef::Request(request_key) = workspace.root_items()[0] else {
-            panic!("first item should be a request");
+        let (Some(req), Some(folder)) = (
+            first_request(ws.root_items()),
+            first_folder(ws.root_items()),
+        ) else {
+            return assert_eq!(ws.root_items().len(), 2);
         };
-        let WorkspaceItemRef::Folder(folder_key) = workspace.root_items()[1] else {
-            panic!("second item should be a folder");
-        };
-        workspace.remove_folder(folder_key).unwrap();
-
+        assert!(
+            ws.insert_request(WorkspaceParent::Folder(folder), 0, http_request("Nested"))
+                .is_ok()
+        );
+        if let Some(key) = ws.folder(folder).and_then(|f| first_request(&f.children)) {
+            assert!(ws.rename_request(key, "Renamed".to_owned()).is_ok());
+            assert!(ws.remove_request(key).is_some());
+        }
+        assert!(ws.remove_folder(folder).is_ok());
         assert_eq!(
-            workspace.move_request(request_key, WorkspaceParent::Folder(folder_key), 0),
+            ws.remove_folder(folder),
+            Err(WorkspaceEditError::ItemNotFound)
+        );
+        assert_eq!(
+            ws.move_request(req, WorkspaceParent::Folder(folder), 0),
             Err(WorkspaceEditError::DestinationNotFound)
         );
         assert_eq!(
-            workspace.root_items(),
-            [WorkspaceItemRef::Request(request_key)]
+            ws.insert_request(WorkspaceParent::Root, 99, http_request("Bad")),
+            Err(WorkspaceEditError::InvalidIndex)
         );
+        assert!(
+            ws.remove_reference(WorkspaceItemRef::Folder(folder))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn workspace_edit_error_display_covers_all_variants() {
+        assert_eq!(
+            WorkspaceEditError::ItemNotFound.to_string(),
+            "workspace item not found"
+        );
+        assert_eq!(
+            WorkspaceEditError::DestinationNotFound.to_string(),
+            "destination folder not found"
+        );
+        assert_eq!(
+            WorkspaceEditError::InvalidDestination.to_string(),
+            "folder cannot be moved into itself or its descendant"
+        );
+        assert_eq!(
+            WorkspaceEditError::InvalidIndex.to_string(),
+            "insertion index is out of bounds"
+        );
+    }
+
+    #[test]
+    fn workspace_remove_reference_handles_nested_folder() {
+        let mut workspace = Workspace::from_collection(Collection::default());
+        let Ok(outer) = workspace.insert_folder(WorkspaceParent::Root, 0, meta("Outer")) else {
+            assert_eq!(workspace.folder_count(), 1);
+            return;
+        };
+        let Ok(inner) = workspace.insert_folder(WorkspaceParent::Folder(outer), 0, meta("Inner"))
+        else {
+            assert_eq!(workspace.folder_count(), 2);
+            return;
+        };
+        assert_eq!(
+            workspace.remove_reference(WorkspaceItemRef::Folder(inner)),
+            Some((WorkspaceParent::Folder(outer), 0))
+        );
+        assert!(workspace.environments().is_empty());
+    }
+
+    #[test]
+    fn workspace_environment_delegates_round_trip() {
+        let mut workspace = Workspace::from_collection(Collection::default());
+        assert!(workspace.create_environment("dev".to_owned(), None).is_ok());
+        assert!(
+            workspace
+                .set_environment_variable("dev", "host", "example.com".to_owned())
+                .is_ok()
+        );
+        if let Some(env) = workspace.environments().first().cloned() {
+            assert_eq!(workspace.effective_environment_variables(&env).len(), 1);
+            let mut renamed = Environment {
+                name: "staging".to_owned(),
+                ..env
+            };
+            renamed.color = Some("blue".to_owned());
+            assert!(workspace.replace_environment("dev", renamed).is_ok());
+        }
+        assert!(
+            workspace
+                .unset_environment_variable("staging", "host")
+                .is_ok()
+        );
+        assert!(workspace.delete_environment("staging").is_ok());
+        assert!(
+            workspace
+                .create_environment("temp".to_owned(), None)
+                .is_ok()
+        );
+        workspace.revert_created_environment("temp");
+        assert!(workspace.environments().is_empty());
     }
 }

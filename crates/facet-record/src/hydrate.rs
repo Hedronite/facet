@@ -433,6 +433,7 @@ fn declared_secret_names(environments: &[Environment], selected: &str) -> Vec<St
                 EnvironmentVariable::Secret(variable) => {
                     (variable.name.as_ref(), !variable.disabled)
                 }
+                _ => (None, false),
             };
             if let Some(name) = name {
                 declarations.insert(name.clone(), secret);
@@ -737,6 +738,21 @@ mod tests {
             declared_secret_names(&environments, environment),
             vec!["kept".to_owned()],
             "a plain child removes its parent secret name"
+        );
+    }
+
+    #[test]
+    fn declared_secrets_stop_on_cycles_and_missing_parents() {
+        let a = environment_with("a", Some("b"), vec![secret("alpha", false)]);
+        let b = environment_with("b", Some("a"), vec![secret("beta", false)]);
+        assert_eq!(
+            declared_secret_names(&[a, b], "a"),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        let orphan = environment_with("orphan", Some("missing"), vec![secret("gamma", false)]);
+        assert_eq!(
+            declared_secret_names(&[orphan], "orphan"),
+            vec!["gamma".to_owned()]
         );
     }
 

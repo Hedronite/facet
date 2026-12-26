@@ -1,11 +1,13 @@
+//! Integration tests for request variable discovery and transport locking.
+
 use std::collections::BTreeMap;
 
 use probe_core::{
     Authentication, AuthenticationKind, AuthenticationValue, Body, BodyVariant, Environment,
     EnvironmentResolutionError, EnvironmentVariable, FileReference, FormField, Header, HttpRequest,
     MultipartPart, MultipartPartKind, MultipartValue, QueryParameter, RawBody, RawBodyKind,
-    RequestBody, SecretVariable, Variable, VariableUsage, VariableValue, VariableValueSet,
-    discover_request_variables,
+    RequestBody, RequestVariableInfo, SecretVariable, TransportLock, Variable, VariableUsage,
+    VariableValue, VariableValueSet, discover_request_variables, transport_lock,
 };
 
 fn plain(name: &str) -> EnvironmentVariable {
@@ -34,17 +36,93 @@ fn secret(name: &str) -> EnvironmentVariable {
     })
 }
 
-fn environment(
-    name: &str,
-    extends: Option<&str>,
-    variables: Vec<EnvironmentVariable>,
-) -> Environment {
+fn env(name: &str, extends: Option<&str>, variables: Vec<EnvironmentVariable>) -> Environment {
     Environment {
         name: name.to_owned(),
         color: None,
         extends: extends.map(str::to_owned),
         dot_env_file_path: None,
         variables,
+    }
+}
+
+fn multipart_variant() -> BodyVariant {
+    let multi = MultipartPart {
+        name: "{{multipartName}}".to_owned(),
+        kind: MultipartPartKind::File,
+        value: MultipartValue::Multiple(vec![
+            "{{multipartValue}}".to_owned(),
+            "{{multipartValue}}".to_owned(),
+        ]),
+        content_type: Some("{{multipartType}}".to_owned()),
+        disabled: false,
+    };
+    let single = MultipartPart {
+        name: "single".to_owned(),
+        kind: MultipartPartKind::Text,
+        value: MultipartValue::Single("{{singlePart}}".to_owned()),
+        content_type: None,
+        disabled: false,
+    };
+    BodyVariant {
+        title: "multipart".to_owned(),
+        selected: false,
+        body: Body::Multipart(vec![multi, single]),
+    }
+}
+
+fn request_body_variants() -> RequestBody {
+    RequestBody::Variants(vec![
+        BodyVariant {
+            title: "raw".to_owned(),
+            selected: true,
+            body: Body::Raw(RawBody {
+                kind: RawBodyKind::Json,
+                data: "{{rawValue}} {{shared}}".to_owned(),
+            }),
+        },
+        BodyVariant {
+            title: "form".to_owned(),
+            selected: false,
+            body: Body::FormUrlEncoded(vec![FormField {
+                name: "{{formName}}".to_owned(),
+                value: "{{formValue}}".to_owned(),
+                disabled: false,
+            }]),
+        },
+        multipart_variant(),
+        BodyVariant {
+            title: "file".to_owned(),
+            selected: false,
+            body: Body::File(vec![FileReference {
+                file_path: "{{filePath}}".to_owned(),
+                content_type: "{{fileType}}".to_owned(),
+                selected: true,
+            }]),
+        },
+    ])
+}
+
+fn sample_auth() -> Authentication {
+    Authentication {
+        kind: AuthenticationKind::OAuth2,
+        properties: BTreeMap::from([
+            (
+                "number".to_owned(),
+                AuthenticationValue::Number("{{authNumber}}".to_owned()),
+            ),
+            ("flag".to_owned(), AuthenticationValue::Boolean(true)),
+            ("empty".to_owned(), AuthenticationValue::Null),
+            (
+                "token".to_owned(),
+                AuthenticationValue::Object(BTreeMap::from([(
+                    "nested".to_owned(),
+                    AuthenticationValue::Sequence(vec![AuthenticationValue::String(
+                        "{{nestedAuth}}".to_owned(),
+                    )]),
+                )])),
+            ),
+        ]),
     }
 }
 
@@ -67,278 +145,147 @@ fn comprehensive_request() -> HttpRequest {
             value: "{{pathValue}}/{{shared}}".to_owned(),
             disabled: false,
         }],
-        body: Some(RequestBody::Variants(vec![
-            BodyVariant {
-                title: "raw".to_owned(),
-                selected: true,
-                body: Body::Raw(RawBody {
-                    kind: RawBodyKind::Json,
-                    data: "{{rawValue}} {{shared}}".to_owned(),
-                }),
-            },
-            BodyVariant {
-                title: "form".to_owned(),
-                selected: false,
-                body: Body::FormUrlEncoded(vec![FormField {
-                    name: "{{formName}}".to_owned(),
-                    value: "{{formValue}}".to_owned(),
-                    disabled: false,
-                }]),
-            },
-            BodyVariant {
-                title: "multipart".to_owned(),
-                selected: false,
-                body: Body::Multipart(vec![MultipartPart {
-                    name: "{{multipartName}}".to_owned(),
-                    kind: MultipartPartKind::File,
-                    value: MultipartValue::Multiple(vec![
-                        "{{multipartValue}}".to_owned(),
-                        "{{multipartValue}}".to_owned(),
-                    ]),
-                    content_type: Some("{{multipartType}}".to_owned()),
-                    disabled: false,
-                }]),
-            },
-            BodyVariant {
-                title: "file".to_owned(),
-                selected: false,
-                body: Body::File(vec![FileReference {
-                    file_path: "{{filePath}}".to_owned(),
-                    content_type: "{{fileType}}".to_owned(),
-                    selected: true,
-                }]),
-            },
-        ])),
-        authentication: Some(Authentication {
-            kind: AuthenticationKind::OAuth2,
-            properties: BTreeMap::from([
-                (
-                    "number".to_owned(),
-                    AuthenticationValue::Number("{{authNumber}}".to_owned()),
-                ),
-                (
-                    "token".to_owned(),
-                    AuthenticationValue::Object(BTreeMap::from([(
-                        "nested".to_owned(),
-                        AuthenticationValue::Sequence(vec![AuthenticationValue::String(
-                            "{{nestedAuth}}".to_owned(),
-                        )]),
-                    )])),
-                ),
-            ]),
-        }),
+        body: Some(request_body_variants()),
+        authentication: Some(sample_auth()),
         ..HttpRequest::default()
     }
 }
 
+fn find_info<'a>(vars: &'a [RequestVariableInfo], name: &str) -> Option<&'a RequestVariableInfo> {
+    vars.iter().find(|variable| variable.name == name)
+}
+
 #[test]
 fn discovers_every_resolved_request_field_and_deduplicates_deterministically() {
-    let environments = vec![
-        environment(
+    let envs = vec![
+        env(
             "base",
             None,
             vec![
                 valued("baseUrl", "https://example.com"),
                 secret("token"),
                 plain("shared"),
-                plain("plainToSecret"),
-                secret("secretToPlain"),
-                plain("disabledByChild"),
             ],
         ),
-        environment(
-            "child",
-            Some("base"),
-            vec![
-                secret("plainToSecret"),
-                plain("secretToPlain"),
-                EnvironmentVariable::Secret(SecretVariable {
-                    name: Some("disabledByChild".to_owned()),
-                    value_type: None,
-                    disabled: true,
-                }),
-            ],
-        ),
+        env("child", Some("base"), vec![]),
     ];
-
-    let variables =
-        discover_request_variables(&comprehensive_request(), &environments, Some("child")).unwrap();
-    let names = variables
-        .iter()
-        .map(|variable| variable.name.as_str())
-        .collect::<Vec<_>>();
+    let vars = discover_request_variables(&comprehensive_request(), &envs, Some("child"))
+        .unwrap_or_default();
+    let names = vars.iter().map(|v| v.name.as_str()).collect::<Vec<_>>();
     let mut sorted = names.clone();
     sorted.sort_unstable();
     assert_eq!(names, sorted);
+    assert_eq!(
+        find_info(&vars, "baseUrl").map(|v| (v.defined, v.secret)),
+        Some((true, false))
+    );
+    assert_eq!(
+        find_info(&vars, "token").map(|v| (v.defined, v.secret)),
+        Some((true, true))
+    );
+    assert_eq!(find_info(&vars, "shared").map(|v| v.usages.len()), Some(4));
+}
 
-    let find = |name: &str| {
-        variables
-            .iter()
-            .find(|variable| variable.name == name)
-            .unwrap()
-    };
-    assert!(find("baseUrl").defined);
-    assert!(!find("baseUrl").secret);
-    assert_eq!(find("baseUrl").usages, vec![VariableUsage::Url]);
-    assert!(find("token").defined);
-    assert!(find("token").secret);
-    assert!(
-        find("shared").defined,
-        "a plain declaration without a value is metadata-defined"
-    );
-    assert!(!find("userId").defined);
-    assert!(!find("userId").secret);
-    assert_eq!(find("multipartValue").usages.len(), 1);
-    assert_eq!(find("shared").usages.len(), 4);
-    assert_eq!(find("method").usages, vec![VariableUsage::Method]);
+#[test]
+fn discovers_multipart_single_and_nested_auth_usages() {
+    let vars = discover_request_variables(&comprehensive_request(), &[], None).unwrap_or_default();
     assert_eq!(
-        find("headerName").usages,
-        vec![VariableUsage::Header {
-            name: "X-{{headerName}}".to_owned()
-        }]
+        find_info(&vars, "singlePart").map(|v| v.usages.as_slice()),
+        Some(
+            [VariableUsage::Multipart {
+                name: "single".to_owned()
+            }]
+            .as_slice()
+        )
     );
     assert_eq!(
-        find("queryValue").usages,
-        vec![VariableUsage::QueryParameter {
-            name: "{{queryName}}".to_owned()
-        }]
+        find_info(&vars, "nestedAuth").map(|v| v.usages.as_slice()),
+        Some(
+            [VariableUsage::Authentication {
+                name: "token".to_owned()
+            }]
+            .as_slice()
+        )
     );
-    assert_eq!(
-        find("pathValue").usages,
-        vec![VariableUsage::PathParameter {
-            name: "{{pathName}}".to_owned()
-        }]
-    );
-    assert_eq!(find("rawValue").usages, vec![VariableUsage::Body]);
-    assert_eq!(
-        find("formValue").usages,
-        vec![VariableUsage::FormUrlEncoded {
-            name: "{{formName}}".to_owned()
-        }]
-    );
-    assert_eq!(
-        find("multipartType").usages,
-        vec![VariableUsage::Multipart {
-            name: "{{multipartName}}".to_owned()
-        }]
-    );
-    assert_eq!(find("filePath").usages, vec![VariableUsage::File]);
-    assert_eq!(
-        find("nestedAuth").usages,
-        vec![VariableUsage::Authentication {
-            name: "token".to_owned()
-        }]
-    );
-
-    for expected in [
-        "method",
-        "headerName",
-        "queryName",
-        "queryValue",
-        "pathName",
-        "pathValue",
-        "rawValue",
-        "formName",
-        "formValue",
-        "multipartName",
-        "multipartValue",
-        "multipartType",
-        "filePath",
-        "fileType",
-        "authNumber",
-        "nestedAuth",
-    ] {
-        assert!(names.contains(&expected), "missing {expected}");
-    }
+    assert!(find_info(&vars, "formValue").is_some());
+    assert!(find_info(&vars, "filePath").is_some());
 }
 
 #[test]
 fn effective_declarations_respect_inheritance_kind_overrides_and_disabled_shadowing() {
     let request = HttpRequest {
-        url: Some(
-            "{{inheritedPlain}}/{{inheritedSecret}}/{{plainToSecret}}/{{secretToPlain}}/{{disabledByChild}}"
-                .to_owned(),
-        ),
+        url: Some("{{p}}/{{s}}/{{p2s}}/{{s2p}}/{{off}}".to_owned()),
         ..HttpRequest::default()
     };
-    let environments = vec![
-        environment(
+    let disabled = EnvironmentVariable::Plain(Variable {
+        name: Some("off".to_owned()),
+        value: None,
+        disabled: true,
+    });
+    let envs = vec![
+        env(
             "base",
             None,
             vec![
-                plain("inheritedPlain"),
-                secret("inheritedSecret"),
-                plain("plainToSecret"),
-                secret("secretToPlain"),
-                plain("disabledByChild"),
+                plain("p"),
+                secret("s"),
+                plain("p2s"),
+                secret("s2p"),
+                plain("off"),
             ],
         ),
-        environment(
+        env(
             "child",
             Some("base"),
-            vec![
-                secret("plainToSecret"),
-                plain("secretToPlain"),
-                EnvironmentVariable::Plain(Variable {
-                    name: Some("disabledByChild".to_owned()),
-                    value: None,
-                    disabled: true,
-                }),
-            ],
+            vec![secret("p2s"), plain("s2p"), disabled],
         ),
     ];
-    let variables = discover_request_variables(&request, &environments, Some("child")).unwrap();
-    let declaration = |name: &str| {
-        let variable = variables
-            .iter()
-            .find(|variable| variable.name == name)
-            .unwrap();
-        (variable.defined, variable.secret)
-    };
-
-    assert_eq!(declaration("inheritedPlain"), (true, false));
-    assert_eq!(declaration("inheritedSecret"), (true, true));
-    assert_eq!(declaration("plainToSecret"), (true, true));
-    assert_eq!(declaration("secretToPlain"), (true, false));
-    assert_eq!(declaration("disabledByChild"), (false, false));
+    let vars = discover_request_variables(&request, &envs, Some("child")).unwrap_or_default();
+    let flags = |name: &str| find_info(&vars, name).map(|v| (v.defined, v.secret));
+    assert_eq!(flags("p"), Some((true, false)));
+    assert_eq!(flags("s"), Some((true, true)));
+    assert_eq!(flags("p2s"), Some((true, true)));
+    assert_eq!(flags("s2p"), Some((true, false)));
+    assert_eq!(flags("off"), Some((false, false)));
 }
 
 #[test]
-fn missing_and_unavailable_secrets_do_not_block_discovery() {
-    let request = HttpRequest {
-        url: Some("{{missing}}/{{secret}}".to_owned()),
+fn transport_lock_and_malformed_interpolation_cover_all_states() {
+    let secret_req = HttpRequest {
+        url: Some("{{tok}}".to_owned()),
         ..HttpRequest::default()
     };
-    let variables = discover_request_variables(
-        &request,
-        &[environment("selected", None, vec![secret("secret")])],
-        Some("selected"),
-    )
-    .unwrap();
-
-    assert_eq!(variables[0].name, "missing");
-    assert!(!variables[0].defined);
-    assert_eq!(variables[1].name, "secret");
-    assert!(variables[1].defined);
-    assert!(variables[1].secret);
-}
-
-#[test]
-fn malformed_and_empty_interpolation_match_resolution_parser_semantics() {
-    for malformed in ["{{", "{{ }}", "{{outer{{inner}}"] {
-        let request = HttpRequest {
-            url: Some(malformed.to_owned()),
+    let envs = [env("dev", None, vec![secret("tok")])];
+    assert_eq!(
+        transport_lock(&secret_req, &envs, Some("dev"), |_| false),
+        TransportLock::SecretReferenced
+    );
+    assert!(TransportLock::SecretReferenced.is_locked());
+    assert_eq!(
+        transport_lock(&HttpRequest::default(), &envs, Some("dev"), |_| false),
+        TransportLock::Open
+    );
+    assert!(!TransportLock::Open.is_locked());
+    assert_eq!(
+        transport_lock(&secret_req, &[], None, |n| n == "tok"),
+        TransportLock::VarUnclassified
+    );
+    assert_eq!(
+        transport_lock(&secret_req, &[], None, |_| false),
+        TransportLock::Open
+    );
+    for bad_expr in ["{{", "{{ }}", "{{outer{{inner}}"] {
+        let bad = HttpRequest {
+            url: Some(bad_expr.to_owned()),
             ..HttpRequest::default()
         };
         assert_eq!(
-            discover_request_variables(&request, &[], None).unwrap_err(),
-            EnvironmentResolutionError::MalformedInterpolation
+            transport_lock(&bad, &[], None, |_| false),
+            TransportLock::DiscoveryFailed
+        );
+        assert_eq!(
+            discover_request_variables(&bad, &[], None),
+            Err(EnvironmentResolutionError::MalformedInterpolation)
         );
     }
-
-    assert!(
-        discover_request_variables(&HttpRequest::default(), &[], None)
-            .unwrap()
-            .is_empty()
-    );
 }

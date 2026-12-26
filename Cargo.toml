@@ -77,3 +77,6 @@ must_use_candidate = "allow"
 module_inception = "allow"
 enum_glob_use = "allow"
 
+
+[workspace.dependencies]
+proptest = "1.12.0"

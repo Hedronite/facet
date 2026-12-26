@@ -142,7 +142,7 @@ fn parses_bodies_authentication_and_environments() {
         .iter()
         .map(|item| match item {
             CollectionItem::HttpRequest(request) => request,
-            CollectionItem::Folder(_) => panic!("fixture should contain only requests"),
+            _ => panic!("fixture should contain only requests"),
         })
         .collect();
     assert_eq!(requests.len(), 5);

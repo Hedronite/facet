@@ -411,6 +411,7 @@ fn body_kind(request: &HttpRequest) -> BodyKind {
             probe_core::RawBodyKind::Text => BodyKind::Text,
             probe_core::RawBodyKind::Xml => BodyKind::Xml,
             probe_core::RawBodyKind::Sparql => BodyKind::Sparql,
+            _ => BodyKind::Text,
         },
         Some(probe_core::RequestBody::Single(probe_core::Body::FormUrlEncoded(_))) => {
             BodyKind::Form
@@ -5791,5 +5792,64 @@ mod tests {
         assert_eq!(summary.run_id, None);
         assert_eq!(stored_runs(&dir), 0);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn body_kind_maps_raw_variants() {
+        let req = |body| HttpRequest {
+            body,
+            ..HttpRequest::default()
+        };
+        let raw = |kind| {
+            Some(probe_core::RequestBody::Single(probe_core::Body::Raw(
+                probe_core::RawBody {
+                    kind,
+                    data: String::new(),
+                },
+            )))
+        };
+        assert_eq!(body_kind(&req(None)), BodyKind::None);
+        assert_eq!(
+            body_kind(&req(raw(probe_core::RawBodyKind::Json))),
+            BodyKind::Json
+        );
+        assert_eq!(
+            body_kind(&req(raw(probe_core::RawBodyKind::Text))),
+            BodyKind::Text
+        );
+        assert_eq!(
+            body_kind(&req(raw(probe_core::RawBodyKind::Xml))),
+            BodyKind::Xml
+        );
+        assert_eq!(
+            body_kind(&req(raw(probe_core::RawBodyKind::Sparql))),
+            BodyKind::Sparql
+        );
+    }
+
+    #[test]
+    fn body_kind_maps_non_raw_variants() {
+        let req = |body| HttpRequest {
+            body,
+            ..HttpRequest::default()
+        };
+        assert_eq!(
+            body_kind(&req(Some(probe_core::RequestBody::Single(
+                probe_core::Body::FormUrlEncoded(Vec::new())
+            )))),
+            BodyKind::Form
+        );
+        assert_eq!(
+            body_kind(&req(Some(probe_core::RequestBody::Single(
+                probe_core::Body::Multipart(Vec::new())
+            )))),
+            BodyKind::Multipart
+        );
+        assert_eq!(
+            body_kind(&req(Some(probe_core::RequestBody::Single(
+                probe_core::Body::File(Vec::new())
+            )))),
+            BodyKind::File
+        );
     }
 }

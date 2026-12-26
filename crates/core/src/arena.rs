@@ -33,11 +33,18 @@ impl<T> Arena<T> {
     pub(crate) fn insert_with_key(&mut self, value: impl FnOnce(ArenaKey) -> T) -> ArenaKey {
         self.len += 1;
         let key = if let Some(slot_index) = self.free_head {
-            let slot = &mut self.slots[slot_index];
-            self.free_head = slot.next_free.take();
-            ArenaKey {
-                slot: slot_index,
-                generation: slot.generation,
+            if let Some(slot) = self.slots.get_mut(slot_index) {
+                self.free_head = slot.next_free.take();
+                ArenaKey {
+                    slot: slot_index,
+                    generation: slot.generation,
+                }
+            } else {
+                self.free_head = None;
+                ArenaKey {
+                    slot: self.slots.len(),
+                    generation: 0,
+                }
             }
         } else {
             ArenaKey {
@@ -46,14 +53,14 @@ impl<T> Arena<T> {
             }
         };
 
-        if key.slot == self.slots.len() {
+        if let Some(slot) = self.slots.get_mut(key.slot) {
+            slot.value = Some(value(key));
+        } else {
             self.slots.push(ArenaSlot {
                 generation: key.generation,
                 value: Some(value(key)),
                 next_free: None,
             });
-        } else {
-            self.slots[key.slot].value = Some(value(key));
         }
         key
     }
@@ -106,4 +113,24 @@ struct ArenaSlot<T> {
     generation: u64,
     value: Option<T>,
     next_free: Option<usize>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Arena;
+
+    #[test]
+    fn arena_handles_stale_keys_and_iteration() {
+        let mut arena = Arena::default();
+        let first = arena.insert(1);
+        assert_eq!(arena.get(first), Some(&1));
+        assert_eq!(arena.remove(first), Some(1));
+        assert_eq!(arena.get(first), None);
+        assert_eq!(arena.get_mut(first), None);
+        assert_eq!(arena.remove(first), None);
+        let second = arena.insert(2);
+        assert_eq!(second.slot, first.slot);
+        assert_ne!(second.generation, first.generation);
+        assert_eq!(arena.values().copied().collect::<Vec<_>>(), vec![2]);
+    }
 }

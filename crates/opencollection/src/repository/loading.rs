@@ -164,7 +164,7 @@ fn read_items(
             );
             let mut folder = match read.item {
                 Some(CollectionItem::Folder(folder)) => folder,
-                Some(CollectionItem::HttpRequest(_)) => {
+                Some(_) => {
                     return Err(LoadError::InvalidItem {
                         path: folder_config,
                         message: "folder.yml must describe a folder".to_owned(),
@@ -207,7 +207,7 @@ fn read_items(
                             },
                         ));
                     }
-                    CollectionItem::Folder(_) => {
+                    _ => {
                         return Err(LoadError::InvalidItem {
                             path,
                             message: "folders must be represented by directories with folder.yml"
@@ -414,6 +414,7 @@ fn item_sequence(item: &CollectionItem) -> f64 {
     match item {
         CollectionItem::Folder(folder) => folder.metadata.sequence,
         CollectionItem::HttpRequest(request) => request.metadata.sequence,
+        _ => None,
     }
     .unwrap_or(f64::INFINITY)
 }
@@ -507,4 +508,32 @@ pub(crate) fn relative_selector(root: &Path, path: &Path) -> String {
         .map(|component| component.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod sequence_tests {
+    use super::item_sequence;
+    use probe_core::{CollectionItem, Folder, HttpRequest, ItemMetadata};
+
+    #[test]
+    fn item_sequence_returns_metadata_sequence_or_infinity() {
+        let folder = CollectionItem::Folder(Folder {
+            metadata: ItemMetadata {
+                sequence: Some(2.5),
+                ..ItemMetadata::default()
+            },
+            items: Vec::new(),
+        });
+        let req = CollectionItem::HttpRequest(Box::new(HttpRequest {
+            metadata: ItemMetadata {
+                sequence: Some(7.0),
+                ..ItemMetadata::default()
+            },
+            ..HttpRequest::default()
+        }));
+        let unset = CollectionItem::HttpRequest(Box::default());
+        assert_eq!(item_sequence(&folder), 2.5);
+        assert_eq!(item_sequence(&req), 7.0);
+        assert!(item_sequence(&unset).is_infinite());
+    }
 }

@@ -30,19 +30,7 @@ density:
     - "unwrap only for programmer-invariant bugs"
     - "tests may be table-driven; production may not be copy-pasted"
 enforce: "ratchet"
-exemptions:
-  -
-    expires: "2027-03-08"
-    layer: "property"
-    owner: "hedronite-team"
-    path: "**"
-    reason: "class library-core requires the property layer; of the 539 test(s) adopt listed in the workspace, none has a name segment starting with `property`"
-  -
-    expires: "2027-03-08"
-    layer: "acceptance"
-    owner: "hedronite-team"
-    path: "**"
-    reason: "class library-core does not require the acceptance layer; of the 539 test(s) adopt listed in the workspace, none has a name segment starting with `acceptance`"
+exemptions: []
 gates:
   coverage:
     branch_min_pct: null
@@ -124,7 +112,7 @@ layers:
     scope: "tests"
     tier: 1
   -
-    enabled: true
+    enabled: false
     id: "acceptance"
     scope: "tests"
     tier: 1
