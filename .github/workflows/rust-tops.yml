@@ -189,10 +189,6 @@ jobs:
         with:
           tool: cargo-llvm-cov@0.9.1
           fallback: none
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
-        with:
-          tool: cargo-crap@0.9.0
-          fallback: none
       - run: |
           mkdir -p target/coverage
           cargo llvm-cov nextest --workspace --all-features --profile ci \
@@ -202,14 +198,6 @@ jobs:
         with:
           name: lcov
           path: target/coverage/lcov.info
-          if-no-files-found: error
-      - run: |
-          cargo crap --lcov target/coverage/lcov.info --format json --output target/crap.json
-          test -s target/crap.json
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: crap
-          path: target/crap.json
           if-no-files-found: error
 
   # Runs the gate rust-tops.yaml declares: every enabled layer at tier <= 1,
@@ -249,7 +237,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 2026-10-16
         with:
           toolchain: 1.99.1
-      - run: cargo +1.99.1 install cargo-tops --version 0.7.0 --locked
+      - run: cargo +1.99.1 install cargo-tops --version 0.14.0 --locked
       - id: toolchain
         run: echo "channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 2026-10-16
@@ -280,10 +268,6 @@ jobs:
           fallback: none
       - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
         with:
-          tool: cargo-crap@0.9.0
-          fallback: none
-      - uses: taiki-e/install-action@68a389c788b2cd04016ce8c80ee23b80d2ab3d68 # v2.88.1
-        with:
           tool: cargo-mutants@27.1.0
           fallback: none
       # The installed tools are the pinned ones, at the tiers the gate runs.
@@ -291,6 +275,7 @@ jobs:
         run: |
           base="origin/${{ github.base_ref || github.event.repository.default_branch }}"
           cargo tops doctor --max-tier 1 --base "$base"
+          cargo tops migrate --check --path "${{ matrix.member }}"
           cargo tops baseline --check --path "${{ matrix.member }}"
           cargo tops gate --max-tier 1 --base "$base" --path "${{ matrix.member }}"
 
@@ -325,7 +310,7 @@ jobs:
           cargo deny --workspace check advisories bans sources
       - name: cargo nextest
         run: |
-          # The repository pins rustc 1.95.0; use the lock's 0.9.145 prebuilt.
+          # The repository pins rustc 1.99.1; use the lock's 0.9.145 prebuilt.
           curl -fsSL -o /tmp/cargo-nextest.tar.gz \
             https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.145/cargo-nextest-0.9.145-x86_64-unknown-linux-gnu.tar.gz
           echo "32aa82416099eb12fffae9cf1a279ad201fecbd3f74826c613e32e9006b29867  /tmp/cargo-nextest.tar.gz" | sha256sum -c -
@@ -338,7 +323,7 @@ jobs:
 
   # Floor on macOS: the same five commands.
   floor-macos:
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: toolchain
@@ -363,3 +348,18 @@ jobs:
         run: cargo nextest run --workspace --all-features --locked --profile ci
       - name: msrv
         run: cargo check --workspace --all-features --locked
+
+  # Lightweight Windows compile check so every #[cfg(windows)] target has a CI lane (H-48).
+  windows-check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - id: toolchain
+        shell: bash
+        run: echo "channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # 2026-10-16
+        with:
+          toolchain: ${{ steps.toolchain.outputs.channel }}
+      - run: cargo check --workspace --lib --bins --locked

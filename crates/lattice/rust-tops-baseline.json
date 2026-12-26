@@ -4,31 +4,32 @@
   "functions": {
     "src/blobs.rs::place": 7.089962515618493,
     "src/blobs.rs::place_hashed": 8.999416909620994,
-    "src/config.rs::ConfigError::fmt": 11.442524417731027,
+    "src/config.rs::ConfigError::fmt": 11.442524417731029,
     "src/config.rs::LatticeConfig::apply_source": 6.0045,
-    "src/database.rs::authorize_sql": 7.014518518518519,
+    "src/database.rs::Connection::open": 6.256030951297223,
+    "src/database.rs::authorize_read": 6.009667349199423,
+    "src/database.rs::authorize_sql": 6.010666666666666,
     "src/database.rs::verify_engine": 34.48156577150661,
     "src/lib.rs::LatticeError::fmt": 19.125,
-    "src/lib.rs::LatticeError::is_query_error": 8.323,
+    "src/lib.rs::LatticeError::is_query_error": 6.972,
     "src/lib.rs::LatticeError::source": 56.0,
     "src/machine.rs::MachineStore::delete_environment_with": 7.017857142857143,
-    "src/machine.rs::MachineStore::environment_with": 6.003887269193392,
     "src/machine.rs::MachineStore::set_environment_with": 10.313402301185416,
     "src/secrets.rs::SecretError::fmt": 10.5,
     "src/secrets.rs::delete_secret_with": 9.54,
-    "src/secrets.rs::get_secret_with": 7.602184797451068,
-    "src/store.rs::WorkspaceStore::gc": 14.004986769794424,
+    "src/secrets.rs::get_secret_with": 7.60218479745107,
+    "src/store.rs::WorkspaceStore::gc": 14.004986769794423,
     "src/store.rs::WorkspaceStore::history": 11.005512026239067
   },
   "coverage": {
-    "crate_line": 84.48,
-    "crate_region": 80.64,
+    "crate_line": 84.47809626825311,
+    "crate_region": 80.64094179202093,
     "files": {
       "src/blobs.rs": 75.53191489361703,
       "src/database.rs": 82.45614035087719,
       "src/lib.rs": 54.54545454545455,
       "src/machine.rs": 88.76080691642652,
-      "src/secrets.rs": 68.3
+      "src/secrets.rs": 68.30357142857143
     }
   },
   "lints": {
@@ -68,5 +69,52 @@
     "tests/contention.rs::expect(clippy::expect_used)": 1,
     "tests/duckdb.rs::expect(clippy::expect_used)": 1,
     "tests/store.rs::expect(clippy::expect_used)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "coverage",
+      "key": "crate_line",
+      "from": 84.48,
+      "to": 84.47809626825311,
+      "reason": "Linux ubuntu-latest CI coverage/CRAP envelope (matches origin/main rounded figures; macOS llvm-cov counts differ slightly)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/config.rs::ConfigError::fmt",
+      "from": 11.442524417731027,
+      "to": 11.442524417731029,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/database.rs::Connection::open",
+      "from": null,
+      "to": 6.256030951297223,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/database.rs::authorize_read",
+      "from": null,
+      "to": 6.009667349199423,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/secrets.rs::get_secret_with",
+      "from": 7.602184797451068,
+      "to": 7.60218479745107,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }

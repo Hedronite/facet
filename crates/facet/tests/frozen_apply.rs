@@ -598,122 +598,30 @@ fn apply_frozen_more_schema_and_cli_errors() {
 }
 
 #[cfg(unix)]
+#[path = "../../../tests/support/cluster_pki.rs"]
+mod cluster_pki;
+
+#[cfg(unix)]
 #[test]
 fn apply_frozen_cluster_post_against_mock_https() {
     use std::process::{Command, Stdio};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
+
     let sandbox = Sandbox::new();
     write_world(sandbox.root());
     let tls = sandbox.root().join("tls");
     fs::create_dir_all(&tls).unwrap();
-    let ca_key = tls.join("ca.key");
+    let pki = cluster_pki::Pki::new(&["127.0.0.1"]);
+    assert!(!pki.client_pem().is_empty());
     let ca_pem = tls.join("ca.pem");
     let server_key = tls.join("server.key");
-    let server_csr = tls.join("server.csr");
     let server_pem = tls.join("server.pem");
-    let client_key = tls.join("client.key");
-    let client_csr = tls.join("client.csr");
-    let client_pem = tls.join("client.pem");
-    let ext = tls.join("san.cnf");
-    fs::write(&ext, "subjectAltName=IP:127.0.0.1\n").unwrap();
-    let run_ssl = |args: &[&str]| {
-        let out = Command::new("openssl")
-            .args(args)
-            .output()
-            .expect("openssl");
-        assert!(
-            out.status.success(),
-            "openssl {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    run_ssl(&[
-        "req",
-        "-x509",
-        "-newkey",
-        "rsa:2048",
-        "-keyout",
-        ca_key.to_str().unwrap(),
-        "-out",
-        ca_pem.to_str().unwrap(),
-        "-days",
-        "1",
-        "-nodes",
-        "-subj",
-        "/CN=test-cluster-ca",
-        "-addext",
-        "basicConstraints=critical,CA:TRUE",
-        "-addext",
-        "keyUsage=critical,keyCertSign,cRLSign",
-    ]);
-    run_ssl(&[
-        "req",
-        "-newkey",
-        "rsa:2048",
-        "-keyout",
-        server_key.to_str().unwrap(),
-        "-out",
-        server_csr.to_str().unwrap(),
-        "-nodes",
-        "-subj",
-        "/CN=test-server",
-    ]);
-    run_ssl(&[
-        "x509",
-        "-req",
-        "-in",
-        server_csr.to_str().unwrap(),
-        "-CA",
-        ca_pem.to_str().unwrap(),
-        "-CAkey",
-        ca_key.to_str().unwrap(),
-        "-CAcreateserial",
-        "-out",
-        server_pem.to_str().unwrap(),
-        "-days",
-        "1",
-        "-extfile",
-        ext.to_str().unwrap(),
-    ]);
-    run_ssl(&[
-        "req",
-        "-newkey",
-        "rsa:2048",
-        "-keyout",
-        client_key.to_str().unwrap(),
-        "-out",
-        client_csr.to_str().unwrap(),
-        "-nodes",
-        "-subj",
-        "/CN=facet-test",
-    ]);
-    let client_ext = tls.join("client.cnf");
-    fs::write(
-        &client_ext,
-        "[ext]\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n",
-    )
-    .unwrap();
-    run_ssl(&[
-        "x509",
-        "-req",
-        "-in",
-        client_csr.to_str().unwrap(),
-        "-CA",
-        ca_pem.to_str().unwrap(),
-        "-CAkey",
-        ca_key.to_str().unwrap(),
-        "-CAcreateserial",
-        "-out",
-        client_pem.to_str().unwrap(),
-        "-days",
-        "1",
-        "-extfile",
-        client_ext.to_str().unwrap(),
-        "-extensions",
-        "ext",
-    ]);
+    fs::write(&ca_pem, &pki.ca).unwrap();
+    fs::write(&server_pem, &pki.server_cert).unwrap();
+    fs::write(&server_key, &pki.server_key).unwrap();
     let ready = tls.join("ready");
     let log = tls.join("server.log");
     let server_py = sandbox.root().join("k8s_mock.py");
@@ -773,13 +681,7 @@ httpd.handle_request()
         );
         thread::sleep(Duration::from_millis(20));
     }
-    let b64 = |path: &std::path::Path| {
-        let out = Command::new("base64")
-            .args(["-i", path.to_str().unwrap()])
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap().replace('\n', "")
-    };
+    let b64 = |pem: &str| BASE64_STANDARD.encode(pem.as_bytes());
     let kube = sandbox.root().join("kubeconfig");
     fs::write(
         &kube,
@@ -788,9 +690,9 @@ httpd.handle_request()
 contexts:\n- name: t\n  context: {{cluster: c, user: u}}\n\
 clusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:{port}\n    certificate-authority-data: {}\n\
 users:\n- name: u\n  user:\n    client-certificate-data: {}\n    client-key-data: {}\n",
-            b64(&ca_pem),
-            b64(&client_pem),
-            b64(&client_key)
+            b64(&pki.ca),
+            b64(&pki.client_cert),
+            b64(&pki.client_key)
         ),
     )
     .unwrap();

@@ -2,29 +2,28 @@
   "version": 2,
   "crate": "probe-postman",
   "functions": {
-    "src/conversion/authentication.rs::auth_value": 12.46933902352284,
+    "src/conversion.rs::convert_items": 7.059467851851852,
+    "src/conversion/authentication.rs::auth_value": 12.469339023522835,
     "src/conversion/authentication.rs::authentication_kind": 17.233796296296294,
     "src/conversion/authentication.rs::convert_authentication": 8.712114531178882,
-    "src/conversion/authentication.rs::convert_properties": 6.893229166666665,
-    "src/conversion/authentication.rs::typed_auth_value": 25.79373383610053,
-    "src/conversion/body.rs::convert_body": 14.184,
-    "src/conversion/body.rs::diagnose_body_options": 42.986471075232,
+    "src/conversion/authentication.rs::convert_properties": 6.893229166666667,
+    "src/conversion/authentication.rs::typed_auth_value": 21.79292440724143,
+    "src/conversion/body.rs::convert_body": 14.184000000000001,
+    "src/conversion/body.rs::diagnose_body_options": 42.986471075232004,
     "src/conversion/body.rs::diagnose_inactive_body_data": 9.404928,
     "src/conversion/body.rs::multipart_file_value": 6.755750543277708,
-    "src/conversion/url.rs::convert_url": 9.221241314490952,
-    "src/conversion/url.rs::reconstruct_url": 14.588124932512688,
+    "src/conversion/url.rs::convert_url": 9.221241314490953,
+    "src/conversion/url.rs::reconstruct_url": 11.401967930029155,
     "src/conversion/variables.rs::inferred_variable_value": 15.145333333333332,
-    "src/conversion/variables.rs::variable_value": 8.296296296296296,
-    "src/diagnostics.rs::meaningful": 8.814814814814817,
+    "src/conversion/variables.rs::variable_value": 8.296296296296298,
+    "src/diagnostics.rs::meaningful": 8.814814814814813,
     "src/diagnostics.rs::value_string": 10.5,
-    "src/errors.rs::PostmanImportError::diagnostics": 12.0,
     "src/errors.rs::PostmanImportError::fmt": 20.0,
-    "src/errors.rs::PostmanImportError::source": 12.0,
-    "src/tests.rs::totality_case": 132.0
+    "src/tests.rs::totality_case": 10.0
   },
   "coverage": {
-    "crate_line": 73.13546423135465,
-    "crate_region": 71.83462532299741,
+    "crate_line": 76.1252446183953,
+    "crate_region": 76.14107883817428,
     "files": {
       "src/conversion.rs": 83.9080459770115,
       "src/conversion/authentication.rs": 56.58536585365854,
@@ -60,5 +59,61 @@
     "src/conversion/variables.rs::expect(clippy::expect_used)": 1,
     "src/diagnostics.rs::expect(clippy::expect_used)": 1,
     "src/diagnostics.rs::expect(clippy::too_many_arguments)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "functions",
+      "key": "src/conversion.rs::convert_items",
+      "from": null,
+      "to": 7.059467851851852,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/conversion/authentication.rs::convert_properties",
+      "from": 6.893229166666665,
+      "to": 6.893229166666667,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/conversion/body.rs::convert_body",
+      "from": 14.184,
+      "to": 14.184000000000001,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/conversion/body.rs::diagnose_body_options",
+      "from": 42.986471075232,
+      "to": 42.986471075232004,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/conversion/url.rs::convert_url",
+      "from": 9.221241314490952,
+      "to": 9.221241314490953,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/conversion/variables.rs::variable_value",
+      "from": 8.296296296296296,
+      "to": 8.296296296296298,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }

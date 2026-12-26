@@ -10,6 +10,8 @@ use reqwest::{
     multipart::{Form, Part},
 };
 
+use zeroize::Zeroizing;
+
 use crate::{ExecutionOptions, HttpError};
 
 pub(crate) async fn build_request(
@@ -240,12 +242,18 @@ fn apply_authentication(
     match &authentication.kind {
         AuthenticationKind::Basic => {
             let username = authentication_string(authentication, "username", "basic")?;
-            let password = authentication_string(authentication, "password", "basic")?;
-            Ok(builder.basic_auth(username, Some(password)))
+            // Hold a zeroized transient copy while reqwest encodes the header.
+            let password = Zeroizing::new(
+                authentication_string(authentication, "password", "basic")?.to_owned(),
+            );
+            Ok(builder.basic_auth(username, Some(password.as_str())))
         }
         AuthenticationKind::Bearer => {
-            let token = authentication_string(authentication, "token", "bearer")?;
-            Ok(builder.bearer_auth(token))
+            // Hold a zeroized transient copy while reqwest encodes the header.
+            let token = Zeroizing::new(
+                authentication_string(authentication, "token", "bearer")?.to_owned(),
+            );
+            Ok(builder.bearer_auth(token.as_str()))
         }
         kind => Err(HttpError::UnsupportedAuthentication(
             kind.as_str().to_owned(),

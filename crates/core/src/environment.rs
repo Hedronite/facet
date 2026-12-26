@@ -8,6 +8,8 @@ use std::{
     fmt,
 };
 
+use zeroize::Zeroizing;
+
 use crate::{Environment, EnvironmentVariable, Variable, VariableValue, VariableValueSet};
 
 /// An environment selected and resolved entirely in memory.
@@ -326,7 +328,7 @@ impl Error for EnvironmentResolutionError {}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RawVariable {
-    Value(String),
+    Value(Zeroizing<String>),
     Unavailable,
     Secret,
 }
@@ -403,7 +405,10 @@ pub fn resolve_environment_with_overrides(
         if name.is_empty() {
             return Err(EnvironmentResolutionError::InvalidVariableName);
         }
-        raw.insert(name.clone(), RawVariable::Value(value.clone()));
+        raw.insert(
+            name.clone(),
+            RawVariable::Value(Zeroizing::new(value.clone())),
+        );
     }
 
     let mut variables = BTreeMap::new();
@@ -438,12 +443,13 @@ pub(crate) fn raw_variables(
                     let Some(name) = variable.name.as_ref() else {
                         continue;
                     };
-                    let value = match (&variable.value, variable.disabled) {
-                        (_, true) | (None, false) => RawVariable::Unavailable,
-                        (Some(value), false) => {
-                            RawVariable::Value(select_value(value, &environment.name, name)?)
-                        }
-                    };
+                    let value =
+                        match (&variable.value, variable.disabled) {
+                            (_, true) | (None, false) => RawVariable::Unavailable,
+                            (Some(value), false) => RawVariable::Value(Zeroizing::new(
+                                select_value(value, &environment.name, name)?,
+                            )),
+                        };
                     raw.insert(name.clone(), value);
                 }
                 EnvironmentVariable::Secret(variable) => {
@@ -513,7 +519,7 @@ fn resolve_variable(
     }
 
     let value = match raw.get(name) {
-        Some(RawVariable::Value(value)) => value,
+        Some(RawVariable::Value(value)) => value.as_str(),
         Some(RawVariable::Secret) => {
             return Err(EnvironmentResolutionError::SecretVariableUnavailable(
                 name.to_owned(),

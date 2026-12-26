@@ -3,22 +3,24 @@
   "crate": "facet-cli",
   "functions": {
     "src/args.rs::parse": 9.0,
-    "src/diff.rs::diff": 10.000168718280964,
+    "src/diff.rs::diff": 9.00013666180758,
     "src/doctor.rs::doctor": 20.482179583434473,
     "src/doctor.rs::probe_secret_usable": 10.5,
-    "src/env.rs::set": 10.116635077999709,
-    "src/error.rs::FacetError::configuration": 36.69135802469136,
+    "src/env.rs::set": 11.141128444379648,
+    "src/error.rs::FacetError::configuration": 31.74759945130316,
     "src/frozen_apply.rs::http_config": 12.0,
     "src/frozen_apply.rs::parse_bundle": 13.389361687836267,
-    "src/frozen_apply.rs::parse_snapshot": 8.145793847499634,
+    "src/frozen_apply.rs::parse_snapshot": 8.145793847499636,
     "src/history.rs::history": 9.0,
     "src/lib.rs::redact_strings": 8.015625,
-    "src/lib.rs::run_with_stdin": 34.176373177842564,
+    "src/lib.rs::run_with_stdin": 33.04247521865889,
+    "src/mcp.rs::Args::expect": 9.728000000000002,
     "src/mcp.rs::dispatch": 29.178958183021184,
     "src/mcp.rs::handle": 8.001953125,
+    "src/mcp.rs::run_mcp": 9.160493827160494,
     "src/mcp.rs::serve": 9.094474413179764,
-    "src/replay.rs::replay_unredacted": 17.01671691900203,
-    "src/run.rs::dry_run_output": 9.000294947655894,
+    "src/replay.rs::replay_unredacted": 16.014808066659235,
+    "src/run.rs::dry_run_output": 8.000233045061448,
     "src/run.rs::run_unredacted": 11.003367003367003,
     "src/tui.rs::parse_args": 110.0,
     "src/tui.rs::run_tui": 182.0
@@ -27,7 +29,7 @@
     "files": {
       "src/doctor.rs": 75.3012048192771,
       "src/error.rs": 77.29468599033817,
-      "src/frozen_apply.rs": 82.31939163498099,
+      "src/frozen_apply.rs": 82.9136690647482,
       "src/pin.rs": 85.97560975609755,
       "src/presentation.rs": 88.59060402684564,
       "src/session.rs": 86.85446009389672,
@@ -195,5 +197,43 @@
     "tests/typesafe_collection.rs::allow(dead_code)": 1,
     "tests/typesafe_collection.rs::allow(unused_imports)": 1,
     "tests/typesafe_collection.rs::expect(clippy::expect_used)": 1
-  }
+  },
+  "regressions": [
+    {
+      "kind": "functions",
+      "key": "src/env.rs::set",
+      "from": 10.116635077999709,
+      "to": 11.141128444379648,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/frozen_apply.rs::parse_snapshot",
+      "from": 8.145793847499634,
+      "to": 8.145793847499636,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/mcp.rs::Args::expect",
+      "from": null,
+      "to": 9.728000000000002,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    },
+    {
+      "kind": "functions",
+      "key": "src/mcp.rs::run_mcp",
+      "from": null,
+      "to": 9.160493827160494,
+      "reason": "Protocol 2.1.0 native syn 3.0.6 CRAP engine cutover (attributes closure branches to enclosing function; replaces cargo-crap 0.9.0)",
+      "owner": "hedronite-team",
+      "date": "2026-12-25"
+    }
+  ]
 }
