@@ -183,7 +183,7 @@ fn environment_replace_preserves_unknown_and_secret_fields() {
         probe_core::EnvironmentVariable::Plain(variable) => {
             variable.name.as_deref() != Some("host")
         }
-        probe_core::EnvironmentVariable::Secret(_) => true,
+        _ => true,
     });
     replacement
         .variables
@@ -219,7 +219,7 @@ fn environment_replace_preserves_unknown_and_secret_fields() {
             probe_core::EnvironmentVariable::Plain(variable) => {
                 variable.name.as_deref() != Some("host")
             }
-            probe_core::EnvironmentVariable::Secret(_) => true,
+            _ => true,
         }
     ));
 

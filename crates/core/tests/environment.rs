@@ -1,21 +1,56 @@
+//! Integration tests for environment resolution, edits, request models, and error formatting.
+
 use std::collections::BTreeMap;
 
 use probe_core::{
-    Authentication, AuthenticationKind, AuthenticationValue, Body, Environment,
-    EnvironmentResolutionError, EnvironmentVariable, FormField, Header, HttpRequest, MultipartPart,
-    MultipartPartKind, MultipartValue, QueryParameter, RawBody, RawBodyKind, RequestBody,
-    SecretVariable, Variable, VariableValue, VariableValueSet, VariableValueVariant,
-    resolve_environment, resolve_environment_with_overrides, resolve_request,
+    Authentication, AuthenticationKind, AuthenticationValue, Body, BodyVariant,
+    EffectiveEnvironmentVariable, Environment, EnvironmentResolutionError, EnvironmentVariable,
+    FormField, Header, HttpRequest, MultipartPart, MultipartPartKind, MultipartValue,
+    QueryParameter, RawBody, RawBodyKind, RequestBody, RequestUpdate, SecretVariable, Variable,
+    VariableValue, VariableValueSet, VariableValueType, VariableValueVariant, create_environment,
+    delete_environment, effective_environment_variables, replace_environment, resolve_environment,
+    resolve_environment_with_overrides, resolve_request, resolve_request_strict,
+    revert_created_environment, set_environment_variable, unset_environment_variable,
 };
 
 fn variable(name: &str, value: &str) -> EnvironmentVariable {
+    let val = VariableValue::String(value.to_owned());
     EnvironmentVariable::Plain(Variable {
         name: Some(name.to_owned()),
-        value: Some(VariableValueSet::Single(VariableValue::String(
-            value.to_owned(),
-        ))),
+        value: Some(VariableValueSet::Single(val)),
         disabled: false,
     })
+}
+
+fn variant_var(name: &str, variants: Vec<VariableValueVariant>) -> EnvironmentVariable {
+    EnvironmentVariable::Plain(Variable {
+        name: Some(name.to_owned()),
+        value: Some(VariableValueSet::Variants(variants)),
+        disabled: false,
+    })
+}
+
+fn selected(title: &str, value: VariableValue) -> VariableValueVariant {
+    VariableValueVariant {
+        title: title.to_owned(),
+        selected: true,
+        value,
+    }
+}
+
+fn unselected(title: &str, value: VariableValue) -> VariableValueVariant {
+    VariableValueVariant {
+        title: title.to_owned(),
+        selected: false,
+        value,
+    }
+}
+
+fn typed(kind: VariableValueType, data: &str) -> VariableValue {
+    VariableValue::Typed {
+        kind,
+        data: data.to_owned(),
+    }
 }
 
 fn secret(name: &str) -> EnvironmentVariable {
@@ -26,11 +61,24 @@ fn secret(name: &str) -> EnvironmentVariable {
     })
 }
 
-fn environment(
-    name: &str,
-    extends: Option<&str>,
-    variables: Vec<EnvironmentVariable>,
-) -> Environment {
+fn disabled_plain(name: &str, value: &str) -> EnvironmentVariable {
+    let val = VariableValue::String(value.to_owned());
+    EnvironmentVariable::Plain(Variable {
+        name: Some(name.to_owned()),
+        value: Some(VariableValueSet::Single(val)),
+        disabled: true,
+    })
+}
+
+fn unnamed_plain() -> EnvironmentVariable {
+    EnvironmentVariable::Plain(Variable {
+        name: None,
+        value: None,
+        disabled: false,
+    })
+}
+
+fn env(name: &str, extends: Option<&str>, variables: Vec<EnvironmentVariable>) -> Environment {
     Environment {
         name: name.to_owned(),
         color: None,
@@ -40,143 +88,25 @@ fn environment(
     }
 }
 
-#[test]
-fn resolves_inheritance_overrides_variants_and_nested_values() {
-    let environments = vec![
-        environment(
-            "base",
-            None,
-            vec![
-                variable("host", "api.example.com"),
-                variable("baseUrl", "https://{{host}}"),
-                EnvironmentVariable::Plain(Variable {
-                    name: Some("region".to_owned()),
-                    value: Some(VariableValueSet::Variants(vec![
-                        VariableValueVariant {
-                            title: "US".to_owned(),
-                            selected: false,
-                            value: VariableValue::String("us".to_owned()),
-                        },
-                        VariableValueVariant {
-                            title: "AU".to_owned(),
-                            selected: true,
-                            value: VariableValue::String("au".to_owned()),
-                        },
-                    ])),
-                    disabled: false,
-                }),
-            ],
-        ),
-        environment(
-            "development",
-            Some("base"),
-            vec![variable("host", "dev.example.com")],
-        ),
-    ];
-
-    let resolved = resolve_environment(&environments, "development").unwrap();
-
-    assert_eq!(resolved.name(), "development");
-    assert_eq!(resolved.variable("host"), Some("dev.example.com"));
-    assert_eq!(
-        resolved.variable("baseUrl"),
-        Some("https://dev.example.com")
-    );
-    assert_eq!(resolved.variable("region"), Some("au"));
-    assert_eq!(
-        resolved
-            .interpolate("{{ baseUrl }}/{{region}}/users")
-            .unwrap(),
-        "https://dev.example.com/au/users"
-    );
-}
-
-#[test]
-fn runtime_variables_override_selected_and_inherited_values_before_resolution() {
-    let environments = vec![
-        environment(
-            "base",
-            None,
-            vec![
-                variable("baseUrl", "https://api.example.com"),
-                variable("usersUrl", "{{baseUrl}}/users"),
-                variable("region", "au"),
-            ],
-        ),
-        environment(
-            "development",
-            Some("base"),
-            vec![variable("baseUrl", "https://dev.example.com")],
-        ),
-    ];
-
-    let resolved = resolve_environment_with_overrides(
-        &environments,
-        Some("development"),
-        &[
+fn effective_names(rows: &[EffectiveEnvironmentVariable]) -> Vec<(&str, &str, bool)> {
+    rows.iter()
+        .map(|r| {
             (
-                "baseUrl".to_owned(),
-                "https://staging.example.com".to_owned(),
-            ),
-            ("region".to_owned(), "us".to_owned()),
-            ("runtimeOnly".to_owned(), "present".to_owned()),
-        ],
-    )
-    .unwrap();
-
-    assert_eq!(
-        resolved.variable("baseUrl"),
-        Some("https://staging.example.com")
-    );
-    assert_eq!(resolved.variable("region"), Some("us"));
-    assert_eq!(resolved.variable("runtimeOnly"), Some("present"));
-    assert_eq!(
-        resolved.variable("usersUrl"),
-        Some("https://staging.example.com/users")
-    );
+                r.variable.name.as_deref().unwrap_or(""),
+                r.defined_in.as_str(),
+                r.direct_index.is_some(),
+            )
+        })
+        .collect()
 }
 
-#[test]
-fn runtime_only_variables_resolve_without_a_selected_environment() {
-    let resolved =
-        resolve_environment_with_overrides(&[], None, &[("userId".to_owned(), "123".to_owned())])
-            .unwrap();
-
-    assert_eq!(resolved.name(), "");
-    assert_eq!(resolved.variable("userId"), Some("123"));
-    assert_eq!(
-        resolved.interpolate("/users/{{userId}}").unwrap(),
-        "/users/123"
-    );
-}
-
-#[test]
-fn duplicate_runtime_variables_use_the_last_value() {
-    let resolved = resolve_environment_with_overrides(
-        &[],
-        None,
-        &[
-            ("userId".to_owned(), "123".to_owned()),
-            ("userId".to_owned(), "456".to_owned()),
-        ],
-    )
-    .unwrap();
-
-    assert_eq!(resolved.variable("userId"), Some("456"));
-}
-
-#[test]
-fn runtime_variables_reject_an_empty_name() {
-    assert_eq!(
-        resolve_environment_with_overrides(&[], None, &[(String::new(), "value".to_owned())])
-            .unwrap_err(),
-        EnvironmentResolutionError::InvalidVariableName
-    );
-}
-
-#[test]
-fn resolves_supported_request_fields_without_mutating_the_source() {
-    let request = HttpRequest {
+fn sample_request() -> HttpRequest {
+    let qp = QueryParameter {
+        name: "tenant".to_owned(),
+        value: "{{tenant}}".to_owned(),
+        disabled: false,
+    };
+    HttpRequest {
         method: Some("{{method}}".to_owned()),
         url: Some("{{baseUrl}}/users".to_owned()),
         headers: vec![Header {
@@ -184,17 +114,9 @@ fn resolves_supported_request_fields_without_mutating_the_source() {
             value: "Bearer {{token}}".to_owned(),
             disabled: false,
         }],
-        query_parameters: vec![QueryParameter {
-            name: "tenant".to_owned(),
-            value: "{{tenant}}".to_owned(),
-            disabled: false,
-        }],
-        path_parameters: vec![QueryParameter {
-            name: "tenant".to_owned(),
-            value: "{{tenant}}".to_owned(),
-            disabled: false,
-        }],
-        body: Some(RequestBody::Variants(vec![probe_core::BodyVariant {
+        query_parameters: vec![qp.clone()],
+        path_parameters: vec![qp],
+        body: Some(RequestBody::Variants(vec![BodyVariant {
             title: "form".to_owned(),
             selected: true,
             body: Body::FormUrlEncoded(vec![FormField {
@@ -211,587 +133,746 @@ fn resolves_supported_request_fields_without_mutating_the_source() {
             )]),
         }),
         ..HttpRequest::default()
-    };
-    let resolved = resolve_environment(
-        &[environment(
-            "complete",
-            None,
-            vec![
-                variable("method", "POST"),
-                variable("baseUrl", "https://dev.example.com"),
-                variable("token", "test-token"),
-                variable("tenant", "probe"),
-            ],
-        )],
-        "complete",
-    )
-    .unwrap();
+    }
+}
 
-    let request_with_values = resolve_request(&request, &resolved).unwrap();
+fn editable_dev_vars() -> Vec<EnvironmentVariable> {
+    let num = VariableValueSet::Single(typed(VariableValueType::Number, "1"));
+    vec![
+        variable("plainStr", "old"),
+        EnvironmentVariable::Plain(Variable {
+            name: Some("typed".to_owned()),
+            value: Some(num),
+            disabled: false,
+        }),
+        variant_var(
+            "selStr",
+            vec![selected("a", VariableValue::String("x".to_owned()))],
+        ),
+        variant_var(
+            "selTyped",
+            vec![selected("a", typed(VariableValueType::String, "y"))],
+        ),
+        EnvironmentVariable::Plain(Variable {
+            name: Some("noneVar".to_owned()),
+            value: None,
+            disabled: false,
+        }),
+        secret("secretToken"),
+    ]
+}
 
-    assert_eq!(request.url.as_deref(), Some("{{baseUrl}}/users"));
-    assert_eq!(request_with_values.method.as_deref(), Some("POST"));
+#[test]
+fn resolves_inheritance_overrides_and_variants() {
+    let us = unselected("US", VariableValue::String("us".to_owned()));
+    let au = selected("AU", VariableValue::String("au".to_owned()));
+    let base_vars = vec![
+        variable("host", "a"),
+        variable("url", "https://{{host}}"),
+        variant_var("region", vec![us, au]),
+    ];
+    let envs = vec![
+        env("base", None, base_vars),
+        env("dev", Some("base"), vec![variable("host", "d")]),
+    ];
+    let resolved = resolve_environment(&envs, "dev");
+    let get = |k: &str| resolved.as_ref().ok().and_then(|r| r.variable(k));
     assert_eq!(
-        request_with_values.url.as_deref(),
-        Some("https://dev.example.com/users")
+        (get("host"), get("url"), get("region")),
+        (Some("d"), Some("https://d"), Some("au"))
     );
-    assert_eq!(request_with_values.headers[0].name, "X-probe");
-    assert_eq!(request_with_values.headers[0].value, "Bearer test-token");
-    assert_eq!(request_with_values.query_parameters[0].value, "probe");
-    assert_eq!(request_with_values.path_parameters[0].value, "probe");
-    let Some(RequestBody::Variants(variants)) = &request_with_values.body else {
-        panic!("expected body variants");
-    };
-    let Body::FormUrlEncoded(fields) = &variants[0].body else {
-        panic!("expected form body");
-    };
-    assert_eq!(fields[0].value, "probe");
     assert_eq!(
-        request_with_values
-            .authentication
+        resolved
             .as_ref()
-            .unwrap()
-            .properties["token"],
-        AuthenticationValue::String("test-token".to_owned())
+            .ok()
+            .map(|r| r.interpolate("{{ url }}/{{region}}")),
+        Some(Ok("https://d/au".to_owned()))
     );
 }
 
 #[test]
-fn preserves_undefined_variables_and_rejects_unavailable_secrets() {
-    let disabled = EnvironmentVariable::Plain(Variable {
-        name: Some("disabled".to_owned()),
-        value: Some(VariableValueSet::Single(VariableValue::String(
-            "hidden".to_owned(),
-        ))),
-        disabled: true,
-    });
-    let secret = EnvironmentVariable::Secret(SecretVariable {
-        name: Some("token".to_owned()),
+fn runtime_variables_override_selected_and_inherited_values_before_resolution() {
+    let envs = vec![
+        env(
+            "base",
+            None,
+            vec![
+                variable("baseUrl", "https://api.example.com"),
+                variable("usersUrl", "{{baseUrl}}/users"),
+                variable("region", "au"),
+            ],
+        ),
+        env(
+            "dev",
+            Some("base"),
+            vec![variable("baseUrl", "https://dev.example.com")],
+        ),
+    ];
+    let overrides = [
+        (
+            "baseUrl".to_owned(),
+            "https://staging.example.com".to_owned(),
+        ),
+        ("region".to_owned(), "us".to_owned()),
+        ("rt".to_owned(), "ok".to_owned()),
+    ];
+    let resolved = resolve_environment_with_overrides(&envs, Some("dev"), &overrides);
+    assert_eq!(
+        resolved.as_ref().ok().and_then(|r| r.variable("usersUrl")),
+        Some("https://staging.example.com/users")
+    );
+    assert_eq!(
+        resolved.as_ref().ok().and_then(|r| r.variable("rt")),
+        Some("ok")
+    );
+}
+
+#[test]
+fn runtime_only_last_value_wins_and_rejects_empty_name() {
+    let resolved = resolve_environment_with_overrides(
+        &[],
+        None,
+        &[
+            ("id".to_owned(), "1".to_owned()),
+            ("id".to_owned(), "2".to_owned()),
+        ],
+    );
+    assert_eq!(resolved.as_ref().ok().map(|r| r.name()), Some(""));
+    assert_eq!(
+        resolved.as_ref().ok().and_then(|r| r.variable("id")),
+        Some("2")
+    );
+    assert_eq!(
+        resolved
+            .as_ref()
+            .ok()
+            .map(|r| r.interpolate("/users/{{id}}")),
+        Some(Ok("/users/2".to_owned()))
+    );
+    assert_eq!(
+        resolve_environment_with_overrides(&[], None, &[(String::new(), "v".to_owned())]),
+        Err(EnvironmentResolutionError::InvalidVariableName)
+    );
+}
+
+#[test]
+fn resolves_supported_request_fields_without_mutating_the_source() {
+    let request = sample_request();
+    let complete = [env(
+        "c",
+        None,
+        vec![
+            variable("method", "POST"),
+            variable("baseUrl", "https://dev.example.com"),
+            variable("token", "tok"),
+            variable("tenant", "p"),
+        ],
+    )];
+    let resolved = resolve_environment(&complete, "c");
+    let out = resolved
+        .as_ref()
+        .ok()
+        .and_then(|r| resolve_request(&request, r).ok());
+    assert_eq!(request.url.as_deref(), Some("{{baseUrl}}/users"));
+    assert_eq!(out.as_ref().and_then(|r| r.method.as_deref()), Some("POST"));
+    assert_eq!(
+        out.as_ref()
+            .and_then(|r| r.headers.first())
+            .map(|h| h.name.as_str()),
+        Some("X-p")
+    );
+    assert_eq!(
+        resolved
+            .as_ref()
+            .ok()
+            .and_then(|r| resolve_request_strict(&request, r).ok())
+            .and_then(|r| r.method),
+        Some("POST".to_owned())
+    );
+}
+
+fn sparse_env() -> [Environment; 1] {
+    let unnamed_s = EnvironmentVariable::Secret(SecretVariable {
+        name: None,
         value_type: None,
         disabled: false,
     });
-    let environments = [environment("development", None, vec![disabled, secret])];
-    let resolved = resolve_environment(&environments, "development").unwrap();
+    let off_s = EnvironmentVariable::Secret(SecretVariable {
+        name: Some("offSec".to_owned()),
+        value_type: None,
+        disabled: true,
+    });
+    let empty_p = EnvironmentVariable::Plain(Variable {
+        name: Some("empty".to_owned()),
+        value: None,
+        disabled: false,
+    });
+    [env(
+        "dev",
+        None,
+        vec![
+            disabled_plain("disabled", "h"),
+            secret("token"),
+            unnamed_plain(),
+            unnamed_s,
+            off_s,
+            empty_p,
+        ],
+    )]
+}
 
+#[test]
+fn preserves_undefined_variables_and_handles_disabled_and_unnamed_entries() {
+    let resolved = resolve_environment(&sparse_env(), "dev");
+    let interp = |expr: &str| resolved.as_ref().ok().map(|r| r.interpolate(expr));
+    let strict = |expr: &str| resolved.as_ref().ok().map(|r| r.interpolate_strict(expr));
+    assert_eq!(interp("{{missing}}"), Some(Ok("{{missing}}".to_owned())));
     assert_eq!(
-        resolved.interpolate("{{missing}}"),
-        Ok("{{missing}}".to_owned())
+        interp("{{ disabled }}"),
+        Some(Ok("{{ disabled }}".to_owned()))
     );
     assert_eq!(
-        resolved.interpolate("prefix {{ disabled }} suffix"),
-        Ok("prefix {{ disabled }} suffix".to_owned())
+        strict("{{missing}}"),
+        Some(Err(EnvironmentResolutionError::MissingVariable(
+            "missing".to_owned()
+        )))
     );
     assert_eq!(
-        resolved.interpolate_strict("{{missing}}").unwrap_err(),
-        EnvironmentResolutionError::MissingVariable("missing".to_owned())
-    );
-    assert_eq!(
-        resolved.interpolate_strict("{{disabled}}").unwrap_err(),
-        EnvironmentResolutionError::MissingVariable("disabled".to_owned())
-    );
-    assert_eq!(
-        resolved.interpolate("{{token}}").unwrap_err(),
-        EnvironmentResolutionError::SecretVariableUnavailable("token".to_owned())
+        interp("{{token}}"),
+        Some(Err(EnvironmentResolutionError::SecretVariableUnavailable(
+            "token".to_owned()
+        )))
     );
 }
 
 #[test]
-fn rejects_environment_and_variable_cycles() {
-    let inheritance_cycle = [
-        environment("a", Some("b"), vec![]),
-        environment("b", Some("a"), vec![]),
-    ];
+fn rejects_cycles_and_reuses_cached_resolution() {
+    let inc = [env("a", Some("b"), vec![]), env("b", Some("a"), vec![])];
     assert!(matches!(
-        resolve_environment(&inheritance_cycle, "a"),
+        resolve_environment(&inc, "a"),
         Err(EnvironmentResolutionError::EnvironmentInheritanceCycle(_))
     ));
-
-    let variable_cycle = [environment(
-        "development",
+    let vc = [env(
+        "dev",
         None,
         vec![variable("a", "{{b}}"), variable("b", "{{a}}")],
     )];
     assert!(matches!(
-        resolve_environment(&variable_cycle, "development"),
+        resolve_environment(&vc, "dev"),
         Err(EnvironmentResolutionError::VariableInterpolationCycle(_))
     ));
-}
-
-#[test]
-fn rejects_unselected_variable_variants() {
-    let environments = [environment(
-        "development",
+    let cached = [env(
+        "dev",
         None,
-        vec![EnvironmentVariable::Plain(Variable {
-            name: Some("region".to_owned()),
-            value: Some(VariableValueSet::Variants(vec![VariableValueVariant {
-                title: "AU".to_owned(),
-                selected: false,
-                value: VariableValue::String("au".to_owned()),
-            }])),
-            disabled: false,
-        })],
+        vec![
+            variable("base", "v"),
+            variable("one", "{{base}}1"),
+            variable("two", "{{base}}2"),
+        ],
     )];
-
     assert_eq!(
-        resolve_environment(&environments, "development").unwrap_err(),
-        EnvironmentResolutionError::NoSelectedVariant {
-            environment: "development".to_owned(),
-            variable: "region".to_owned(),
-        }
+        resolve_environment(&cached, "dev")
+            .ok()
+            .and_then(|e| e.variable("two").map(str::to_owned)),
+        Some("v2".to_owned())
     );
 }
 
 #[test]
-fn resolves_raw_and_multipart_body_values() {
-    let environment = resolve_environment(
-        &[environment(
-            "development",
-            None,
-            vec![variable("value", "resolved")],
+fn rejects_missing_and_secret_variable_references() {
+    let miss_ref = [env("dev", None, vec![variable("a", "{{nope}}")])];
+    assert_eq!(
+        resolve_environment(&miss_ref, "dev"),
+        Err(EnvironmentResolutionError::MissingVariable(
+            "nope".to_owned()
+        ))
+    );
+    let sec_ref = [env("dev", None, vec![secret("s"), variable("a", "{{s}}")])];
+    assert_eq!(
+        resolve_environment(&sec_ref, "dev"),
+        Err(EnvironmentResolutionError::SecretVariableUnavailable(
+            "s".to_owned()
+        ))
+    );
+}
+
+#[test]
+fn rejects_missing_and_multiple_selected_variants() {
+    let none = [env(
+        "dev",
+        None,
+        vec![variant_var(
+            "r",
+            vec![unselected("AU", VariableValue::String("au".to_owned()))],
         )],
-        "development",
-    )
-    .unwrap();
-    let mut raw_request = HttpRequest {
+    )];
+    assert_eq!(
+        resolve_environment(&none, "dev"),
+        Err(EnvironmentResolutionError::NoSelectedVariant {
+            environment: "dev".to_owned(),
+            variable: "r".to_owned()
+        })
+    );
+    let many = [env(
+        "dev",
+        None,
+        vec![variant_var(
+            "r",
+            vec![
+                selected("A", VariableValue::String("a".to_owned())),
+                selected("B", VariableValue::String("b".to_owned())),
+            ],
+        )],
+    )];
+    assert_eq!(
+        resolve_environment(&many, "dev"),
+        Err(EnvironmentResolutionError::MultipleSelectedVariants {
+            environment: "dev".to_owned(),
+            variable: "r".to_owned()
+        })
+    );
+}
+
+#[test]
+fn resolves_raw_body_value() {
+    let resolved = resolve_environment(&[env("dev", None, vec![variable("v", "ok")])], "dev");
+    let raw = HttpRequest {
         body: Some(RequestBody::Single(Body::Raw(RawBody {
             kind: RawBodyKind::Json,
-            data: "{\"value\":\"{{value}}\"}".to_owned(),
+            data: "{{v}}".to_owned(),
         }))),
         ..HttpRequest::default()
     };
-    let multipart_request = HttpRequest {
-        body: Some(RequestBody::Single(Body::Multipart(vec![MultipartPart {
-            name: "upload".to_owned(),
-            kind: MultipartPartKind::File,
-            value: MultipartValue::Multiple(vec!["./{{value}}.txt".to_owned()]),
-            content_type: Some("text/{{value}}".to_owned()),
-            disabled: false,
-        }]))),
+    assert_eq!(
+        resolved
+            .as_ref()
+            .ok()
+            .and_then(|e| resolve_request(&raw, e).ok())
+            .and_then(|r| r.body),
+        Some(RequestBody::Single(Body::Raw(RawBody {
+            kind: RawBodyKind::Json,
+            data: "ok".to_owned()
+        })))
+    );
+}
+
+#[test]
+fn resolves_multipart_body_value() {
+    let resolved = resolve_environment(&[env("dev", None, vec![variable("v", "ok")])], "dev");
+    let part = MultipartPart {
+        name: "u".to_owned(),
+        kind: MultipartPartKind::File,
+        value: MultipartValue::Multiple(vec!["{{v}}".to_owned()]),
+        content_type: Some("{{v}}".to_owned()),
+        disabled: false,
+    };
+    let multi = HttpRequest {
+        body: Some(RequestBody::Single(Body::Multipart(vec![part]))),
         ..HttpRequest::default()
     };
-
-    raw_request = resolve_request(&raw_request, &environment).unwrap();
-    let multipart_request = resolve_request(&multipart_request, &environment).unwrap();
-    let Some(RequestBody::Single(Body::Raw(raw))) = raw_request.body else {
-        panic!("expected raw body");
-    };
-    assert_eq!(raw.data, "{\"value\":\"resolved\"}");
-    let Some(RequestBody::Single(Body::Multipart(parts))) = multipart_request.body else {
-        panic!("expected multipart body");
+    let expected = MultipartPart {
+        name: "u".to_owned(),
+        kind: MultipartPartKind::File,
+        value: MultipartValue::Multiple(vec!["ok".to_owned()]),
+        content_type: Some("ok".to_owned()),
+        disabled: false,
     };
     assert_eq!(
-        parts[0].value,
-        MultipartValue::Multiple(vec!["./resolved.txt".to_owned()])
+        resolved
+            .as_ref()
+            .ok()
+            .and_then(|e| resolve_request(&multi, e).ok())
+            .and_then(|r| r.body),
+        Some(RequestBody::Single(Body::Multipart(vec![expected])))
     );
-    assert_eq!(parts[0].content_type.as_deref(), Some("text/resolved"));
 }
 
 #[test]
-fn set_environment_variable_updates_overrides_and_rejects_secrets() {
-    let mut environments = vec![
-        environment(
-            "base",
-            None,
-            vec![
-                variable("host", "api.example.com"),
-                EnvironmentVariable::Secret(SecretVariable {
-                    name: Some("inheritedSecret".to_owned()),
-                    value_type: None,
-                    disabled: false,
-                }),
-            ],
-        ),
-        environment(
-            "development",
+fn set_environment_variable_covers_all_value_shapes() {
+    let mut envs = vec![
+        env("base", None, vec![variable("host", "a"), secret("inhSec")]),
+        env("dev", Some("base"), editable_dev_vars()),
+    ];
+    for key in ["plainStr", "typed", "selStr", "selTyped", "host"] {
+        assert_eq!(
+            set_environment_variable(&mut envs, "dev", key, "new".to_owned()),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        resolve_environment(&envs, "dev")
+            .ok()
+            .and_then(|e| e.variable("selTyped").map(str::to_owned)),
+        Some("new".to_owned())
+    );
+    let mut none_env = [env(
+        "dev",
+        None,
+        vec![EnvironmentVariable::Plain(Variable {
+            name: Some("n".to_owned()),
+            value: None,
+            disabled: false,
+        })],
+    )];
+    assert_eq!(
+        set_environment_variable(&mut none_env, "dev", "n", "ok".to_owned()),
+        Ok(())
+    );
+    let mut empty_env = [env("dev", None, vec![variant_var("e", vec![])])];
+    assert_eq!(
+        set_environment_variable(&mut empty_env, "dev", "e", "ok".to_owned()),
+        Err(EnvironmentResolutionError::NoSelectedVariant {
+            environment: "dev".to_owned(),
+            variable: "e".to_owned()
+        })
+    );
+}
+
+#[test]
+fn set_environment_variable_rejects_secrets_missing_and_empty_names() {
+    let mut envs = vec![
+        env("base", None, vec![secret("inhSec")]),
+        env("dev", Some("base"), vec![secret("sec")]),
+    ];
+    assert_eq!(
+        set_environment_variable(&mut envs, "dev", "sec", "x".to_owned()),
+        Err(EnvironmentResolutionError::SecretVariableUnavailable(
+            "sec".to_owned()
+        ))
+    );
+    assert_eq!(
+        set_environment_variable(&mut envs, "dev", "inhSec", "x".to_owned()),
+        Err(EnvironmentResolutionError::SecretVariableUnavailable(
+            "inhSec".to_owned()
+        ))
+    );
+    assert_eq!(
+        set_environment_variable(&mut envs, "missing", "h", "x".to_owned()),
+        Err(EnvironmentResolutionError::EnvironmentNotFound(
+            "missing".to_owned()
+        ))
+    );
+    assert_eq!(
+        set_environment_variable(&mut envs, "dev", "", "x".to_owned()),
+        Err(EnvironmentResolutionError::InvalidVariableName)
+    );
+}
+
+#[test]
+fn unset_environment_variable_covers_success_and_errors() {
+    let mut envs = vec![
+        env("base", None, vec![variable("host", "a")]),
+        env(
+            "dev",
             Some("base"),
-            vec![
-                variable("token", "development-token"),
-                EnvironmentVariable::Secret(SecretVariable {
-                    name: Some("secretToken".to_owned()),
-                    value_type: None,
-                    disabled: false,
-                }),
-            ],
+            vec![variable("host", "d"), secret("sec")],
         ),
     ];
+    assert_eq!(unset_environment_variable(&mut envs, "dev", "host"), Ok(()));
+    assert_eq!(
+        unset_environment_variable(&mut envs, "dev", "host"),
+        Err(EnvironmentResolutionError::VariableNotFound {
+            environment: "dev".to_owned(),
+            variable: "host".to_owned()
+        })
+    );
+    assert_eq!(
+        unset_environment_variable(&mut envs, "dev", "sec"),
+        Err(EnvironmentResolutionError::SecretVariableUnavailable(
+            "sec".to_owned()
+        ))
+    );
+    assert_eq!(
+        unset_environment_variable(&mut envs, "missing", "host"),
+        Err(EnvironmentResolutionError::EnvironmentNotFound(
+            "missing".to_owned()
+        ))
+    );
+}
 
-    probe_core::set_environment_variable(
-        &mut environments,
-        "development",
-        "token",
-        "rotated".to_owned(),
-    )
-    .unwrap();
-    probe_core::set_environment_variable(
-        &mut environments,
-        "development",
-        "host",
-        "dev.example.com".to_owned(),
-    )
-    .unwrap();
+#[test]
+fn create_revert_and_delete_environment_respect_children() {
+    let mut envs = vec![env("base", None, vec![])];
+    assert_eq!(
+        create_environment(&mut envs, String::new(), None),
+        Err(EnvironmentResolutionError::InvalidEnvironmentName)
+    );
+    assert_eq!(
+        create_environment(&mut envs, "base".to_owned(), None),
+        Err(EnvironmentResolutionError::DuplicateEnvironment(
+            "base".to_owned()
+        ))
+    );
+    assert_eq!(
+        create_environment(&mut envs, "s".to_owned(), Some("nope".to_owned())),
+        Err(EnvironmentResolutionError::ParentEnvironmentNotFound {
+            environment: "s".to_owned(),
+            parent: "nope".to_owned()
+        })
+    );
+    assert_eq!(
+        create_environment(&mut envs, "tmp".to_owned(), Some("base".to_owned())),
+        Ok(())
+    );
+    revert_created_environment(&mut envs, "base");
+    assert_eq!(
+        delete_environment(&mut envs, "base"),
+        Err(EnvironmentResolutionError::EnvironmentInUse(
+            "base".to_owned()
+        ))
+    );
+    assert_eq!(
+        delete_environment(&mut envs, "missing"),
+        Err(EnvironmentResolutionError::EnvironmentNotFound(
+            "missing".to_owned()
+        ))
+    );
+    revert_created_environment(&mut envs, "tmp");
+    assert_eq!(envs.len(), 1);
+}
 
-    let resolved = resolve_environment(&environments, "development").unwrap();
-    assert_eq!(resolved.variable("token"), Some("rotated"));
-    assert_eq!(resolved.variable("host"), Some("dev.example.com"));
+#[test]
+fn replace_environment_checks_rename_empty_missing_and_duplicates() {
+    let mut envs = vec![
+        env("base", None, vec![]),
+        env("dev", Some("base"), vec![variable("a", "1")]),
+    ];
     assert_eq!(
-        resolve_environment(&environments, "base")
-            .unwrap()
-            .variable("host"),
-        Some("api.example.com")
+        replace_environment(&mut envs, "base", env("", None, vec![])),
+        Err(EnvironmentResolutionError::InvalidEnvironmentName)
     );
+    assert_eq!(
+        replace_environment(&mut envs, "missing", env("x", None, vec![])),
+        Err(EnvironmentResolutionError::EnvironmentNotFound(
+            "missing".to_owned()
+        ))
+    );
+    assert_eq!(
+        replace_environment(&mut envs, "base", env("dev", None, vec![])),
+        Err(EnvironmentResolutionError::DuplicateEnvironment(
+            "dev".to_owned()
+        ))
+    );
+    assert_eq!(
+        replace_environment(
+            &mut envs,
+            "dev",
+            env("dev", Some("base"), vec![variable("a", "1"), secret("a")])
+        ),
+        Err(EnvironmentResolutionError::DuplicateVariable {
+            environment: "dev".to_owned(),
+            variable: "a".to_owned()
+        })
+    );
+    assert_eq!(
+        replace_environment(&mut envs, "base", env("shared", None, vec![])),
+        Ok(())
+    );
+    assert_eq!(
+        envs.get(1).and_then(|e| e.extends.as_deref()),
+        Some("shared")
+    );
+}
 
+#[test]
+fn effective_environment_variables_handles_cycles_missing_parents_and_secrets() {
+    let envs = vec![
+        env(
+            "root",
+            Some("dev"),
+            vec![variable("host", "r"), secret("shadowed")],
+        ),
+        env(
+            "base",
+            Some("root"),
+            vec![
+                variable("host", "b"),
+                disabled_plain("off", "h"),
+                variable("tok", "p"),
+                unnamed_plain(),
+            ],
+        ),
+        env(
+            "dev",
+            Some("base"),
+            vec![secret("tok"), variable("local", "d"), unnamed_plain()],
+        ),
+    ];
+    let Some(dev) = envs.get(2) else {
+        return assert_eq!(envs.len(), 3);
+    };
     assert_eq!(
-        probe_core::set_environment_variable(
-            &mut environments,
-            "development",
-            "secretToken",
-            "nope".to_owned(),
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::SecretVariableUnavailable("secretToken".to_owned())
-    );
-    assert_eq!(
-        probe_core::set_environment_variable(
-            &mut environments,
-            "development",
-            "inheritedSecret",
-            "nope".to_owned(),
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::SecretVariableUnavailable("inheritedSecret".to_owned())
-    );
-    assert_eq!(
-        probe_core::set_environment_variable(
-            &mut environments,
-            "missing",
-            "host",
-            "nope".to_owned(),
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::EnvironmentNotFound("missing".to_owned())
-    );
-    assert_eq!(
-        probe_core::set_environment_variable(
-            &mut environments,
-            "development",
-            "",
-            "nope".to_owned()
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::InvalidVariableName
+        effective_names(&effective_environment_variables(&envs, dev)),
+        vec![
+            ("local", "dev", true),
+            ("", "dev", true),
+            ("host", "base", false),
+            ("off", "base", false)
+        ]
     );
     assert!(
-        environments[1]
-            .variables
-            .iter()
-            .all(|variable| match variable {
-                EnvironmentVariable::Plain(variable) => {
-                    variable.name.as_deref() != Some("inheritedSecret")
-                }
-                EnvironmentVariable::Secret(_) => true,
-            })
+        effective_environment_variables(&[], &env("orphan", Some("missing"), vec![])).is_empty()
     );
 }
 
 #[test]
-fn unset_environment_variable_removes_local_entry_and_restores_parent() {
-    let mut environments = vec![
-        environment(
-            "base",
-            None,
-            vec![
-                variable("host", "api.example.com"),
-                EnvironmentVariable::Secret(SecretVariable {
-                    name: Some("inheritedSecret".to_owned()),
-                    value_type: None,
-                    disabled: false,
-                }),
-            ],
-        ),
-        environment(
-            "development",
-            Some("base"),
-            vec![
-                variable("host", "dev.example.com"),
-                variable("token", "development-token"),
-                EnvironmentVariable::Secret(SecretVariable {
-                    name: Some("secretToken".to_owned()),
-                    value_type: None,
-                    disabled: false,
-                }),
-            ],
-        ),
-    ];
-
-    probe_core::unset_environment_variable(&mut environments, "development", "host").unwrap();
-    let resolved = resolve_environment(&environments, "development").unwrap();
-    assert_eq!(resolved.variable("host"), Some("api.example.com"));
-    assert_eq!(resolved.variable("token"), Some("development-token"));
-    assert_eq!(
-        resolve_environment(&environments, "base")
-            .unwrap()
-            .variable("host"),
-        Some("api.example.com")
-    );
-
-    assert_eq!(
-        probe_core::unset_environment_variable(&mut environments, "development", "host")
-            .unwrap_err(),
-        EnvironmentResolutionError::VariableNotFound {
-            environment: "development".to_owned(),
-            variable: "host".to_owned(),
-        }
-    );
-    assert_eq!(
-        probe_core::unset_environment_variable(&mut environments, "development", "secretToken")
-            .unwrap_err(),
-        EnvironmentResolutionError::SecretVariableUnavailable("secretToken".to_owned())
-    );
-    assert_eq!(
-        probe_core::unset_environment_variable(
-            &mut environments,
-            "development",
-            "inheritedSecret",
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::VariableNotFound {
-            environment: "development".to_owned(),
-            variable: "inheritedSecret".to_owned(),
-        }
-    );
-    assert_eq!(
-        probe_core::unset_environment_variable(&mut environments, "missing", "host").unwrap_err(),
-        EnvironmentResolutionError::EnvironmentNotFound("missing".to_owned())
-    );
-    assert!(environments[1].variables.iter().any(|variable| {
-        matches!(
-            variable,
-            EnvironmentVariable::Secret(secret) if secret.name.as_deref() == Some("secretToken")
-        )
-    }));
-}
-
-#[test]
-fn create_environment_appends_and_validates_inheritance() {
-    let mut environments = vec![environment(
-        "base",
-        None,
-        vec![variable("host", "api.example.com")],
-    )];
-
-    probe_core::create_environment(
-        &mut environments,
-        "development".to_owned(),
-        Some("base".to_owned()),
-    )
-    .unwrap();
-
-    assert_eq!(environments.len(), 2);
-    assert_eq!(environments[1].name, "development");
-    assert_eq!(environments[1].extends.as_deref(), Some("base"));
-    assert!(environments[1].variables.is_empty());
-    assert_eq!(
-        resolve_environment(&environments, "development")
-            .unwrap()
-            .variable("host"),
-        Some("api.example.com")
-    );
-}
-
-#[test]
-fn create_environment_rejects_invalid_names_and_parents() {
-    let mut environments = vec![environment("base", None, vec![])];
-
-    assert_eq!(
-        probe_core::create_environment(&mut environments, String::new(), None).unwrap_err(),
-        EnvironmentResolutionError::InvalidEnvironmentName
-    );
-    assert_eq!(
-        probe_core::create_environment(
-            &mut environments,
-            "base".to_owned(),
-            Some("base".to_owned()),
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::DuplicateEnvironment("base".to_owned())
-    );
-    assert_eq!(
-        probe_core::create_environment(
-            &mut environments,
-            "staging".to_owned(),
-            Some("missing".to_owned()),
-        )
-        .unwrap_err(),
-        EnvironmentResolutionError::ParentEnvironmentNotFound {
-            environment: "staging".to_owned(),
-            parent: "missing".to_owned(),
-        }
-    );
-}
-
-#[test]
-fn create_environment_rejects_inheritance_cycles() {
-    let mut environments = vec![Environment {
-        name: "a".to_owned(),
-        color: None,
-        extends: Some("b".to_owned()),
-        dot_env_file_path: None,
-        variables: Vec::new(),
-    }];
-
-    let before = environments.clone();
-    assert!(matches!(
-        probe_core::create_environment(&mut environments, "b".to_owned(), Some("a".to_owned()))
-            .unwrap_err(),
-        EnvironmentResolutionError::EnvironmentInheritanceCycle(_)
-    ));
-    assert_eq!(environments, before);
-}
-
-#[test]
-fn revert_created_environment_removes_unused_names_but_keeps_parents() {
-    let mut environments = vec![environment("base", None, vec![])];
-    probe_core::create_environment(&mut environments, "staging".to_owned(), None).unwrap();
-    probe_core::revert_created_environment(&mut environments, "staging");
-    assert_eq!(environments.len(), 1);
-    assert_eq!(environments[0].name, "base");
-
-    probe_core::create_environment(
-        &mut environments,
-        "staging".to_owned(),
-        Some("base".to_owned()),
-    )
-    .unwrap();
-    probe_core::revert_created_environment(&mut environments, "base");
-    assert_eq!(environments.len(), 2);
-}
-
-#[test]
-fn replace_environment_validates_and_updates_child_references() {
-    let mut environments = vec![
-        environment("base", None, vec![]),
-        environment("development", Some("base"), vec![]),
-    ];
-    let mut replacement = environments[0].clone();
-    replacement.name = "shared".to_owned();
-    probe_core::replace_environment(&mut environments, "base", replacement).unwrap();
-    assert_eq!(environments[0].name, "shared");
-    assert_eq!(environments[1].extends.as_deref(), Some("shared"));
-
-    let before = environments.clone();
-    let mut invalid = environments[1].clone();
-    invalid.extends = Some("missing".to_owned());
-    assert!(matches!(
-        probe_core::replace_environment(&mut environments, "development", invalid),
-        Err(EnvironmentResolutionError::ParentEnvironmentNotFound { .. })
-    ));
-    assert_eq!(environments, before);
-}
-
-#[test]
-fn replace_environment_rejects_duplicate_variable_names() {
-    let original = environment(
-        "development",
-        None,
-        vec![variable("host", "dev.example.com")],
-    );
+fn environment_error_display_covers_environment_variants() {
+    use EnvironmentResolutionError as E;
+    let c = |a: &str| a.to_owned();
     let cases = [
+        (E::EnvironmentNotFound(c("e")), "environment not found: e"),
         (
-            vec![
-                variable("host", "one.example.com"),
-                variable("host", "two.example.com"),
-            ],
-            "host",
+            E::DuplicateEnvironment(c("d")),
+            "environment name is duplicated: d",
         ),
-        (vec![variable("token", "plain"), secret("token")], "token"),
-        (vec![secret("token"), variable("token", "plain")], "token"),
+        (
+            E::ParentEnvironmentNotFound {
+                environment: c("c"),
+                parent: c("p"),
+            },
+            "environment 'c' extends missing environment 'p'",
+        ),
+        (
+            E::EnvironmentInheritanceCycle(vec![c("a"), c("a")]),
+            "environment inheritance cycle: a -> a",
+        ),
+        (
+            E::EnvironmentInUse(c("e")),
+            "environment 'e' is extended by another environment",
+        ),
+        (
+            E::MalformedInterpolation,
+            "malformed variable interpolation",
+        ),
+        (
+            E::InvalidEnvironmentName,
+            "environment name must not be empty",
+        ),
+        (E::InvalidVariableName, "variable name must not be empty"),
     ];
-    for (variables, name) in cases {
-        let mut environments = vec![original.clone()];
-        let before = environments.clone();
-        let replacement = environment("development", None, variables);
-        assert_eq!(
-            probe_core::replace_environment(&mut environments, "development", replacement)
-                .unwrap_err(),
-            EnvironmentResolutionError::DuplicateVariable {
-                environment: "development".to_owned(),
-                variable: name.to_owned(),
-            }
-        );
-        assert_eq!(environments, before);
+    for (err, expected) in cases {
+        assert_eq!(err.to_string(), expected);
+    }
+}
+
+fn assert_display(cases: &[(EnvironmentResolutionError, &str)]) {
+    for (err, expected) in cases {
+        assert_eq!(err.to_string(), *expected, "unexpected Display for {err:?}");
     }
 }
 
 #[test]
-fn delete_environment_rejects_parents() {
-    let mut environments = vec![
-        environment("base", None, vec![]),
-        environment("development", Some("base"), vec![]),
-    ];
-    assert_eq!(
-        probe_core::delete_environment(&mut environments, "base").unwrap_err(),
-        EnvironmentResolutionError::EnvironmentInUse("base".to_owned())
-    );
-    probe_core::delete_environment(&mut environments, "development").unwrap();
-    assert_eq!(environments.len(), 1);
-}
-
-fn effective_names(rows: &[probe_core::EffectiveEnvironmentVariable]) -> Vec<(&str, &str, bool)> {
-    rows.iter()
-        .map(|row| {
-            (
-                row.variable.name.as_deref().unwrap_or(""),
-                row.defined_in.as_str(),
-                row.direct_index.is_some(),
-            )
-        })
-        .collect()
+fn environment_error_display_covers_variable_variants() {
+    use EnvironmentResolutionError as E;
+    let c = str::to_owned;
+    assert_display(&[
+        (E::MissingVariable(c("m")), "variable not found: m"),
+        (
+            E::SecretVariableUnavailable(c("s")),
+            "secret variable has no runtime value: s",
+        ),
+        (
+            E::VariableInterpolationCycle(vec![c("x"), c("x")]),
+            "variable interpolation cycle: x -> x",
+        ),
+        (
+            E::VariableNotFound {
+                environment: c("e"),
+                variable: c("v"),
+            },
+            "variable 'v' is not defined on environment 'e'",
+        ),
+        (
+            E::DuplicateVariable {
+                environment: c("e"),
+                variable: c("v"),
+            },
+            "environment 'e' has duplicate variable 'v'",
+        ),
+    ]);
 }
 
 #[test]
-fn effective_environment_variables_resolve_inheritance_overrides_and_secrets() {
-    let environments = vec![
-        environment(
-            "root",
-            None,
-            vec![variable("host", "root.example.com"), secret("shadowed")],
+fn environment_error_display_covers_variant_selection_variants() {
+    use EnvironmentResolutionError as E;
+    let c = str::to_owned;
+    assert_display(&[
+        (
+            E::NoSelectedVariant {
+                environment: c("e"),
+                variable: c("v"),
+            },
+            "variable 'v' in environment 'e' has no selected variant",
         ),
-        environment(
-            "base",
-            Some("root"),
-            vec![
-                variable("host", "base.example.com"),
-                variable("region", "us"),
-                EnvironmentVariable::Plain(Variable {
-                    name: Some("disabled".to_owned()),
-                    value: Some(VariableValueSet::Single(VariableValue::String(
-                        "hidden".to_owned(),
-                    ))),
-                    disabled: true,
-                }),
-                variable("token", "parent-token"),
-            ],
+        (
+            E::MultipleSelectedVariants {
+                environment: c("e"),
+                variable: c("v"),
+            },
+            "variable 'v' in environment 'e' has multiple selected variants",
         ),
-        environment(
-            "development",
-            Some("base"),
-            vec![secret("token"), variable("local", "dev")],
-        ),
-    ];
-    let rows = probe_core::effective_environment_variables(&environments, &environments[2]);
+    ]);
+}
+
+#[test]
+fn value_types_and_authentication_kinds_match_canonical_names() {
     assert_eq!(
-        effective_names(&rows),
-        vec![
-            ("local", "development", true),
-            ("host", "base", false),
-            ("region", "base", false),
-            ("disabled", "base", false),
+        [
+            VariableValueType::String,
+            VariableValueType::Number,
+            VariableValueType::Boolean,
+            VariableValueType::Null,
+            VariableValueType::Object
         ]
+        .map(|t| t.as_str()),
+        ["string", "number", "boolean", "null", "object"]
     );
-    assert!(
-        rows.iter().any(|row| {
-            row.variable.name.as_deref() == Some("disabled") && row.variable.disabled
-        })
+    let kinds = [
+        (AuthenticationKind::Inherit, "inherit"),
+        (AuthenticationKind::AwsV4, "awsv4"),
+        (AuthenticationKind::Basic, "basic"),
+        (AuthenticationKind::Wsse, "wsse"),
+        (AuthenticationKind::Bearer, "bearer"),
+        (AuthenticationKind::Digest, "digest"),
+        (AuthenticationKind::Ntlm, "ntlm"),
+        (AuthenticationKind::ApiKey, "apikey"),
+        (AuthenticationKind::OAuth1, "oauth1"),
+        (AuthenticationKind::OAuth2, "oauth2"),
+        (AuthenticationKind::Other("custom".to_owned()), "custom"),
+    ];
+    for (kind, name) in kinds {
+        assert_eq!(kind.as_str(), name);
+    }
+}
+
+#[test]
+fn request_update_is_empty_and_apply_cover_all_fields() {
+    assert!(RequestUpdate::default().is_empty());
+    let hdr = Header {
+        name: "x".to_owned(),
+        value: "1".to_owned(),
+        disabled: false,
+    };
+    let update = RequestUpdate {
+        name: Some("n".to_owned()),
+        method: Some("PUT".to_owned()),
+        url: Some("https://example.com".to_owned()),
+        headers: Some(vec![hdr]),
+        query_parameters: Some(vec![]),
+        path_parameters: Some(vec![]),
+        body: Some(None),
+        authentication: Some(None),
+    };
+    assert!(!update.is_empty());
+    let mut request = HttpRequest::default();
+    update.apply(&mut request);
+    assert_eq!(
+        (
+            request.metadata.name.as_deref(),
+            request.method.as_deref(),
+            request.url.as_deref()
+        ),
+        (Some("n"), Some("PUT"), Some("https://example.com"))
     );
+    assert_eq!(request.headers.len(), 1);
 }

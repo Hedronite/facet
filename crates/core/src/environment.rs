@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "validated parent/name lookups are guaranteed by the resolver invariants"
-)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
@@ -51,6 +47,11 @@ impl ResolvedEnvironment {
     /// References with no usable plain-variable value are preserved literally so
     /// callers can intentionally send template syntax. Unavailable secrets still
     /// produce an error rather than being sent in place of their value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EnvironmentResolutionError`] if a referenced secret is unavailable or
+    /// interpolation syntax is malformed.
     pub fn interpolate(&self, input: &str) -> Result<String, EnvironmentResolutionError> {
         interpolate(input, |name| {
             if self.secrets_without_values.contains(name) {
@@ -64,6 +65,11 @@ impl ResolvedEnvironment {
     }
 
     /// Interpolates `{{variable}}` references and rejects any unavailable value.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`EnvironmentResolutionError`] if a referenced variable is missing,
+    /// a referenced secret is unavailable, or interpolation syntax is malformed.
     pub fn interpolate_strict(&self, input: &str) -> Result<String, EnvironmentResolutionError> {
         interpolate(input, |name| {
             if self.secrets_without_values.contains(name) {
@@ -82,6 +88,7 @@ impl ResolvedEnvironment {
 }
 
 /// A deterministic environment-selection or interpolation failure.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnvironmentResolutionError {
     /// The selected environment does not exist.
@@ -156,6 +163,11 @@ pub struct EffectiveEnvironmentVariable {
 ///
 /// This is suitable for workspace validation because it does not require selecting an
 /// environment or resolving variables that a request may never reference.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if duplicate environment names exist,
+/// a declared parent environment is missing, or inheritance forms a cycle.
 pub fn validate_environments(
     environments: &[Environment],
 ) -> Result<(), EnvironmentResolutionError> {
@@ -209,9 +221,12 @@ impl<'a> EnvironmentIndex<'a> {
             let Some(parent) = environment.extends.as_deref() else {
                 break;
             };
-            environment = self
-                .get(parent)
-                .expect("validated parent environment must exist");
+            environment = self.get(parent).ok_or_else(|| {
+                EnvironmentResolutionError::ParentEnvironmentNotFound {
+                    environment: environment.name.clone(),
+                    parent: parent.to_owned(),
+                }
+            })?;
         }
         chain.reverse();
         Ok(chain)
@@ -228,16 +243,18 @@ fn validate_environment_inheritance<'a>(
         return Ok(());
     }
     if let Some(position) = stack.iter().position(|item| item == name) {
-        let mut cycle = stack[position..].to_vec();
+        let mut cycle = stack.get(position..).unwrap_or_default().to_vec();
         cycle.push(name.to_owned());
         return Err(EnvironmentResolutionError::EnvironmentInheritanceCycle(
             cycle,
         ));
     }
 
-    let environment = environments
-        .get(name)
-        .expect("environment name must exist during validation");
+    let Some(environment) = environments.get(name) else {
+        return Err(EnvironmentResolutionError::EnvironmentNotFound(
+            name.to_owned(),
+        ));
+    };
     stack.push(name.to_owned());
     if let Some(parent) = environment.extends.as_deref() {
         if !environments.contains_key(parent) {
@@ -254,72 +271,99 @@ fn validate_environment_inheritance<'a>(
 }
 
 impl fmt::Display for EnvironmentResolutionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(message) = self.static_message() {
+            return f.write_str(message);
+        }
+        if let Some(handled) = self.fmt_environment_error(f)? {
+            return Ok(handled);
+        }
+        if let Some(handled) = self.fmt_variable_or_usage_error(f)? {
+            return Ok(handled);
+        }
+        self.fmt_scoped_variable_error(f)
+    }
+}
+
+impl EnvironmentResolutionError {
+    const fn static_message(&self) -> Option<&'static str> {
         match self {
-            Self::EnvironmentNotFound(name) => write!(formatter, "environment not found: {name}"),
-            Self::DuplicateEnvironment(name) => {
-                write!(formatter, "environment name is duplicated: {name}")
+            Self::MalformedInterpolation => Some("malformed variable interpolation"),
+            Self::InvalidEnvironmentName => Some("environment name must not be empty"),
+            Self::InvalidVariableName => Some("variable name must not be empty"),
+            _ => None,
+        }
+    }
+
+    fn fmt_environment_error(&self, f: &mut fmt::Formatter<'_>) -> Result<Option<()>, fmt::Error> {
+        match self {
+            Self::EnvironmentNotFound(n) => write!(f, "environment not found: {n}").map(Some),
+            Self::DuplicateEnvironment(n) => {
+                write!(f, "environment name is duplicated: {n}").map(Some)
             }
             Self::ParentEnvironmentNotFound {
-                environment,
-                parent,
-            } => write!(
-                formatter,
-                "environment '{environment}' extends missing environment '{parent}'"
-            ),
-            Self::EnvironmentInheritanceCycle(names) => write!(
-                formatter,
-                "environment inheritance cycle: {}",
-                names.join(" -> ")
-            ),
-            Self::MissingVariable(name) => write!(formatter, "variable not found: {name}"),
-            Self::SecretVariableUnavailable(name) => {
-                write!(formatter, "secret variable has no runtime value: {name}")
+                environment: e,
+                parent: p,
+            } => write!(f, "environment '{e}' extends missing environment '{p}'").map(Some),
+            Self::EnvironmentInheritanceCycle(names) => {
+                write!(f, "environment inheritance cycle: {}", names.join(" -> ")).map(Some)
             }
-            Self::NoSelectedVariant {
-                environment,
-                variable,
-            } => write!(
-                formatter,
-                "variable '{variable}' in environment '{environment}' has no selected variant"
-            ),
-            Self::MultipleSelectedVariants {
-                environment,
-                variable,
-            } => write!(
-                formatter,
-                "variable '{variable}' in environment '{environment}' has multiple selected variants"
-            ),
+            _ => Ok(None),
+        }
+    }
+
+    fn fmt_variable_or_usage_error(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> Result<Option<()>, fmt::Error> {
+        match self {
+            Self::EnvironmentInUse(n) => {
+                write!(f, "environment '{n}' is extended by another environment").map(Some)
+            }
+            Self::MissingVariable(n) => write!(f, "variable not found: {n}").map(Some),
+            Self::SecretVariableUnavailable(n) => {
+                write!(f, "secret variable has no runtime value: {n}").map(Some)
+            }
             Self::VariableInterpolationCycle(names) => {
+                write!(f, "variable interpolation cycle: {}", names.join(" -> ")).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn fmt_scoped_variable_error(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoSelectedVariant {
+                environment: e,
+                variable: v,
+            } => {
                 write!(
-                    formatter,
-                    "variable interpolation cycle: {}",
-                    names.join(" -> ")
+                    f,
+                    "variable '{v}' in environment '{e}' has no selected variant"
                 )
             }
-            Self::MalformedInterpolation => write!(formatter, "malformed variable interpolation"),
-            Self::InvalidEnvironmentName => {
-                formatter.write_str("environment name must not be empty")
+            Self::MultipleSelectedVariants {
+                environment: e,
+                variable: v,
+            } => {
+                write!(
+                    f,
+                    "variable '{v}' in environment '{e}' has multiple selected variants"
+                )
             }
-            Self::InvalidVariableName => formatter.write_str("variable name must not be empty"),
             Self::VariableNotFound {
-                environment,
-                variable,
-            } => write!(
-                formatter,
-                "variable '{variable}' is not defined on environment '{environment}'"
-            ),
+                environment: e,
+                variable: v,
+            } => {
+                write!(f, "variable '{v}' is not defined on environment '{e}'")
+            }
             Self::DuplicateVariable {
-                environment,
-                variable,
-            } => write!(
-                formatter,
-                "environment '{environment}' has duplicate variable '{variable}'"
-            ),
-            Self::EnvironmentInUse(name) => write!(
-                formatter,
-                "environment '{name}' is extended by another environment"
-            ),
+                environment: e,
+                variable: v,
+            } => {
+                write!(f, "environment '{e}' has duplicate variable '{v}'")
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -351,33 +395,43 @@ pub(crate) fn effective_variable_declarations(
     let mut declarations = BTreeMap::new();
     for environment in index.inheritance_chain(selected)? {
         for variable in &environment.variables {
-            let (name, declaration) = match variable {
-                EnvironmentVariable::Plain(variable) => (
-                    variable.name.as_ref(),
-                    if variable.disabled {
-                        EffectiveVariableDeclaration::Disabled
-                    } else {
-                        EffectiveVariableDeclaration::Plain
-                    },
-                ),
-                EnvironmentVariable::Secret(variable) => (
-                    variable.name.as_ref(),
-                    if variable.disabled {
-                        EffectiveVariableDeclaration::Disabled
-                    } else {
-                        EffectiveVariableDeclaration::Secret
-                    },
-                ),
-            };
-            if let Some(name) = name {
-                declarations.insert(name.clone(), declaration);
+            if let Some((name, declaration)) = classify_declaration(variable) {
+                declarations.insert(name, declaration);
             }
         }
     }
     Ok(declarations)
 }
 
+fn classify_declaration(
+    variable: &EnvironmentVariable,
+) -> Option<(String, EffectiveVariableDeclaration)> {
+    match variable {
+        EnvironmentVariable::Plain(var) => Some((
+            var.name.clone()?,
+            if var.disabled {
+                EffectiveVariableDeclaration::Disabled
+            } else {
+                EffectiveVariableDeclaration::Plain
+            },
+        )),
+        EnvironmentVariable::Secret(var) => Some((
+            var.name.clone()?,
+            if var.disabled {
+                EffectiveVariableDeclaration::Disabled
+            } else {
+                EffectiveVariableDeclaration::Secret
+            },
+        )),
+    }
+}
+
 /// Selects an environment, applies its inheritance chain, and resolves variable values.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if environment validation fails, `selected` is
+/// missing, a variant selection is invalid, or variable interpolation fails.
 pub fn resolve_environment(
     environments: &[Environment],
     selected: &str,
@@ -390,6 +444,11 @@ pub fn resolve_environment(
 /// Overrides are applied after inheritance and before variable interpolation. When a name
 /// occurs more than once, the last value wins. Passing `None` for `selected` resolves only
 /// the supplied runtime variables without selecting or modifying a persisted environment.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if environment validation fails, `selected` is
+/// missing, an override name is empty, a variant selection is invalid, or interpolation fails.
 pub fn resolve_environment_with_overrides(
     environments: &[Environment],
     selected: Option<&str>,
@@ -438,37 +497,40 @@ pub(crate) fn raw_variables(
     let mut raw = BTreeMap::new();
     for environment in index.inheritance_chain(selected)? {
         for variable in &environment.variables {
-            match variable {
-                EnvironmentVariable::Plain(variable) => {
-                    let Some(name) = variable.name.as_ref() else {
-                        continue;
-                    };
-                    let value =
-                        match (&variable.value, variable.disabled) {
-                            (_, true) | (None, false) => RawVariable::Unavailable,
-                            (Some(value), false) => RawVariable::Value(Zeroizing::new(
-                                select_value(value, &environment.name, name)?,
-                            )),
-                        };
-                    raw.insert(name.clone(), value);
-                }
-                EnvironmentVariable::Secret(variable) => {
-                    let Some(name) = variable.name.as_ref() else {
-                        continue;
-                    };
-                    raw.insert(
-                        name.clone(),
-                        if variable.disabled {
-                            RawVariable::Unavailable
-                        } else {
-                            RawVariable::Secret
-                        },
-                    );
-                }
+            if let Some((name, value)) = raw_variable_entry(variable, &environment.name)? {
+                raw.insert(name, value);
             }
         }
     }
     Ok(raw)
+}
+
+fn raw_variable_entry(
+    variable: &EnvironmentVariable,
+    environment_name: &str,
+) -> Result<Option<(String, RawVariable)>, EnvironmentResolutionError> {
+    match variable {
+        EnvironmentVariable::Plain(variable) => {
+            let Some(name) = variable.name.as_ref() else {
+                return Ok(None);
+            };
+            let value = match (&variable.value, variable.disabled) {
+                (_, true) | (None, false) => RawVariable::Unavailable,
+                (Some(value), false) => {
+                    RawVariable::Value(Zeroizing::new(select_value(value, environment_name, name)?))
+                }
+            };
+            Ok(Some((name.clone(), value)))
+        }
+        EnvironmentVariable::Secret(variable) => Ok(variable.name.clone().map(|name| {
+            let entry = if variable.disabled {
+                RawVariable::Unavailable
+            } else {
+                RawVariable::Secret
+            };
+            (name, entry)
+        })),
+    }
 }
 
 fn select_value(
@@ -511,7 +573,7 @@ fn resolve_variable(
         return Ok(value.clone());
     }
     if let Some(position) = stack.iter().position(|item| item == name) {
-        let mut cycle = stack[position..].to_vec();
+        let mut cycle = stack.get(position..).unwrap_or_default().to_vec();
         cycle.push(name.to_owned());
         return Err(EnvironmentResolutionError::VariableInterpolationCycle(
             cycle,
@@ -547,22 +609,34 @@ where
 {
     let mut output = String::with_capacity(input.len());
     let mut remaining = input;
-    while let Some(start) = remaining.find("{{") {
-        output.push_str(&remaining[..start]);
-        let expression = &remaining[start + 2..];
-        let Some(end) = expression.find("}}") else {
-            return Err(EnvironmentResolutionError::MalformedInterpolation);
-        };
-        let name = expression[..end].trim();
-        if name.is_empty() || name.contains("{{") {
-            return Err(EnvironmentResolutionError::MalformedInterpolation);
-        }
+    while let Some((prefix, literal, name, tail)) = split_next_interpolation(remaining)? {
+        output.push_str(prefix);
         match lookup(name)? {
             Some(value) => output.push_str(&value),
-            None => output.push_str(&remaining[start..start + 2 + end + 2]),
+            None => output.push_str(literal),
         }
-        remaining = &expression[end + 2..];
+        remaining = tail;
     }
     output.push_str(remaining);
     Ok(output)
+}
+
+fn split_next_interpolation(
+    remaining: &str,
+) -> Result<Option<(&str, &str, &str, &str)>, EnvironmentResolutionError> {
+    let Some((prefix, rest)) = remaining.split_once("{{") else {
+        return Ok(None);
+    };
+    let Some((raw_name, tail)) = rest.split_once("}}") else {
+        return Err(EnvironmentResolutionError::MalformedInterpolation);
+    };
+    let name = raw_name.trim();
+    if name.is_empty() || name.contains("{{") {
+        return Err(EnvironmentResolutionError::MalformedInterpolation);
+    }
+    let literal_len = 2 + raw_name.len() + 2;
+    let literal = remaining
+        .get(prefix.len()..prefix.len() + literal_len)
+        .unwrap_or_default();
+    Ok(Some((prefix, literal, name, tail)))
 }

@@ -416,6 +416,7 @@ fn request_body_bytes(request: &HttpRequest) -> Option<Vec<u8>> {
             .iter()
             .find(|variant| variant.selected)
             .and_then(|variant| single_body_bytes(&variant.body)),
+        _ => None,
     }
 }
 
@@ -423,7 +424,7 @@ fn single_body_bytes(body: &Body) -> Option<Vec<u8>> {
     match body {
         Body::Raw(raw) => Some(raw.data.clone().into_bytes()),
         Body::FormUrlEncoded(fields) => Some(form_encode(fields).into_bytes()),
-        Body::Multipart(_) | Body::File(_) => None,
+        _ => None,
     }
 }
 

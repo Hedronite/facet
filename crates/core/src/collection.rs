@@ -14,6 +14,7 @@ pub struct Collection {
 }
 
 /// Severity of a portable-import compatibility diagnostic.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum ImportDiagnosticSeverity {
     /// Data was preserved, but Probe cannot use all of it.
@@ -152,8 +153,19 @@ mod tests {
         sort_import_diagnostics(&mut diagnostics);
 
         assert_eq!(diagnostics.len(), 2);
-        assert_eq!(diagnostics[0].severity, ImportDiagnosticSeverity::Warning);
-        assert_eq!(diagnostics[1].severity, ImportDiagnosticSeverity::Lossy);
+        assert_eq!(
+            diagnostics.first().map(|item| item.severity),
+            Some(ImportDiagnosticSeverity::Warning)
+        );
+        assert_eq!(
+            diagnostics.get(1).map(|item| item.severity),
+            Some(ImportDiagnosticSeverity::Lossy)
+        );
+        assert_eq!(ImportDiagnosticSeverity::Warning.as_str(), "warning");
+        assert_eq!(ImportDiagnosticSeverity::Lossy.as_str(), "lossy");
+        assert_eq!(super::lossy_import_diagnostic_count(&diagnostics), 1);
+        assert_eq!(super::nonempty_string("  "), None);
+        assert_eq!(super::nonempty_string("ok"), Some("ok".to_owned()));
     }
 }
 
@@ -182,13 +194,13 @@ pub struct Author {
 }
 
 /// An item supported by the domain reader.
-#[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum CollectionItem {
     /// A folder containing more items.
     Folder(Folder),
     /// An HTTP request.
-    HttpRequest(HttpRequest),
+    HttpRequest(Box<HttpRequest>),
 }
 
 /// Metadata shared by folders and requests.

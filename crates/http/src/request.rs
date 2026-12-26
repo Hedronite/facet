@@ -106,6 +106,9 @@ fn selected_body(body: Option<&RequestBody>) -> Result<Option<&Body>, HttpError>
             }
             Ok(Some(&body.body))
         }
+        Some(_) => Err(HttpError::InvalidBodySelection(
+            "unsupported request body variant".to_owned(),
+        )),
     }
 }
 
@@ -159,6 +162,9 @@ async fn apply_body(
             }
             Ok(builder.body(reqwest::Body::from(handle)))
         }
+        _ => Err(HttpError::InvalidBody(
+            "unsupported request body kind".to_owned(),
+        )),
     }
 }
 
@@ -188,9 +194,19 @@ async fn apply_multipart_part(
                         form = add_multipart_file(form, part, path, options).await?;
                     }
                 }
+                _ => {
+                    return Err(HttpError::InvalidBody(format!(
+                        "unsupported multipart value for '{}'",
+                        part.name
+                    )));
+                }
             }
             Ok(form)
         }
+        _ => Err(HttpError::InvalidBody(format!(
+            "unsupported multipart part kind for '{}'",
+            part.name
+        ))),
     }
 }
 
@@ -278,13 +294,14 @@ const fn raw_content_type(kind: &RawBodyKind) -> &'static str {
         RawBodyKind::Text => "text/plain; charset=utf-8",
         RawBodyKind::Xml => "application/xml",
         RawBodyKind::Sparql => "application/sparql-query",
+        _ => "application/octet-stream",
     }
 }
 
 fn raw_body_data(body: &RawBody) -> String {
     match body.kind {
         RawBodyKind::Json => strip_json_comments(&body.data),
-        RawBodyKind::Text | RawBodyKind::Xml | RawBodyKind::Sparql => body.data.clone(),
+        _ => body.data.clone(),
     }
 }
 
@@ -360,4 +377,178 @@ fn strip_json_comments(source: &str) -> String {
     }
 
     stripped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use probe_core::{BodyVariant, FileReference, FormField, Header};
+
+    #[test]
+    fn raw_content_type_covers_all_known_kinds() {
+        assert_eq!(raw_content_type(&RawBodyKind::Json), "application/json");
+        assert_eq!(
+            raw_content_type(&RawBodyKind::Text),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(raw_content_type(&RawBodyKind::Xml), "application/xml");
+        assert_eq!(
+            raw_content_type(&RawBodyKind::Sparql),
+            "application/sparql-query"
+        );
+        let raw = RawBody {
+            kind: RawBodyKind::Text,
+            data: "// kept".to_owned(),
+        };
+        assert_eq!(raw_body_data(&raw), "// kept");
+    }
+
+    #[test]
+    fn selected_body_handles_none_single_and_variants() {
+        assert!(matches!(selected_body(None), Ok(None)));
+        let single = RequestBody::Single(Body::Raw(RawBody {
+            kind: RawBodyKind::Text,
+            data: "hi".to_owned(),
+        }));
+        assert!(matches!(selected_body(Some(&single)), Ok(Some(_))));
+        let none_selected = RequestBody::Variants(vec![BodyVariant {
+            title: "a".to_owned(),
+            selected: false,
+            body: Body::Raw(RawBody {
+                kind: RawBodyKind::Text,
+                data: "a".to_owned(),
+            }),
+        }]);
+        assert!(selected_body(Some(&none_selected)).is_err());
+        let two_selected = RequestBody::Variants(vec![
+            BodyVariant {
+                title: "a".to_owned(),
+                selected: true,
+                body: Body::FormUrlEncoded(Vec::new()),
+            },
+            BodyVariant {
+                title: "b".to_owned(),
+                selected: true,
+                body: Body::FormUrlEncoded(Vec::new()),
+            },
+        ]);
+        assert!(selected_body(Some(&two_selected)).is_err());
+    }
+
+    #[tokio::test]
+    async fn apply_body_covers_raw_form_multipart_and_file_errors() {
+        let client = Client::new();
+        let options = ExecutionOptions::default();
+        let raw = Body::Raw(RawBody {
+            kind: RawBodyKind::Xml,
+            data: "<ok/>".to_owned(),
+        });
+        assert!(
+            apply_body(client.post("https://example.test"), &raw, false, &options)
+                .await
+                .is_ok()
+        );
+        let form = Body::FormUrlEncoded(vec![FormField {
+            name: "k".to_owned(),
+            value: "v".to_owned(),
+            disabled: false,
+        }]);
+        assert!(
+            apply_body(client.post("https://example.test"), &form, true, &options)
+                .await
+                .is_ok()
+        );
+        let no_file = Body::File(vec![FileReference {
+            file_path: "missing.bin".to_owned(),
+            content_type: "application/octet-stream".to_owned(),
+            selected: false,
+        }]);
+        assert!(
+            apply_body(
+                client.post("https://example.test"),
+                &no_file,
+                false,
+                &options
+            )
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_body_covers_file_selection_error() {
+        let client = Client::new();
+        let options = ExecutionOptions::default();
+        let two_files = Body::File(vec![
+            FileReference {
+                file_path: "a.bin".to_owned(),
+                content_type: "text/plain".to_owned(),
+                selected: true,
+            },
+            FileReference {
+                file_path: "b.bin".to_owned(),
+                content_type: "text/plain".to_owned(),
+                selected: true,
+            },
+        ]);
+        assert!(
+            apply_body(
+                client.post("https://example.test"),
+                &two_files,
+                false,
+                &options
+            )
+            .await
+            .is_err()
+        );
+        let mut req = HttpRequest::default();
+        req.headers.push(Header {
+            name: "x-test".to_owned(),
+            value: "1".to_owned(),
+            disabled: false,
+        });
+        assert!(request_headers(&req).is_ok());
+    }
+
+    #[tokio::test]
+    async fn apply_body_covers_multipart_parts_and_errors() {
+        let client = Client::new();
+        let options = ExecutionOptions::default();
+        let multi = Body::Multipart(vec![MultipartPart {
+            name: "field".to_owned(),
+            kind: MultipartPartKind::Text,
+            value: MultipartValue::Single("val".to_owned()),
+            content_type: Some("text/plain".to_owned()),
+            disabled: false,
+        }]);
+        assert!(
+            apply_body(client.post("https://example.test"), &multi, false, &options)
+                .await
+                .is_ok()
+        );
+        let bad_text = MultipartPart {
+            name: "bad".to_owned(),
+            kind: MultipartPartKind::Text,
+            value: MultipartValue::Multiple(vec!["a".to_owned()]),
+            content_type: None,
+            disabled: false,
+        };
+        assert!(
+            apply_multipart_part(Form::new(), &bad_text, &options)
+                .await
+                .is_err()
+        );
+        let missing_file = MultipartPart {
+            name: "upload".to_owned(),
+            kind: MultipartPartKind::File,
+            value: MultipartValue::Multiple(vec!["/nonexistent/facet-test-file".to_owned()]),
+            content_type: None,
+            disabled: false,
+        };
+        assert!(
+            apply_multipart_part(Form::new(), &missing_file, &options)
+                .await
+                .is_err()
+        );
+    }
 }

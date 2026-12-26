@@ -433,6 +433,7 @@ fn declared_secret_names(environments: &[Environment], selected: &str) -> Vec<St
                 EnvironmentVariable::Secret(variable) => {
                     (variable.name.as_ref(), !variable.disabled)
                 }
+                _ => (None, false),
             };
             if let Some(name) = name {
                 declarations.insert(name.clone(), secret);
@@ -741,6 +742,21 @@ mod tests {
     }
 
     #[test]
+    fn declared_secrets_stop_on_cycles_and_missing_parents() {
+        let a = environment_with("a", Some("b"), vec![secret("alpha", false)]);
+        let b = environment_with("b", Some("a"), vec![secret("beta", false)]);
+        assert_eq!(
+            declared_secret_names(&[a, b], "a"),
+            vec!["alpha".to_owned(), "beta".to_owned()]
+        );
+        let orphan = environment_with("orphan", Some("missing"), vec![secret("gamma", false)]);
+        assert_eq!(
+            declared_secret_names(&[orphan], "orphan"),
+            vec!["gamma".to_owned()]
+        );
+    }
+
+    #[test]
     fn case_collisions_name_both_sides_without_values() {
         let environments = vec![environment_with(
             "prod",
@@ -766,5 +782,68 @@ mod tests {
             probe_core::discover_request_variables(&exact, &environments, Some("prod"))
                 .expect("refs");
         assert!(case_collisions(&referenced, &environments, "prod").is_empty());
+    }
+
+    #[test]
+    fn hydration_debug_and_human_format_all_counts_without_values() {
+        let debug = format!(
+            "{:?}",
+            Hydration {
+                overrides: vec![("tok".to_owned(), Zeroizing::new("secret-val".to_owned()))],
+                hydrated: vec!["tok".to_owned()],
+                secrets: 1,
+                source: Some("keyring"),
+                redact: vec![Zeroizing::new("secret-val".to_owned())],
+                lock: TransportLock::SecretReferenced,
+                secret_case_collisions: vec![],
+                references_secret: true,
+            }
+        );
+        assert!(debug.contains("tok"));
+        assert!(!debug.contains("secret-val"));
+        let h = |secrets: usize, names: &[&str], source: Option<&'static str>| {
+            Hydration {
+                hydrated: names.iter().map(|s| (*s).to_owned()).collect(),
+                secrets,
+                source,
+                ..Hydration::default()
+            }
+            .human()
+        };
+        assert_eq!(
+            h(2, &["a", "b"], Some("keyring")).as_deref(),
+            Some("hydrated 2 secrets from keyring")
+        );
+        assert_eq!(
+            h(0, &["a"], Some("plain")).as_deref(),
+            Some("hydrated 1 value from plain")
+        );
+        assert_eq!(
+            h(0, &["a", "b"], Some("plain")).as_deref(),
+            Some("hydrated 2 values from plain")
+        );
+        assert_eq!(
+            h(1, &["a", "b"], None).as_deref(),
+            Some("hydrated 2 values (1 secret) from lattice")
+        );
+    }
+
+    #[test]
+    fn hydrate_error_display_covers_all_variants() {
+        let backend = super::HydrateError::BackendUnavailable {
+            name: "token".to_owned(),
+            reason: "locked".to_owned(),
+        }
+        .to_string();
+        assert!(backend.contains("token"));
+        assert!(backend.contains("locked"));
+        let host = super::HydrateError::HostOverride {
+            name: "base_url".to_owned(),
+        }
+        .to_string();
+        assert_eq!(host, "host override refused for base_url");
+        let lattice = super::HydrateError::Lattice(lattice::LatticeError::Query("row".to_owned()))
+            .to_string();
+        assert!(lattice.contains("row"));
     }
 }

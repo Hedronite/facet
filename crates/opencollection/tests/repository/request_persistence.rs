@@ -12,7 +12,7 @@ fn creates_a_bundled_workspace_from_a_domain_collection_without_overwriting() {
             name: Some("Imported Pets".to_owned()),
             ..CollectionMetadata::default()
         },
-        items: vec![CollectionItem::HttpRequest(HttpRequest {
+        items: vec![CollectionItem::HttpRequest(Box::new(HttpRequest {
             metadata: ItemMetadata {
                 name: Some("List pets".to_owned()),
                 ..ItemMetadata::default()
@@ -20,7 +20,7 @@ fn creates_a_bundled_workspace_from_a_domain_collection_without_overwriting() {
             method: Some("GET".to_owned()),
             url: Some("https://example.com/pets".to_owned()),
             ..HttpRequest::default()
-        })],
+        }))],
         ..Collection::default()
     };
 

@@ -250,12 +250,12 @@ fn convert_items(
                     ),
                 })
             }
-            SourceItem::Request(request) => CollectionItem::HttpRequest(convert_request(
+            SourceItem::Request(request) => CollectionItem::HttpRequest(Box::new(convert_request(
                 workspace,
                 request,
                 folders,
                 diagnostics,
-            )),
+            ))),
         })
         .collect()
 }

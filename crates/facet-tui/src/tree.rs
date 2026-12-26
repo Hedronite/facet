@@ -295,6 +295,7 @@ fn walk(
                 out.push(Row::Request { key, depth });
             }
         }
+        _ => {}
     }
 }
 
@@ -320,6 +321,7 @@ fn count_requests(folder: &WorkspaceFolder, workspace: &Workspace) -> u32 {
                     }
                 }
                 WorkspaceItemRef::Request(_) => total += 1,
+                _ => {}
             }
         }
     }
@@ -350,24 +352,24 @@ mod tests {
     }
 
     fn request(name: &str) -> CollectionItem {
-        CollectionItem::HttpRequest(HttpRequest {
+        CollectionItem::HttpRequest(Box::new(HttpRequest {
             metadata: ItemMetadata {
                 name: Some(name.to_string()),
                 ..Default::default()
             },
             ..Default::default()
-        })
+        }))
     }
 
     fn request_with_url(name: &str, url: &str) -> CollectionItem {
-        CollectionItem::HttpRequest(HttpRequest {
+        CollectionItem::HttpRequest(Box::new(HttpRequest {
             metadata: ItemMetadata {
                 name: Some(name.to_string()),
                 ..Default::default()
             },
             url: Some(url.to_string()),
             ..Default::default()
-        })
+        }))
     }
 
     #[test]
@@ -523,5 +525,43 @@ mod tests {
         assert_eq!(view.selection(), 2);
         view.select_first();
         assert_eq!(view.selection(), 0);
+    }
+
+    #[test]
+    fn search_matches_folder_name_and_hides_non_matches() {
+        let workspace = Workspace::from_collection(collection(vec![
+            folder("Invoices", vec![request("list")]),
+            folder("Users", vec![request("profile")]),
+        ]));
+        let mut view = TreeView::default();
+        view.reset(workspace);
+        view.set_search("invoice");
+        assert_eq!(view.visible_rows().len(), 1);
+        view.set_search("zzz-missing");
+        assert!(view.visible_rows().is_empty());
+        view.clear_search();
+        assert_eq!(view.visible_rows().len(), 4);
+    }
+
+    #[test]
+    fn walk_ignores_stale_keys() {
+        let mut ws =
+            Workspace::from_collection(collection(vec![folder("a", vec![]), request("r")]));
+        let (Some(fk_ref), Some(rk_ref)) = (
+            ws.root_items().first().copied(),
+            ws.root_items().get(1).copied(),
+        ) else {
+            return;
+        };
+        if let WorkspaceItemRef::Folder(fk) = fk_ref {
+            assert!(ws.remove_folder(fk).is_ok());
+        }
+        if let WorkspaceItemRef::Request(rk) = rk_ref {
+            assert!(ws.remove_request(rk).is_some());
+        }
+        let mut out = Vec::new();
+        walk(fk_ref, 0, &ws, &BTreeSet::new(), "", false, &mut out);
+        walk(rk_ref, 0, &ws, &BTreeSet::new(), "", false, &mut out);
+        assert!(out.is_empty());
     }
 }

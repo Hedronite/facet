@@ -1,10 +1,12 @@
-#![expect(
-    clippy::expect_used,
-    reason = "the cursor always sits on a validated placeholder character"
-)]
 use std::ops::Range;
 
 use crate::{HttpRequest, QueryParameter};
+
+#[derive(Clone, Copy)]
+enum StaleParamPolicy {
+    Remove,
+    Keep,
+}
 
 enum PathSegmentAction {
     Keep,
@@ -29,21 +31,20 @@ pub(crate) fn path_variable_names(url: &str) -> Vec<String> {
 /// Byte ranges and names for `:placeholder` segments in the URL path.
 pub fn path_variable_ranges(url: &str) -> Vec<(Range<usize>, String)> {
     let bounds = path_bounds(url);
-    let path = &url[bounds.clone()];
+    let Some(path) = url.get(bounds.clone()) else {
+        return Vec::new();
+    };
     let path_start = bounds.start;
     let mut ranges = Vec::new();
     let mut cursor = 0;
-    while let Some(relative_colon) = path[cursor..].find(':') {
+    while let Some(relative_colon) = path.get(cursor..).and_then(|rest| rest.find(':')) {
         let colon = cursor + relative_colon;
-        let name_start = colon + 1;
-        let name_end = path[name_start..]
-            .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-            .map_or(path.len(), |end| name_start + end);
-        let name = &path[name_start..name_end];
-        if is_valid_path_variable_name(name) {
+        if let Some((name_end, name)) = parse_placeholder_at(path, colon) {
             ranges.push((path_start + colon..path_start + name_end, name.to_owned()));
+            cursor = name_end;
+        } else {
+            cursor = colon + 1;
         }
-        cursor = name_start.max(name_end);
     }
     ranges
 }
@@ -66,12 +67,12 @@ pub fn apply_path_parameters(url: &str, parameters: &[QueryParameter]) -> String
 ///
 /// Enabled rows that no longer appear in the URL are removed.
 pub fn synchronize_path_parameters(request: &mut HttpRequest) -> bool {
-    synchronize_path_parameters_with_options(request, true)
+    synchronize_path_parameters_with_policy(request, StaleParamPolicy::Remove)
 }
 
 /// Adds missing path-parameter rows for URL placeholders without removing extras.
 pub fn ensure_path_parameters_from_url(request: &mut HttpRequest) -> bool {
-    synchronize_path_parameters_with_options(request, false)
+    synchronize_path_parameters_with_policy(request, StaleParamPolicy::Keep)
 }
 
 /// Renames a path parameter and updates matching URL placeholders.
@@ -95,8 +96,10 @@ pub fn rename_path_parameter_at(request: &mut HttpRequest, index: usize, new_nam
             }
         });
     }
-    request.path_parameters[index].name = new_name.to_owned();
-    synchronize_path_parameters_with_options(request, false)
+    if let Some(parameter) = request.path_parameters.get_mut(index) {
+        parameter.name = new_name.to_owned();
+    }
+    synchronize_path_parameters_with_policy(request, StaleParamPolicy::Keep)
 }
 
 /// Removes a path parameter and, when active, its URL placeholders.
@@ -115,7 +118,7 @@ pub fn remove_path_parameter_at(request: &mut HttpRequest, index: usize) -> bool
                 }
             });
         }
-        synchronize_path_parameters_with_options(request, true);
+        synchronize_path_parameters_with_policy(request, StaleParamPolicy::Remove);
     }
     true
 }
@@ -128,10 +131,13 @@ pub fn add_path_parameter(request: &mut HttpRequest) {
     } else {
         request.url = Some(format!("/:{name}"));
     }
-    synchronize_path_parameters_with_options(request, false);
+    synchronize_path_parameters_with_policy(request, StaleParamPolicy::Keep);
 }
 
-fn synchronize_path_parameters_with_options(request: &mut HttpRequest, remove_stale: bool) -> bool {
+fn synchronize_path_parameters_with_policy(
+    request: &mut HttpRequest,
+    stale_policy: StaleParamPolicy,
+) -> bool {
     let before = request.path_parameters.clone();
     let names = request
         .url
@@ -151,10 +157,11 @@ fn synchronize_path_parameters_with_options(request: &mut HttpRequest, remove_st
             });
         }
     }
-    if remove_stale {
-        synchronized.extend(existing.into_iter().filter(|parameter| parameter.disabled));
-    } else {
-        synchronized.extend(existing);
+    match stale_policy {
+        StaleParamPolicy::Remove => {
+            synchronized.extend(existing.into_iter().filter(|parameter| parameter.disabled));
+        }
+        StaleParamPolicy::Keep => synchronized.extend(existing),
     }
     request.path_parameters = synchronized;
     request.path_parameters != before
@@ -163,11 +170,21 @@ fn synchronize_path_parameters_with_options(request: &mut HttpRequest, remove_st
 fn path_bounds(url: &str) -> Range<usize> {
     let path_end = url.find(['?', '#']).unwrap_or(url.len());
     let path_start = url.find("://").map_or(0, |scheme| {
-        url[scheme + 3..path_end]
-            .find('/')
+        url.get(scheme + 3..path_end)
+            .and_then(|rest| rest.find('/'))
             .map_or(path_end, |path| scheme + 3 + path)
     });
     path_start..path_end
+}
+
+fn parse_placeholder_at(path: &str, colon: usize) -> Option<(usize, &str)> {
+    let name_start = colon + 1;
+    let rest = path.get(name_start..)?;
+    let name_end = rest
+        .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .map_or(path.len(), |end| name_start + end);
+    let name = path.get(name_start..name_end)?;
+    is_valid_path_variable_name(name).then_some((name_end, name))
 }
 
 fn is_valid_path_variable_name(name: &str) -> bool {
@@ -226,69 +243,89 @@ fn append_path_variable(url: &str, name: &str) -> String {
     format!("{path}{query_part}{fragment_part}")
 }
 
+fn match_placeholder_segment(path: &str, cursor: usize) -> Option<(usize, &str, &str)> {
+    let byte = *path.as_bytes().get(cursor)?;
+    let has_slash = byte == b'/';
+    let colon = if has_slash { cursor + 1 } else { cursor };
+    if path.as_bytes().get(colon) != Some(&b':') {
+        return None;
+    }
+    let (name_end, name) = parse_placeholder_at(path, colon)?;
+    Some((name_end, if has_slash { "/" } else { "" }, name))
+}
+
 fn rewrite_path_segments(
     url: &str,
     mut transform: impl FnMut(&str) -> PathSegmentAction,
 ) -> String {
     let bounds = path_bounds(url);
+    let Some((prefix, path, suffix)) = url
+        .get(..bounds.start)
+        .zip(url.get(bounds.clone()))
+        .zip(url.get(bounds.end..))
+        .map(|((p, m), s)| (p, m, s))
+    else {
+        return url.to_owned();
+    };
     let mut result = String::with_capacity(url.len());
-    result.push_str(&url[..bounds.start]);
-    let path = &url[bounds.clone()];
-    let bytes = path.as_bytes();
+    result.push_str(prefix);
     let mut cursor = 0;
-    while cursor < bytes.len() {
-        let segment_start = cursor;
-        let has_slash = bytes[cursor] == b'/';
-        let colon = if has_slash { cursor + 1 } else { cursor };
-        if colon < bytes.len() && bytes[colon] == b':' {
-            let name_start = colon + 1;
-            let name_end = path[name_start..]
-                .find(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-                .map_or(path.len(), |end| name_start + end);
-            let name = &path[name_start..name_end];
-            if is_valid_path_variable_name(name) {
-                match transform(name) {
-                    PathSegmentAction::Keep => {
-                        result.push_str(&path[segment_start..name_end]);
-                    }
-                    PathSegmentAction::ReplaceValue(value) => {
-                        if has_slash {
-                            result.push('/');
-                        }
-                        result.push_str(&value);
-                    }
-                    PathSegmentAction::ReplaceName(new_name) => {
-                        if has_slash {
-                            result.push('/');
-                        }
-                        result.push(':');
-                        result.push_str(&new_name);
-                    }
-                    PathSegmentAction::Remove => {}
-                }
-                cursor = name_end;
-                continue;
-            }
+    loop {
+        if let Some((name_end, slash_prefix, name)) = match_placeholder_segment(path, cursor) {
+            write_segment_action(
+                &mut result,
+                path.get(cursor..name_end).unwrap_or_default(),
+                slash_prefix,
+                transform(name),
+            );
+            cursor = name_end;
+            continue;
         }
-        let character = path[cursor..]
-            .chars()
-            .next()
-            .expect("cursor must be within the path");
+        let Some(character) = path.get(cursor..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
         result.push(character);
         cursor += character.len_utf8();
     }
-    result.push_str(&url[bounds.end..]);
+    result.push_str(suffix);
     result
 }
 
+fn write_segment_action(
+    result: &mut String,
+    original: &str,
+    slash_prefix: &str,
+    action: PathSegmentAction,
+) {
+    match action {
+        PathSegmentAction::Keep => result.push_str(original),
+        PathSegmentAction::ReplaceValue(value) => {
+            result.push_str(slash_prefix);
+            result.push_str(&value);
+        }
+        PathSegmentAction::ReplaceName(new_name) => {
+            result.push_str(slash_prefix);
+            result.push(':');
+            result.push_str(&new_name);
+        }
+        PathSegmentAction::Remove => {}
+    }
+}
+
 fn encode_path_segment(value: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
             encoded.push(char::from(byte));
         } else {
-            use std::fmt::Write as _;
-            let _ = write!(encoded, "%{byte:02X}");
+            encoded.push('%');
+            encoded.push(char::from(
+                HEX.get(usize::from(byte >> 4)).copied().unwrap_or(b'0'),
+            ));
+            encoded.push(char::from(
+                HEX.get(usize::from(byte & 0x0f)).copied().unwrap_or(b'0'),
+            ));
         }
     }
     encoded
@@ -304,15 +341,45 @@ mod tests {
         rename_path_parameter_at, synchronize_path_parameters,
     };
 
+    fn enabled(name: &str, value: &str) -> QueryParameter {
+        QueryParameter {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            disabled: false,
+        }
+    }
+
+    fn disabled(name: &str, value: &str) -> QueryParameter {
+        QueryParameter {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            disabled: true,
+        }
+    }
+
     #[test]
     fn path_variable_ranges_ignore_ports_query_strings_and_invalid_names() {
-        let value = "https://api.example.com:8443/users/:userId/posts/:post_id?next=:ignored";
+        let short = "https://a/:id";
+        assert_eq!(path_variable_ranges(short), vec![(10..13, "id".to_owned())]);
+        let value = "https://api.example.com:8443/users/:userId/posts/:post_id/:123?next=:ignored";
         let ranges = path_variable_ranges(value);
         assert_eq!(ranges.len(), 2);
-        assert_eq!(&value[ranges[0].0.clone()], ":userId");
-        assert_eq!(ranges[0].1, "userId");
-        assert_eq!(&value[ranges[1].0.clone()], ":post_id");
-        assert_eq!(ranges[1].1, "post_id");
+        assert_eq!(
+            ranges
+                .first()
+                .and_then(|(range, _)| value.get(range.clone())),
+            Some(":userId")
+        );
+        assert_eq!(
+            ranges.first().map(|(_, name)| name.as_str()),
+            Some("userId")
+        );
+        assert_eq!(
+            ranges
+                .get(1)
+                .and_then(|(range, _)| value.get(range.clone())),
+            Some(":post_id")
+        );
         assert_eq!(
             path_variable_names(value),
             vec!["userId".to_owned(), "post_id".to_owned()]
@@ -320,122 +387,109 @@ mod tests {
     }
 
     #[test]
-    fn apply_path_parameters_substitutes_enabled_values() {
-        let url = apply_path_parameters(
-            "https://api.example.com/users/:userId",
-            &[QueryParameter {
-                name: "userId".to_owned(),
-                value: "probe/user".to_owned(),
-                disabled: false,
-            }],
+    fn apply_path_parameters_handles_enabled_disabled_missing_and_unicode() {
+        assert_eq!(
+            apply_path_parameters(
+                "https://api.example.com/café/:userId/:keep/:skip",
+                &[enabled("userId", "probe/user"), disabled("skip", "ignored"),],
+            ),
+            "https://api.example.com/café/probe%2Fuser/:keep/:skip"
         );
-        assert_eq!(url, "https://api.example.com/users/probe%2Fuser");
-    }
-
-    #[test]
-    fn rewriting_path_parameters_preserves_unicode() {
-        let url = apply_path_parameters(
-            "https://api.example.com/café/:userId",
-            &[QueryParameter {
-                name: "userId".to_owned(),
-                value: "probe".to_owned(),
-                disabled: false,
-            }],
+        assert_eq!(
+            apply_path_parameters(":id/items", &[enabled("id", "a b")]),
+            "a%20b/items"
         );
-        assert_eq!(url, "https://api.example.com/café/probe");
+        assert_eq!(
+            apply_path_parameters("https://api.example.com/users/:123", &[]),
+            "https://api.example.com/users/:123"
+        );
     }
 
     #[test]
-    fn synchronize_path_parameters_removes_stale_enabled_rows() {
-        let mut request = HttpRequest {
-            path_parameters: vec![QueryParameter {
-                name: "stale".to_owned(),
-                value: "old".to_owned(),
-                disabled: false,
-            }],
-            ..HttpRequest::default()
-        };
-        request.url = Some("https://api.example.com/users/:userId".to_owned());
-        synchronize_path_parameters(&mut request);
-        assert_eq!(request.path_parameters.len(), 1);
-        assert_eq!(request.path_parameters[0].name, "userId");
-    }
-
-    #[test]
-    fn ensure_path_parameters_from_url_adds_placeholders_and_preserves_extra_yaml_rows() {
+    fn synchronize_and_ensure_path_parameters_respect_stale_rows() {
         let mut request = HttpRequest {
             url: Some("https://api.example.com/users/:userId".to_owned()),
-            path_parameters: vec![QueryParameter {
-                name: "ownerId".to_owned(),
-                value: "42".to_owned(),
-                disabled: false,
-            }],
+            path_parameters: vec![enabled("stale", "old"), disabled("kept", "x")],
             ..HttpRequest::default()
         };
-        ensure_path_parameters_from_url(&mut request);
-        assert_eq!(request.path_parameters.len(), 2);
-        assert_eq!(request.path_parameters[0].name, "userId");
-        assert_eq!(request.path_parameters[1].name, "ownerId");
-        assert_eq!(request.path_parameters[1].value, "42");
+        assert!(synchronize_path_parameters(&mut request));
+        assert_eq!(
+            request
+                .path_parameters
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["userId", "kept"]
+        );
+
+        let mut extra = HttpRequest {
+            url: Some("https://api.example.com/users/:userId".to_owned()),
+            path_parameters: vec![enabled("ownerId", "42")],
+            ..HttpRequest::default()
+        };
+        assert!(ensure_path_parameters_from_url(&mut extra));
+        assert_eq!(
+            extra
+                .path_parameters
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["userId", "ownerId"]
+        );
     }
 
     #[test]
-    fn rename_path_parameter_at_updates_the_url_and_row() {
+    fn rename_remove_and_add_path_parameters_cover_edge_cases() {
         let mut request = HttpRequest {
             url: Some("https://api.example.com/users/:userId/posts/:userId".to_owned()),
-            path_parameters: vec![QueryParameter {
-                name: "userId".to_owned(),
-                value: "42".to_owned(),
-                disabled: false,
-            }],
+            path_parameters: vec![enabled("userId", "42"), enabled("postId", "7")],
             ..HttpRequest::default()
         };
+        assert!(!rename_path_parameter_at(&mut request, 9, "missing"));
+        assert!(!rename_path_parameter_at(&mut request, 0, "userId"));
         rename_path_parameter_at(&mut request, 0, "accountId");
         assert_eq!(
             request.url.as_deref(),
             Some("https://api.example.com/users/:accountId/posts/:accountId")
         );
-        assert_eq!(request.path_parameters[0].name, "accountId");
-    }
-
-    #[test]
-    fn remove_path_parameter_at_removes_url_segments() {
-        let mut request = HttpRequest {
-            url: Some("https://api.example.com/users/:userId/posts/:postId".to_owned()),
-            path_parameters: vec![
-                QueryParameter {
-                    name: "userId".to_owned(),
-                    value: "42".to_owned(),
-                    disabled: false,
-                },
-                QueryParameter {
-                    name: "postId".to_owned(),
-                    value: "7".to_owned(),
-                    disabled: false,
-                },
-            ],
-            ..HttpRequest::default()
-        };
-        remove_path_parameter_at(&mut request, 0);
+        assert!(!remove_path_parameter_at(&mut request, 9));
+        assert!(remove_path_parameter_at(&mut request, 0));
         assert_eq!(
             request.url.as_deref(),
-            Some("https://api.example.com/users/posts/:postId")
+            Some("https://api.example.com/users/posts")
         );
-        assert_eq!(request.path_parameters.len(), 1);
-        assert_eq!(request.path_parameters[0].name, "postId");
+
+        let mut bare = HttpRequest::default();
+        add_path_parameter(&mut bare);
+        assert_eq!(bare.url.as_deref(), Some("/:param"));
+        add_path_parameter(&mut bare);
+        assert_eq!(bare.url.as_deref(), Some("/:param/:param2"));
     }
 
     #[test]
-    fn add_path_parameter_appends_a_unique_placeholder() {
+    fn append_and_remove_preserve_query_and_fragment_and_handle_trailing_slash() {
         let mut request = HttpRequest {
-            url: Some("https://api.example.com/users".to_owned()),
+            url: Some("https://api.example.com/users/?a=1#frag".to_owned()),
             ..HttpRequest::default()
         };
         add_path_parameter(&mut request);
         assert_eq!(
             request.url.as_deref(),
-            Some("https://api.example.com/users/:param")
+            Some("https://api.example.com/users/:param?a=1#frag")
         );
-        assert_eq!(request.path_parameters[0].name, "param");
+        let mut rename_bare = HttpRequest {
+            url: Some(":old/posts".to_owned()),
+            path_parameters: vec![enabled("old", "1")],
+            ..HttpRequest::default()
+        };
+        rename_path_parameter_at(&mut rename_bare, 0, "new");
+        assert_eq!(rename_bare.url.as_deref(), Some(":new/posts"));
+        let mut off = HttpRequest {
+            url: Some("https://api.example.com/:id".to_owned()),
+            path_parameters: vec![disabled("id", "1")],
+            ..HttpRequest::default()
+        };
+        assert!(remove_path_parameter_at(&mut off, 0));
+        assert_eq!(off.url.as_deref(), Some("https://api.example.com/:id"));
     }
 }

@@ -152,7 +152,7 @@ fn imports_all_supported_bodies_and_expands_authentication_inheritance() {
         .iter()
         .map(|item| match item {
             CollectionItem::HttpRequest(request) => request,
-            CollectionItem::Folder(_) => panic!("payload item should be a request"),
+            _ => panic!("payload item should be a request"),
         })
         .collect::<Vec<_>>();
     assert_eq!(
@@ -274,7 +274,7 @@ fn bundled_save_reload_preserves_imported_semantics_and_environment() {
     let CollectionItem::HttpRequest(source_request) = &source_folder.items[0] else {
         panic!("source folder item should be a request");
     };
-    assert_eq!(request, source_request);
+    assert_eq!(request, source_request.as_ref());
     fs::remove_file(destination).unwrap();
 }
 

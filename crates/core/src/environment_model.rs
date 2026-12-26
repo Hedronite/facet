@@ -16,6 +16,7 @@ pub struct Environment {
 }
 
 /// A normal or secret environment variable.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum EnvironmentVariable {
     /// A value stored in the collection.
@@ -47,6 +48,7 @@ pub struct SecretVariable {
 }
 
 /// A single variable value or selectable variants.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VariableValueSet {
     /// One value.
@@ -67,6 +69,7 @@ pub struct VariableValueVariant {
 }
 
 /// An environment variable value.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VariableValue {
     /// The shorthand string form.
@@ -81,6 +84,7 @@ pub enum VariableValue {
 }
 
 /// Types available for explicitly typed and secret variables.
+#[non_exhaustive]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VariableValueType {
     /// String data.

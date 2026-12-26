@@ -13,6 +13,11 @@ use crate::{
 ///
 /// The new environment starts with no variables. Validation rejects duplicate names,
 /// missing parents, and inheritance cycles.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if `name` is empty, already exists,
+/// references a missing parent, or introduces an inheritance cycle.
 pub fn create_environment(
     environments: &mut Vec<Environment>,
     name: String,
@@ -33,7 +38,7 @@ pub fn create_environment(
             .any(|environment| environment.name == parent)
     {
         return Err(EnvironmentResolutionError::ParentEnvironmentNotFound {
-            environment: name.clone(),
+            environment: name,
             parent: parent.to_owned(),
         });
     }
@@ -67,6 +72,12 @@ pub fn revert_created_environment(environments: &mut Vec<Environment>, name: &st
 }
 
 /// Replaces one environment and revalidates the complete inheritance graph.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if the replacement name is empty,
+/// `original_name` is missing, the new name duplicates another environment, variables
+/// collide within the replacement, or inheritance validation fails.
 pub fn replace_environment(
     environments: &mut [Environment],
     original_name: &str,
@@ -96,20 +107,31 @@ pub fn replace_environment(
 
     let mut candidate = environments.to_vec();
     let renamed = replacement.name.clone();
-    candidate[index] = replacement;
+    if let Some(slot) = candidate.get_mut(index) {
+        *slot = replacement;
+    }
     if renamed != original_name {
-        for environment in &mut candidate {
-            if environment.extends.as_deref() == Some(original_name) {
-                environment.extends = Some(renamed.clone());
-            }
-        }
+        rewrite_child_parent_refs(&mut candidate, original_name, &renamed);
     }
     validate_environments(&candidate)?;
     environments.clone_from_slice(&candidate);
     Ok(())
 }
 
+fn rewrite_child_parent_refs(environments: &mut [Environment], old_name: &str, new_name: &str) {
+    for environment in environments {
+        if environment.extends.as_deref() == Some(old_name) {
+            environment.extends = Some(new_name.to_owned());
+        }
+    }
+}
+
 /// Deletes an environment that is not used as another environment's parent.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if another environment extends `name`
+/// or `name` does not exist.
 pub fn delete_environment(
     environments: &mut Vec<Environment>,
     name: &str,
@@ -137,6 +159,11 @@ pub fn delete_environment(
 ///
 /// Secret variables cannot be written. A variable defined only on a parent is
 /// added to the selected environment so the parent document is left unchanged.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if `variable_name` is empty, the
+/// environment cannot be resolved, or the variable is a secret.
 pub fn set_environment_variable(
     environments: &mut [Environment],
     environment_name: &str,
@@ -179,6 +206,11 @@ pub fn set_environment_variable(
 ///
 /// Only that environment's entry is deleted. Parent variables are left unchanged.
 /// Secrets are not converted into plain values or removed.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError`] if `variable_name` is empty, the
+/// environment or variable does not exist, or the variable is a secret.
 pub fn unset_environment_variable(
     environments: &mut [Environment],
     environment_name: &str,
@@ -198,7 +230,10 @@ pub fn unset_environment_variable(
             variable: variable_name.to_owned(),
         });
     };
-    if matches!(environment.variables[index], EnvironmentVariable::Secret(_)) {
+    if matches!(
+        environment.variables.get(index),
+        Some(EnvironmentVariable::Secret(_))
+    ) {
         return Err(EnvironmentResolutionError::SecretVariableUnavailable(
             variable_name.to_owned(),
         ));
@@ -208,6 +243,11 @@ pub fn unset_environment_variable(
 }
 
 /// Rejects duplicate variable names across plain and secret entries in one environment.
+///
+/// # Errors
+///
+/// Returns an [`EnvironmentResolutionError::DuplicateVariable`] if two non-empty
+/// entries share the same name.
 pub fn validate_unique_variable_names(
     environment: &Environment,
 ) -> Result<(), EnvironmentResolutionError> {
@@ -260,8 +300,22 @@ pub fn effective_environment_variables(
         }
     }
 
+    collect_inherited_variables(
+        environments,
+        selected.extends.as_deref(),
+        &mut seen,
+        &mut rows,
+    );
+    rows
+}
+
+fn collect_inherited_variables<'a>(
+    environments: &'a [Environment],
+    mut parent: Option<&'a str>,
+    seen: &mut BTreeSet<String>,
+    rows: &mut Vec<EffectiveEnvironmentVariable>,
+) {
     let mut visited_parents = BTreeSet::new();
-    let mut parent = selected.extends.as_deref();
     while let Some(parent_name) = parent {
         if !visited_parents.insert(parent_name.to_owned()) {
             break;
@@ -289,7 +343,6 @@ pub fn effective_environment_variables(
         }
         parent = environment.extends.as_deref();
     }
-    rows
 }
 
 fn named_environment_mut<'a>(
@@ -311,24 +364,20 @@ fn variable_entry_name(variable: &EnvironmentVariable) -> Option<&str> {
 
 fn assign_variable_value(slot: &mut Option<VariableValueSet>, value: String) {
     match slot {
-        Some(VariableValueSet::Single(VariableValue::String(existing))) => *existing = value,
-        Some(VariableValueSet::Single(VariableValue::Typed { data, .. })) => *data = value,
+        Some(VariableValueSet::Single(target)) => assign_single_value(target, value),
         Some(VariableValueSet::Variants(variants)) => {
             if let Some(selected) = variants.iter_mut().find(|variant| variant.selected) {
-                match &mut selected.value {
-                    VariableValue::String(existing) => *existing = value,
-                    VariableValue::Typed { data, .. } => *data = value,
-                }
-            } else if let Some(first) = variants.first_mut() {
-                first.selected = true;
-                match &mut first.value {
-                    VariableValue::String(existing) => *existing = value,
-                    VariableValue::Typed { data, .. } => *data = value,
-                }
-            } else {
-                *slot = Some(VariableValueSet::Single(VariableValue::String(value)));
+                assign_single_value(&mut selected.value, value);
             }
         }
         None => *slot = Some(VariableValueSet::Single(VariableValue::String(value))),
+    }
+}
+
+fn assign_single_value(target: &mut VariableValue, value: String) {
+    match target {
+        VariableValue::String(existing) | VariableValue::Typed { data: existing, .. } => {
+            *existing = value;
+        }
     }
 }
