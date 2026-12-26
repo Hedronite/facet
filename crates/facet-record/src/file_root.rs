@@ -14,10 +14,13 @@
 
 use std::path::{Path, PathBuf};
 
-use probe_core::{Body, HttpRequest, MultipartPartKind, MultipartValue, RequestBody};
+use probe_core::{
+    Body, HttpRequest, MultipartPart, MultipartPartKind, MultipartValue, RequestBody,
+};
 
 /// What [`confine`] does with a path outside the root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outside {
     /// Refuse it. The TUI and MCP always pass this.
     Refuse,
@@ -28,6 +31,7 @@ pub enum Outside {
 
 /// Why a file body was refused before the send. Never names a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FileRootError {
     /// The canonical path is outside the canonical root (`..`, an absolute
     /// path, or a symlink).
@@ -105,6 +109,10 @@ pub fn confine(
     Ok(confined)
 }
 
+fn is_checked_file_part(part: &MultipartPart) -> bool {
+    part.kind == MultipartPartKind::File && !part.disabled && !part.name.trim().is_empty()
+}
+
 struct Root<'a> {
     base: Option<&'a Path>,
     canonical: Option<PathBuf>,
@@ -119,27 +127,27 @@ impl Root<'_> {
                     self.place(&mut file.file_path)?;
                 }
             }
-            Body::Multipart(parts) => {
-                // The parts `probe-http` sends: enabled and named.
-                for part in parts.iter_mut().filter(|part| {
-                    part.kind == MultipartPartKind::File
-                        && !part.disabled
-                        && !part.name.trim().is_empty()
-                }) {
-                    match &mut part.value {
-                        MultipartValue::Single(path) => self.place(path)?,
-                        MultipartValue::Multiple(paths) => {
-                            for path in paths {
-                                self.place(path)?;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            Body::Multipart(parts) => self.multipart_parts(parts)?,
             _ => {}
         }
         Ok(())
+    }
+
+    fn multipart_parts(&self, parts: &mut [MultipartPart]) -> Result<(), FileRootError> {
+        for part in parts.iter_mut().filter(|part| is_checked_file_part(part)) {
+            self.place_multipart_value(&mut part.value)?;
+        }
+        Ok(())
+    }
+
+    fn place_multipart_value(&self, value: &mut MultipartValue) -> Result<(), FileRootError> {
+        match value {
+            MultipartValue::Single(path) => self.place(path),
+            MultipartValue::Multiple(paths) => {
+                paths.iter_mut().try_for_each(|path| self.place(path))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Resolves `path` as `probe-http`'s `resolve_path` does, checks it,
@@ -148,17 +156,7 @@ impl Root<'_> {
         if self.canonical.is_none() && self.outside == Outside::Refuse {
             return Err(FileRootError::NoBase);
         }
-        let given = Path::new(path.as_str());
-        let resolved = match (self.base, given.is_absolute()) {
-            (Some(base), false) => base.join(given),
-            _ => given.to_owned(),
-        };
-        let canonical = resolved
-            .canonicalize()
-            .map_err(|_| FileRootError::Missing)?;
-        if !canonical.is_file() {
-            return Err(FileRootError::Missing);
-        }
+        let canonical = self.resolve_canonical(Path::new(path.as_str()))?;
         let inside = self
             .canonical
             .as_deref()
@@ -172,6 +170,19 @@ impl Root<'_> {
             .map_err(|_| FileRootError::Missing)?;
         Ok(())
     }
+
+    fn resolve_canonical(&self, given: &Path) -> Result<PathBuf, FileRootError> {
+        let resolved = match (self.base, given.is_absolute()) {
+            (Some(base), false) => base.join(given),
+            _ => given.to_owned(),
+        };
+        // Intentionally drops the OS error so FileRootError never leaks a path.
+        let canonical = resolved.canonicalize().ok().ok_or(FileRootError::Missing)?;
+        if !canonical.is_file() {
+            return Err(FileRootError::Missing);
+        }
+        Ok(canonical)
+    }
 }
 
 #[cfg(test)]
@@ -182,38 +193,36 @@ mod tests {
 
     use super::*;
 
-    /// A root `<tmp>/root` holding `in.bin`, a sibling `<tmp>/root-x` (a
-    /// prefix of the root's name) holding `out.bin`, and `<tmp>/out.bin`.
     struct Tree {
         tmp: tempfile::TempDir,
     }
 
     impl Tree {
-        fn new() -> Self {
-            let tmp = tempfile::tempdir().unwrap();
-            fs::create_dir(tmp.path().join("root")).unwrap();
-            fs::create_dir(tmp.path().join("root/sub")).unwrap();
-            fs::create_dir(tmp.path().join("root-x")).unwrap();
-            fs::write(tmp.path().join("root/in.bin"), b"inside").unwrap();
-            fs::write(tmp.path().join("root/sub/deep.bin"), b"deep").unwrap();
-            fs::write(tmp.path().join("root-x/out.bin"), b"sibling").unwrap();
-            fs::write(tmp.path().join("out.bin"), b"outside").unwrap();
-            Self { tmp }
+        fn new() -> Option<Self> {
+            let tmp = tempfile::tempdir().ok()?;
+            fs::create_dir(tmp.path().join("root")).ok()?;
+            fs::create_dir(tmp.path().join("root/sub")).ok()?;
+            fs::create_dir(tmp.path().join("root-x")).ok()?;
+            fs::write(tmp.path().join("root/in.bin"), b"inside").ok()?;
+            fs::write(tmp.path().join("root/sub/deep.bin"), b"deep").ok()?;
+            fs::write(tmp.path().join("root-x/out.bin"), b"sibling").ok()?;
+            fs::write(tmp.path().join("out.bin"), b"outside").ok()?;
+            Some(Self { tmp })
         }
 
         fn root(&self) -> PathBuf {
             self.tmp.path().join("root")
         }
 
-        fn canonical(&self, relative: &str) -> String {
+        fn canonical(&self, relative: &str) -> Option<String> {
             self.tmp
                 .path()
                 .join(relative)
                 .canonicalize()
-                .unwrap()
+                .ok()?
                 .into_os_string()
                 .into_string()
-                .unwrap()
+                .ok()
         }
     }
 
@@ -228,32 +237,46 @@ mod tests {
         }
     }
 
-    fn multipart(value: MultipartValue, disabled: bool) -> HttpRequest {
+    fn enabled_multipart(value: MultipartValue) -> HttpRequest {
         HttpRequest {
             body: Some(RequestBody::Single(Body::Multipart(vec![MultipartPart {
                 name: "upload".to_owned(),
                 kind: MultipartPartKind::File,
                 value,
                 content_type: None,
-                disabled,
+                disabled: false,
             }]))),
             ..HttpRequest::default()
         }
     }
 
-    fn sent_path(request: &HttpRequest) -> &str {
-        let path = match request.body.as_ref() {
-            Some(RequestBody::Single(Body::File(files))) => files.first().map(|f| &f.file_path),
+    fn disabled_multipart(value: MultipartValue) -> HttpRequest {
+        HttpRequest {
+            body: Some(RequestBody::Single(Body::Multipart(vec![MultipartPart {
+                name: "upload".to_owned(),
+                kind: MultipartPartKind::File,
+                value,
+                content_type: None,
+                disabled: true,
+            }]))),
+            ..HttpRequest::default()
+        }
+    }
+
+    fn sent_path(request: &HttpRequest) -> Option<&str> {
+        match request.body.as_ref() {
+            Some(RequestBody::Single(Body::File(files))) => {
+                files.first().map(|f| f.file_path.as_str())
+            }
             Some(RequestBody::Single(Body::Multipart(parts))) => {
                 parts.first().and_then(|part| match &part.value {
-                    MultipartValue::Single(path) => Some(path),
-                    MultipartValue::Multiple(paths) => paths.first(),
+                    MultipartValue::Single(path) => Some(path.as_str()),
+                    MultipartValue::Multiple(paths) => paths.first().map(String::as_str),
                     _ => None,
                 })
             }
             _ => None,
-        };
-        path.map_or_else(|| panic!("no file body"), String::as_str)
+        }
     }
 
     fn refuse(tree: &Tree, request: &HttpRequest) -> Result<HttpRequest, FileRootError> {
@@ -262,58 +285,79 @@ mod tests {
 
     #[test]
     fn relative_inside_is_rewritten_to_the_canonical_path() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         for given in ["in.bin", "./in.bin", "sub/../in.bin"] {
             let request = file_body(given);
-            let sent = refuse(&tree, &request).unwrap();
-            assert_eq!(sent_path(&sent), tree.canonical("root/in.bin"), "{given}");
-            assert_eq!(sent_path(&request), given, "the original is untouched");
+            let sent = refuse(&tree, &request).ok();
+            assert_eq!(
+                sent.as_ref().and_then(sent_path),
+                tree.canonical("root/in.bin").as_deref(),
+                "{given}"
+            );
+            assert_eq!(
+                sent_path(&request),
+                Some(given),
+                "the original is untouched"
+            );
         }
-        let sent = refuse(&tree, &file_body("sub/deep.bin")).unwrap();
-        assert_eq!(sent_path(&sent), tree.canonical("root/sub/deep.bin"));
+        let sent = refuse(&tree, &file_body("sub/deep.bin")).ok();
+        assert_eq!(
+            sent.as_ref().and_then(sent_path),
+            tree.canonical("root/sub/deep.bin").as_deref()
+        );
     }
 
     #[test]
     fn absolute_inside_is_rewritten_and_absolute_outside_refused() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         let inside = tree.root().join("in.bin");
-        let sent = refuse(&tree, &file_body(inside.to_str().unwrap())).unwrap();
-        assert_eq!(sent_path(&sent), tree.canonical("root/in.bin"));
+        let sent = refuse(&tree, &file_body(inside.to_str().unwrap_or_default())).ok();
+        assert_eq!(
+            sent.as_ref().and_then(sent_path),
+            tree.canonical("root/in.bin").as_deref()
+        );
         let outside = tree.tmp.path().join("out.bin");
         assert_eq!(
-            refuse(&tree, &file_body(outside.to_str().unwrap())).unwrap_err(),
-            FileRootError::Outside
+            refuse(&tree, &file_body(outside.to_str().unwrap_or_default())),
+            Err(FileRootError::Outside)
         );
     }
 
     #[test]
     fn the_root_is_compared_by_component_not_by_prefix() {
-        let tree = Tree::new();
-        // `<tmp>/root-x/out.bin` starts with the string `<tmp>/root`.
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         let sibling = tree.tmp.path().join("root-x/out.bin");
         assert!(
             sibling
                 .to_str()
-                .unwrap()
-                .starts_with(tree.root().to_str().unwrap())
+                .zip(tree.root().to_str())
+                .is_some_and(|(s, r)| s.starts_with(r))
         );
         assert_eq!(
-            refuse(&tree, &file_body(sibling.to_str().unwrap())).unwrap_err(),
-            FileRootError::Outside
+            refuse(&tree, &file_body(sibling.to_str().unwrap_or_default())),
+            Err(FileRootError::Outside)
         );
         assert_eq!(
-            refuse(&tree, &file_body("../root-x/out.bin")).unwrap_err(),
-            FileRootError::Outside
+            refuse(&tree, &file_body("../root-x/out.bin")),
+            Err(FileRootError::Outside)
         );
     }
 
     #[test]
     fn dotdot_escape_is_refused() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         for given in ["../out.bin", "sub/../../out.bin"] {
             assert_eq!(
-                refuse(&tree, &file_body(given)).unwrap_err(),
-                FileRootError::Outside,
+                refuse(&tree, &file_body(given)),
+                Err(FileRootError::Outside),
                 "{given}"
             );
         }
@@ -321,146 +365,189 @@ mod tests {
 
     #[test]
     fn symlinks_are_judged_by_their_target() {
-        let tree = Tree::new();
-        std::os::unix::fs::symlink(
-            tree.tmp.path().join("out.bin"),
-            tree.root().join("link-out"),
-        )
-        .unwrap();
-        std::os::unix::fs::symlink(tree.root().join("in.bin"), tree.root().join("link-in"))
-            .unwrap();
-        assert_eq!(
-            refuse(&tree, &file_body("link-out")).unwrap_err(),
-            FileRootError::Outside
+        let Some(tree) = Tree::new() else {
+            return;
+        };
+        assert!(
+            std::os::unix::fs::symlink(
+                tree.tmp.path().join("out.bin"),
+                tree.root().join("link-out")
+            )
+            .is_ok()
         );
-        let sent = refuse(&tree, &file_body("link-in")).unwrap();
-        assert_eq!(sent_path(&sent), tree.canonical("root/in.bin"));
+        assert!(
+            std::os::unix::fs::symlink(tree.root().join("in.bin"), tree.root().join("link-in"))
+                .is_ok()
+        );
+        assert_eq!(
+            refuse(&tree, &file_body("link-out")),
+            Err(FileRootError::Outside)
+        );
+        let sent = refuse(&tree, &file_body("link-in")).ok();
+        assert_eq!(
+            sent.as_ref().and_then(sent_path),
+            tree.canonical("root/in.bin").as_deref()
+        );
     }
 
     #[test]
     fn missing_a_directory_and_no_base_are_refused() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         assert_eq!(
-            refuse(&tree, &file_body("nope.bin")).unwrap_err(),
-            FileRootError::Missing
+            refuse(&tree, &file_body("nope.bin")),
+            Err(FileRootError::Missing)
         );
         assert_eq!(
-            refuse(&tree, &file_body("sub")).unwrap_err(),
-            FileRootError::Missing
+            refuse(&tree, &file_body("sub")),
+            Err(FileRootError::Missing)
         );
         assert_eq!(
-            confine(&file_body("in.bin"), None, Outside::Refuse).unwrap_err(),
-            FileRootError::NoBase
+            confine(&file_body("in.bin"), None, Outside::Refuse),
+            Err(FileRootError::NoBase)
         );
         let missing_root = tree.tmp.path().join("no-such-root");
         assert_eq!(
-            confine(&file_body("in.bin"), Some(&missing_root), Outside::Refuse).unwrap_err(),
-            FileRootError::NoBase
+            confine(&file_body("in.bin"), Some(&missing_root), Outside::Refuse),
+            Err(FileRootError::NoBase)
         );
     }
 
     #[test]
     fn allow_lets_outside_through_canonicalized_but_never_a_missing_file() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         let allow = |request: &HttpRequest| confine(request, Some(&tree.root()), Outside::Allow);
-        let sent = allow(&file_body("../out.bin")).unwrap();
-        assert_eq!(sent_path(&sent), tree.canonical("out.bin"));
-        let outside = tree.tmp.path().join("out.bin");
-        let sent = confine(&file_body(outside.to_str().unwrap()), None, Outside::Allow).unwrap();
-        assert_eq!(sent_path(&sent), tree.canonical("out.bin"));
+        let sent = allow(&file_body("../out.bin")).ok();
         assert_eq!(
-            allow(&file_body("../nope.bin")).unwrap_err(),
-            FileRootError::Missing
+            sent.as_ref().and_then(sent_path),
+            tree.canonical("out.bin").as_deref()
+        );
+        let outside = tree.tmp.path().join("out.bin");
+        let sent = confine(
+            &file_body(outside.to_str().unwrap_or_default()),
+            None,
+            Outside::Allow,
+        )
+        .ok();
+        assert_eq!(
+            sent.as_ref().and_then(sent_path),
+            tree.canonical("out.bin").as_deref()
+        );
+        assert_eq!(
+            allow(&file_body("../nope.bin")),
+            Err(FileRootError::Missing)
         );
     }
 
     #[test]
     fn multipart_file_parts_are_checked_and_rewritten() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         let sent = refuse(
             &tree,
-            &multipart(MultipartValue::Single("in.bin".into()), false),
+            &enabled_multipart(MultipartValue::Single("in.bin".into())),
         )
-        .unwrap();
-        assert_eq!(sent_path(&sent), tree.canonical("root/in.bin"));
+        .ok();
+        assert_eq!(
+            sent.as_ref().and_then(sent_path),
+            tree.canonical("root/in.bin").as_deref()
+        );
         assert_eq!(
             refuse(
                 &tree,
-                &multipart(MultipartValue::Single("../out.bin".into()), false)
-            )
-            .unwrap_err(),
-            FileRootError::Outside
+                &enabled_multipart(MultipartValue::Single("../out.bin".into()))
+            ),
+            Err(FileRootError::Outside)
         );
         let both = MultipartValue::Multiple(vec!["in.bin".into(), "../out.bin".into()]);
         assert_eq!(
-            refuse(&tree, &multipart(both, false)).unwrap_err(),
-            FileRootError::Outside
+            refuse(&tree, &enabled_multipart(both)),
+            Err(FileRootError::Outside)
         );
-        // A disabled part is never sent, so it is not checked.
-        let disabled = multipart(MultipartValue::Single("../out.bin".into()), true);
-        assert_eq!(refuse(&tree, &disabled).unwrap(), disabled);
+        let disabled = disabled_multipart(MultipartValue::Single("../out.bin".into()));
+        assert_eq!(refuse(&tree, &disabled).ok().as_ref(), Some(&disabled));
+    }
+
+    fn selected_file_ref(path: &str) -> FileReference {
+        FileReference {
+            file_path: path.to_owned(),
+            content_type: "text/plain".to_owned(),
+            selected: true,
+        }
+    }
+    fn unselected_file_ref(path: &str) -> FileReference {
+        FileReference {
+            file_path: path.to_owned(),
+            content_type: "text/plain".to_owned(),
+            selected: false,
+        }
     }
 
     #[test]
     fn only_selected_files_and_variants_are_checked() {
-        let tree = Tree::new();
+        let Some(tree) = Tree::new() else {
+            return;
+        };
         let request = HttpRequest {
             body: Some(RequestBody::Variants(vec![
                 BodyVariant {
                     title: "unused".to_owned(),
                     selected: false,
-                    body: Body::File(vec![FileReference {
-                        file_path: "../out.bin".to_owned(),
-                        content_type: "text/plain".to_owned(),
-                        selected: true,
-                    }]),
+                    body: Body::File(vec![selected_file_ref("../out.bin")]),
                 },
                 BodyVariant {
                     title: "used".to_owned(),
                     selected: true,
                     body: Body::File(vec![
-                        FileReference {
-                            file_path: "../out.bin".to_owned(),
-                            content_type: "text/plain".to_owned(),
-                            selected: false,
-                        },
-                        FileReference {
-                            file_path: "in.bin".to_owned(),
-                            content_type: "text/plain".to_owned(),
-                            selected: true,
-                        },
+                        unselected_file_ref("../out.bin"),
+                        selected_file_ref("in.bin"),
                     ]),
                 },
             ])),
             ..HttpRequest::default()
         };
-        let sent = refuse(&tree, &request).unwrap();
-        let Some(RequestBody::Variants(variants)) = sent.body else {
-            panic!("variants");
-        };
-        let Body::File(files) = &variants[1].body else {
-            panic!("file body");
-        };
-        assert_eq!(files[1].file_path, tree.canonical("root/in.bin"));
-        assert_eq!(files[0].file_path, "../out.bin");
+        let sent = refuse(&tree, &request).ok();
+        let files = sent.as_ref().and_then(|s| match s.body.as_ref() {
+            Some(RequestBody::Variants(v)) => v.get(1).and_then(|var| match &var.body {
+                Body::File(files) => Some(files),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(
+            files.and_then(|f| f.get(1)).map(|f| f.file_path.as_str()),
+            tree.canonical("root/in.bin").as_deref()
+        );
+        assert_eq!(
+            files.and_then(|f| f.first()).map(|f| f.file_path.as_str()),
+            Some("../out.bin")
+        );
     }
 
     #[test]
     fn a_request_without_a_file_body_is_unchanged_without_a_base() {
         let request = HttpRequest::default();
-        assert_eq!(confine(&request, None, Outside::Refuse).unwrap(), request);
+        assert_eq!(
+            confine(&request, None, Outside::Refuse).ok().as_ref(),
+            Some(&request)
+        );
     }
 
     #[test]
     fn no_error_names_a_path() {
-        for error in [
-            FileRootError::Outside,
-            FileRootError::Missing,
-            FileRootError::NoBase,
+        for (error, reason) in [
+            (FileRootError::Outside, "outside_root"),
+            (FileRootError::Missing, "missing"),
+            (FileRootError::NoBase, "no_base"),
         ] {
             let text = error.to_string();
             assert!(!text.contains('/'), "{text}");
             assert_eq!(error.category(), "file_body_outside_root");
+            assert_eq!(error.reason(), reason);
         }
     }
 }

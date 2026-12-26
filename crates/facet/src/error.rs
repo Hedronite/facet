@@ -237,6 +237,11 @@ impl FacetError {
                 CONFIGURATION_EXIT_CODE,
             )
             .with_details(json!({ "variable": name })),
+            other => Self::new(
+                "secret_hydration_failed",
+                other.to_string(),
+                CONFIGURATION_EXIT_CODE,
+            ),
         }
     }
 
@@ -399,4 +404,28 @@ pub(crate) fn redact_message(redactor: &Redactor, text: &str) -> String {
     }
     out.push_str(&redactor.text(rest));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use facet_record::HydrateError;
+    use lattice::LatticeError;
+
+    use super::FacetError;
+
+    #[test]
+    fn hydrate_maps_all_known_variants() {
+        let backend = FacetError::hydrate(HydrateError::BackendUnavailable {
+            name: "token".to_owned(),
+            reason: "locked".to_owned(),
+        });
+        assert_eq!(backend.category, "secret_backend_unavailable");
+        let host = FacetError::hydrate(HydrateError::HostOverride {
+            name: "baseUrl".to_owned(),
+        });
+        assert_eq!(host.category, "host_override_refused");
+        let lattice =
+            FacetError::hydrate(HydrateError::Lattice(LatticeError::Query("row".to_owned())));
+        assert_eq!(lattice.category, "invalid_sql");
+    }
 }

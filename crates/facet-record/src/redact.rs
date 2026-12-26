@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! One redactor for every surface that shows a run: stdout, stderr, MCP and
 //! the Lattice store. It is built from the secret values a run knows (the
 //! hydrated secrets, `--var` secrets, and any token the run sends) and
@@ -120,19 +116,7 @@ impl Redactor {
             None => (url.as_ref(), None),
         };
         let mut out = match before_fragment.split_once('?') {
-            Some((base, query)) => {
-                let query = query
-                    .split('&')
-                    .map(|pair| match pair.split_once('=') {
-                        Some((name, value)) if self.decodes_to_known(value) => {
-                            format!("{name}={REDACTED}")
-                        }
-                        _ => pair.to_owned(),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("&");
-                format!("{base}?{query}")
-            }
+            Some((base, query)) => format!("{base}?{}", self.redact_query(query)),
             None => before_fragment.to_owned(),
         };
         if let Some(fragment) = fragment {
@@ -140,6 +124,17 @@ impl Redactor {
             out.push_str(fragment);
         }
         self.text(&out).into_owned()
+    }
+
+    fn redact_query(&self, query: &str) -> String {
+        query
+            .split('&')
+            .map(|pair| match pair.split_once('=') {
+                Some((name, value)) if self.decodes_to_known(value) => format!("{name}={REDACTED}"),
+                _ => pair.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join("&")
     }
 
     /// The value to show for the header `name`: `<redacted>` for a sensitive
@@ -184,6 +179,12 @@ pub fn is_sensitive_header(name: &str) -> bool {
         .any(|sensitive| name.eq_ignore_ascii_case(sensitive))
 }
 
+fn push_unique(forms: &mut Vec<Zeroizing<String>>, candidate: Zeroizing<String>) {
+    if !forms.contains(&candidate) {
+        forms.push(candidate);
+    }
+}
+
 /// `value`, then its percent-encoded and form-encoded forms in upper- and
 /// lower-case hex, and its query and path forms, without repeats.
 fn encoded_forms(value: &str) -> Vec<Zeroizing<String>> {
@@ -191,29 +192,28 @@ fn encoded_forms(value: &str) -> Vec<Zeroizing<String>> {
     for space in ["%20", "+"] {
         let upper = Zeroizing::new(percent_encode(value, space));
         let lower = Zeroizing::new(lower_hex(&upper));
-        for form in [upper, lower] {
-            if !forms.contains(&form) {
-                forms.push(form);
-            }
-        }
+        push_unique(&mut forms, upper);
+        push_unique(&mut forms, lower);
     }
     let serialized: Zeroizing<String> =
         Zeroizing::new(url::form_urlencoded::byte_serialize(value.as_bytes()).collect());
-    if !forms.contains(&serialized) {
-        forms.push(serialized);
+    push_unique(&mut forms, serialized);
+    for form in url_query_and_path_forms(value) {
+        push_unique(&mut forms, form);
     }
-    let mut parsed = url::Url::parse("http://h/").expect("static URL");
+    forms
+}
+
+fn url_query_and_path_forms(value: &str) -> Vec<Zeroizing<String>> {
+    let Ok(mut parsed) = url::Url::parse("http://h/") else {
+        return Vec::new();
+    };
     parsed.set_query(Some(value));
     let query = Zeroizing::new(parsed.query().unwrap_or_default().to_owned());
     parsed.set_query(None);
     parsed.set_path(&format!("/{value}"));
-    let path = Zeroizing::new(parsed.path()[1..].to_owned());
-    for form in [query, path] {
-        if !forms.contains(&form) {
-            forms.push(form);
-        }
-    }
-    forms
+    let path = Zeroizing::new(parsed.path().get(1..).unwrap_or_default().to_owned());
+    vec![query, path]
 }
 
 /// Percent-encodes every byte outside RFC 3986 unreserved, with `space` for
@@ -256,19 +256,18 @@ fn strip_userinfo(url: &str) -> Cow<'_, str> {
         return Cow::Borrowed(url);
     };
     let authority_start = scheme_end + 3;
-    let authority_end = url[authority_start..]
+    let rest = url.get(authority_start..).unwrap_or_default();
+    let authority_end = rest
         .find(['/', '?', '#'])
         .map_or(url.len(), |offset| authority_start + offset);
-    let authority = &url[authority_start..authority_end];
-    match authority.rfind('@') {
-        Some(at) => Cow::Owned(format!(
-            "{}{REDACTED}@{}{}",
-            &url[..authority_start],
-            &authority[at + 1..],
-            &url[authority_end..]
-        )),
-        None => Cow::Borrowed(url),
-    }
+    let authority = url.get(authority_start..authority_end).unwrap_or_default();
+    let Some(at) = authority.rfind('@') else {
+        return Cow::Borrowed(url);
+    };
+    let prefix = url.get(..authority_start).unwrap_or_default();
+    let host = authority.get(at + 1..).unwrap_or_default();
+    let suffix = url.get(authority_end..).unwrap_or_default();
+    Cow::Owned(format!("{prefix}{REDACTED}@{host}{suffix}"))
 }
 
 /// `haystack` with every `needle` replaced by `with`, or `None` when there
@@ -282,8 +281,8 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Option<Vec<u8>>
     let mut index = 0;
     let mut found = false;
     while index + needle.len() <= haystack.len() {
-        if &haystack[index..index + needle.len()] == needle {
-            out.extend_from_slice(&haystack[start..index]);
+        if haystack.get(index..index + needle.len()) == Some(needle) {
+            out.extend_from_slice(haystack.get(start..index).unwrap_or_default());
             out.extend_from_slice(with);
             index += needle.len();
             start = index;
@@ -293,7 +292,7 @@ fn replace_bytes(haystack: &[u8], needle: &[u8], with: &[u8]) -> Option<Vec<u8>>
         }
     }
     found.then(|| {
-        out.extend_from_slice(&haystack[start..]);
+        out.extend_from_slice(haystack.get(start..).unwrap_or_default());
         out
     })
 }

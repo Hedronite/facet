@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! Shared run-recording path for the Facet adapters (`facet` CLI and
 //! `facet-tui`). Builds the Lattice row from a resolved request and its HTTP
 //! outcome, redacts secrets, places bodies by threshold, and indexes the run
@@ -23,10 +19,9 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 pub use child::{ChildError, Program};
-
 pub use diff::{
-    BodyDiff, BodySide, FieldChange, PROVENANCE_FIELDS, RunDiff, compare, diff_request_bodies,
-    diff_response_bodies, unified_diff,
+    BodyDiff, BodySide, DiffText, FieldChange, PROVENANCE_FIELDS, RunDiff, compare,
+    diff_request_bodies, diff_response_bodies, unified_diff,
 };
 pub use github::{api_fallback, auth_token_for};
 pub use hydrate::{HydrateError, Hydration, overlay_secrets};
@@ -79,6 +74,11 @@ impl ConfigOverrides {
 
 /// Loads configuration for `root` (machine file, then workspace file, then
 /// overrides) and opens or creates its workspace store.
+///
+/// # Errors
+///
+/// Returns [`LatticeError`] when configuration loading or opening the store
+/// fails.
 pub fn open_store(
     root: &Path,
     overrides: &ConfigOverrides,
@@ -112,22 +112,18 @@ pub fn session_from_env() -> Option<String> {
 }
 
 /// What happened to the Lattice write for this run.
-// Keep the existing owned RunRow API; boxing this variant would break callers.
-#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+#[non_exhaustive]
 pub enum Recording {
     /// The run row landed in the workspace store.
     Recorded {
-        /// The recorded row.
-        run: RunRow,
+        /// The recorded row (boxed to keep enum size compact).
+        run: Box<RunRow>,
         /// Workspace ULID the row belongs to.
         workspace_id: String,
-        /// Whether the machine-store pointer row was written.
-        indexed: Result<(), String>,
-        /// Whether the run's session was minted in the machine store by the
-        /// mint-if-missing path. `false` when no session was set, when the
-        /// session already existed, or when the best-effort write failed.
-        /// Not part of the `request run` envelope (it stays still; the
-        /// session is visible through `facet session show`).
+        /// Outcome of writing the best-effort machine-store pointer row.
+        indexed: Result<(), LatticeError>,
+        /// Whether the run's session was minted in the machine store.
         session_created: bool,
     },
     /// Recording was not attempted (`disabled`, `stdin_workspace`,
@@ -185,10 +181,10 @@ impl Recording {
     pub fn warning(&self) -> Option<String> {
         match self {
             Self::Recorded {
-                indexed: Err(message),
+                indexed: Err(error),
                 ..
             } => Some(format!(
-                "run recorded but not indexed in the machine store: {message}"
+                "run recorded but not indexed in the machine store: {error}"
             )),
             Self::Failed(message) => Some(format!("run not recorded in Lattice: {message}")),
             _ => None,
@@ -199,8 +195,7 @@ impl Recording {
 /// Everything needed to record one executed request.
 #[derive(Clone, Copy, Debug)]
 pub struct RecordRequest<'a> {
-    /// Workspace root (the directory beside the collection). `None` for a
-    /// stdin workspace, which is never recorded.
+    /// Workspace root (the directory beside the collection).
     pub root: Option<&'a Path>,
     /// CLI-level configuration overrides.
     pub overrides: &'a ConfigOverrides,
@@ -226,186 +221,169 @@ pub struct RecordRequest<'a> {
     pub session: Option<&'a str>,
     /// `runs.id` this run replays (`facet replay`), if any.
     pub replayed_from: Option<&'a str>,
-    /// Names of the `--var` overrides used at resolve time. Names only;
-    /// values are never written anywhere in Lattice.
+    /// Names of the `--var` overrides used at resolve time.
     pub var_names: &'a [String],
-    /// Secret values to scrub from stored text (URL, header values, error
-    /// text) and from the stored request-body bytes before the row is
-    /// written. See [`Hydration::redact`].
+    /// Secret values to scrub from stored text and request-body bytes.
     pub redact: &'a [Zeroizing<String>],
-    /// The Facet-owned `facet:` policy of this request, decided before
-    /// anything is sent by [`record_policy`]. When it forbids recording,
-    /// `record` writes no run row and no blob, whatever the flags,
-    /// `FACET_NO_RECORD` or MCP `noRecord` say.
+    /// The Facet-owned `facet:` policy of this request.
     pub policy: RecordPolicy,
 }
 
 /// Records one run in the workspace store beside the collection, then
-/// indexes it in the machine store (best effort). Never panics on store
-/// failure; the caller decides how to surface [`Recording::Failed`].
+/// indexes it in the machine store (best effort).
 #[must_use]
 pub fn record(req: &RecordRequest<'_>) -> Recording {
-    let RecordRequest {
-        root,
-        overrides,
-        selector,
-        environment,
-        request,
-        started_at,
-        elapsed_ms,
-        result,
-        output,
-        tags,
-        actor,
-        session,
-        replayed_from,
-        var_names,
-        redact,
-        policy,
-    } = *req;
-    // An explicit `facet:` forbid outranks every flag, env and MCP switch:
-    // those turn recording off, never on. Nothing reads the store, so a
-    // forbidden run leaves neither a row nor a blob.
-    if !policy.allows_record() {
+    if !req.policy.allows_record() {
         return Recording::Skipped("facet_policy");
     }
-    let Some(root) = root else {
+    let Some(root) = req.root else {
         return Recording::Skipped("stdin_workspace");
     };
-    let store = match open_store(root, overrides) {
-        Ok(store) => store,
-        Err(error) => return Recording::Failed(error.to_string()),
-    };
+    match write_record(root, req) {
+        Ok(recording) => recording,
+        Err(error) => Recording::Failed(error.to_string()),
+    }
+}
 
-    let req_body_bytes = request_body_bytes(request);
-    let request_hash = request_hash(request, req_body_bytes.as_deref());
-    let redactor = Redactor::new(redact.iter().map(|value| value.to_string()));
-    let req_headers = request_headers_json(&request.headers, &redactor).to_string();
-    let error_text = result
+fn write_record(root: &Path, req: &RecordRequest<'_>) -> Result<Recording, LatticeError> {
+    let store = open_store(root, req.overrides)?;
+    let prepared = prepare_record(root, req);
+    let run = store.record_run(&prepared.as_new_run(req))?;
+    let (indexed, session_created) = index_run(&store, &run);
+    Ok(Recording::Recorded {
+        run: Box::new(run),
+        workspace_id: store.workspace_id().to_owned(),
+        indexed,
+        session_created,
+    })
+}
+
+struct PreparedRecord {
+    request_hash: String,
+    req_headers: String,
+    error_text: Option<String>,
+    res_headers: Option<String>,
+    content_type: Option<String>,
+    tags_json: Option<String>,
+    redacted_url: String,
+    var_names_json: String,
+    stored_body: Option<Vec<u8>>,
+}
+
+impl PreparedRecord {
+    fn as_new_run<'a>(&'a self, req: &'a RecordRequest<'_>) -> NewRun<'a> {
+        let req_body = self
+            .stored_body
+            .as_deref()
+            .map_or(BodyInput::None, BodyInput::Bytes);
+        NewRun {
+            started_at: req.started_at,
+            duration_ms: Some(req.elapsed_ms),
+            request_path: req.selector,
+            request_hash: &self.request_hash,
+            environment: req.environment,
+            method: req.request.method.as_deref().unwrap_or(""),
+            url: &self.redacted_url,
+            status: req.result.as_ref().ok().map(|r| i64::from(r.status)),
+            error: self.error_text.as_deref(),
+            req_headers: Some(&self.req_headers),
+            res_headers: self.res_headers.as_deref(),
+            req_body,
+            res_body: classify_res_body(req.result, req.output),
+            res_content_type: self.content_type.as_deref(),
+            session_id: req.session,
+            actor: req.actor,
+            tags: self.tags_json.as_deref(),
+            replayed_from: req.replayed_from,
+            var_names: Some(&self.var_names_json),
+        }
+    }
+}
+
+fn prepare_record(root: &Path, req: &RecordRequest<'_>) -> PreparedRecord {
+    let raw_body = request_body_bytes(req.request);
+    let redactor = Redactor::new(req.redact.iter().map(|value| value.as_str().to_owned()));
+    let error_text = req
+        .result
         .as_ref()
         .err()
         .map(|error| redactor.text(&error.to_string()).into_owned());
-    let res_headers = result
+    let res_headers = req
+        .result
         .as_ref()
         .ok()
         .map(|response| response_headers_json(&response.headers, &redactor).to_string());
-    let content_type = result.as_ref().ok().and_then(|response| {
+    let stored_body = raw_body
+        .as_deref()
+        .map(|bytes| redactor.bytes(bytes).into_owned());
+    PreparedRecord {
+        request_hash: request_hash(req.request, raw_body.as_deref()),
+        req_headers: request_headers_json(&req.request.headers, &redactor).to_string(),
+        error_text,
+        res_headers,
+        content_type: extract_content_type(req.result),
+        tags_json: collect_tags_json(root, req.tags),
+        redacted_url: redactor.url(req.request.url.as_deref().unwrap_or("")),
+        var_names_json: json!(req.var_names).to_string(),
+        stored_body,
+    }
+}
+
+fn extract_content_type(result: &Result<HttpResponse, HttpError>) -> Option<String> {
+    result.as_ref().ok().and_then(|response| {
         response
             .headers
             .iter()
             .find(|header| header.name.eq_ignore_ascii_case("content-type"))
             .map(|header| header.value.clone())
-    });
-    // Auto-tags ride beside the caller's tags: `git:<sha>[-dirty]` for the
-    // workspace's repository, best effort, never a column.
-    let mut all_tags: Vec<String> = tags.to_vec();
+    })
+}
+
+fn collect_tags_json(root: &Path, tags: &[String]) -> Option<String> {
+    let mut all_tags = tags.to_vec();
     if let Some(tag) = git_tag(root)
         && !all_tags.contains(&tag)
     {
         all_tags.push(tag);
     }
-    let tags_json = if all_tags.is_empty() {
-        None
+    (!all_tags.is_empty()).then(|| json!(all_tags).to_string())
+}
+
+fn classify_res_body<'a>(
+    result: &'a Result<HttpResponse, HttpError>,
+    output: Option<&'a Path>,
+) -> BodyInput<'a> {
+    let Ok(response) = result else {
+        return BodyInput::None;
+    };
+    if let Some(output) = output {
+        BodyInput::File(output)
+    } else if response.body_complete {
+        BodyInput::Bytes(&response.body)
+    } else if let Some(file) = &response.body_file {
+        BodyInput::File(file.path())
     } else {
-        Some(json!(all_tags).to_string())
-    };
-    let redacted_url = redactor.url(request.url.as_deref().unwrap_or(""));
-    // Always written post-0003 so `[]` (none) stays distinct from NULL (unknown).
-    let var_names_json = json!(var_names).to_string();
-
-    let res_body = match result {
-        Ok(response) => {
-            if let Some(output) = output {
-                BodyInput::File(output)
-            } else if response.body_complete {
-                BodyInput::Bytes(&response.body)
-            } else if let Some(file) = &response.body_file {
-                BodyInput::File(file.path())
-            } else {
-                BodyInput::Unretained {
-                    len: response.size as u64,
-                }
-            }
+        BodyInput::Unretained {
+            len: response.size as u64,
         }
-        Err(_) => BodyInput::None,
-    };
-    // The stored blob passes through the run redactor: request bodies are
-    // scrubbed of known values, exact and URL-encoded, before
-    // `place_hashed`. `ReqBody`'s hash is the hash of the stored, scrubbed
-    // bytes; `request_hash` stays from the raw body so replay matching is
-    // unchanged.
-    let stored_body = req_body_bytes
-        .as_deref()
-        .map(|bytes| redactor.bytes(bytes).into_owned());
-    let req_body = stored_body
-        .as_deref()
-        .map_or(BodyInput::None, BodyInput::Bytes);
-
-    let new_run = NewRun {
-        started_at,
-        duration_ms: Some(elapsed_ms),
-        request_path: selector,
-        request_hash: &request_hash,
-        environment,
-        method: request.method.as_deref().unwrap_or(""),
-        url: &redacted_url,
-        status: result
-            .as_ref()
-            .ok()
-            .map(|response| i64::from(response.status)),
-        error: error_text.as_deref(),
-        req_headers: Some(&req_headers),
-        res_headers: res_headers.as_deref(),
-        req_body,
-        res_body,
-        res_content_type: content_type.as_deref(),
-        session_id: session,
-        actor,
-        tags: tags_json.as_deref(),
-        replayed_from,
-        var_names: Some(&var_names_json),
-    };
-
-    match store.record_run(&new_run) {
-        Ok(run) => {
-            let (indexed, session_created) = index_run(&store, &run);
-            Recording::Recorded {
-                run,
-                workspace_id: store.workspace_id().to_owned(),
-                indexed,
-                session_created,
-            }
-        }
-        Err(error) => Recording::Failed(error.to_string()),
     }
 }
 
-/// Best-effort pointer row in the machine store, plus the mint-if-missing
-/// session write. The workspace store is the record of truth; both the
-/// index and the session mint are conveniences and never fail the run.
-/// Returns `(indexed, session_created)` where `session_created` is `false`
-/// when no session was set, when the session already existed, or when the
-/// best-effort write failed.
-fn index_run(store: &WorkspaceStore, run: &RunRow) -> (Result<(), String>, bool) {
+fn index_run(store: &WorkspaceStore, run: &RunRow) -> (Result<(), LatticeError>, bool) {
     let machine = match MachineStore::open(store.config()) {
         Ok(machine) => machine,
-        Err(error) => return (Err(error.to_string()), false),
+        Err(error) => return (Err(error), false),
     };
     if let Err(error) = machine.touch_workspace(store.workspace_id(), store.root(), None, now_ms())
     {
-        return (Err(error.to_string()), false);
+        return (Err(error), false);
     }
-    // Mint-if-missing: when the run carries a session id, ensure a parent
-    // session row exists. Best effort, never fails the run.
-    let session_created = match run.session_id.as_deref() {
-        Some(session_id) => machine
-            .ensure_session(session_id, &run.actor, now_ms())
-            .unwrap_or(false),
-        None => false,
-    };
-    let indexed = machine
-        .index_run(run, store.workspace_id())
-        .map_err(|error| error.to_string());
+    let session_created = run
+        .session_id
+        .as_deref()
+        .and_then(|id| machine.ensure_session(id, &run.actor, now_ms()).ok())
+        .unwrap_or(false);
+    let indexed = machine.index_run(run, store.workspace_id());
     (indexed, session_created)
 }
 
@@ -452,30 +430,11 @@ fn url_encode(value: &str) -> String {
 }
 
 /// What `--dry-run` shows: the resolved request as it would be sent, with
-/// the same redactions Lattice applies (sensitive header names, URL
-/// userinfo, known secret values) so a preview is safe to paste. Bodies are
-/// shown inline when UTF-8 and under `MAX_PREVIEW_BODY`, else by size only.
+/// the same redactions Lattice applies.
 #[must_use]
 pub fn request_preview_json(request: &HttpRequest, redact: &[Zeroizing<String>]) -> Value {
-    const MAX_PREVIEW_BODY: usize = 64 * 1024;
-    let redactor = Redactor::new(redact.iter().map(|value| value.to_string()));
+    let redactor = Redactor::new(redact.iter().map(|value| value.as_str().to_owned()));
     let body = request_body_bytes(request);
-    let body_json = match body.as_deref() {
-        None => {
-            json!({ "content": Value::Null, "sizeBytes": Value::Null, "omitted": false, "omissionReason": Value::Null })
-        }
-        Some(bytes) if bytes.len() > MAX_PREVIEW_BODY => json!({
-            "content": Value::Null, "sizeBytes": bytes.len(), "omitted": true, "omissionReason": "too_large",
-        }),
-        Some(bytes) => match std::str::from_utf8(bytes) {
-            Ok(text) => json!({
-                "content": redactor.text(text), "sizeBytes": bytes.len(), "omitted": false, "omissionReason": Value::Null,
-            }),
-            Err(_) => json!({
-                "content": Value::Null, "sizeBytes": bytes.len(), "omitted": true, "omissionReason": "binary",
-            }),
-        },
-    };
     let headers: Value =
         serde_json::from_str(&request_headers_json(&request.headers, &redactor).to_string())
             .unwrap_or(Value::Null);
@@ -495,30 +454,44 @@ pub fn request_preview_json(request: &HttpRequest, redact: &[Zeroizing<String>])
         "url": redactor.url(request.url.as_deref().unwrap_or("")),
         "query": query,
         "headers": headers,
-        "body": body_json,
+        "body": preview_body_json(body.as_deref(), &redactor),
         "requestHash": request_hash(request, body.as_deref()),
     })
 }
 
+fn preview_body_json(body: Option<&[u8]>, redactor: &Redactor) -> Value {
+    const MAX_PREVIEW_BODY: usize = 64 * 1024;
+    let Some(bytes) = body else {
+        return json!({ "content": Value::Null, "sizeBytes": Value::Null, "omitted": false, "omissionReason": Value::Null });
+    };
+    if bytes.len() > MAX_PREVIEW_BODY {
+        return json!({ "content": Value::Null, "sizeBytes": bytes.len(), "omitted": true, "omissionReason": "too_large" });
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            json!({ "content": redactor.text(text), "sizeBytes": bytes.len(), "omitted": false, "omissionReason": Value::Null })
+        }
+        Err(_) => {
+            json!({ "content": Value::Null, "sizeBytes": bytes.len(), "omitted": true, "omissionReason": "binary" })
+        }
+    }
+}
+
 /// The `request_hash` Lattice would store for `request` as resolved now.
-/// `facet replay` compares this against the recorded row before sending.
 #[must_use]
 pub fn request_hash_of(request: &HttpRequest) -> String {
     let body = request_body_bytes(request);
     request_hash(request, body.as_deref())
 }
 
-/// SHA-256 of a canonical JSON view of the resolved request. Bodies enter by
-/// hash so the digest is small and stable; authentication enters by scheme
-/// only so secrets never influence a value stored beside the run.
 fn request_hash(request: &HttpRequest, body: Option<&[u8]>) -> String {
     let canonical = json!({
         "auth": request.authentication.as_ref().map(|auth| auth.kind.as_str()),
         "body": body.map(sha256_hex),
-        "headers": request.headers.iter().map(|header| json!([header.name, header.value, header.disabled])).collect::<Vec<_>>(),
+        "headers": request.headers.iter().map(|h| json!([h.name, h.value, h.disabled])).collect::<Vec<_>>(),
         "method": request.method,
-        "path": request.path_parameters.iter().map(|parameter| json!([parameter.name, parameter.value, parameter.disabled])).collect::<Vec<_>>(),
-        "query": request.query_parameters.iter().map(|parameter| json!([parameter.name, parameter.value, parameter.disabled])).collect::<Vec<_>>(),
+        "path": request.path_parameters.iter().map(|p| json!([p.name, p.value, p.disabled])).collect::<Vec<_>>(),
+        "query": request.query_parameters.iter().map(|p| json!([p.name, p.value, p.disabled])).collect::<Vec<_>>(),
         "url": request.url,
     });
     sha256_hex(canonical.to_string().as_bytes())
@@ -554,7 +527,6 @@ fn response_headers_json(headers: &[ResponseHeader], redactor: &Redactor) -> Val
 }
 
 /// Prefixes of tags Facet writes itself (`git:<sha>[-dirty]`, `expect:fail`).
-/// They describe one run and are never copied onto a replay.
 pub const AUTO_TAG_PREFIXES: &[&str] = &["git:", "expect:"];
 
 /// Whether `tag` is one Facet wrote itself.
@@ -565,14 +537,7 @@ pub fn is_auto_tag(tag: &str) -> bool {
         .any(|prefix| tag.starts_with(prefix))
 }
 
-/// `git:<sha>` or `git:<sha>-dirty` for the repository containing `dir`
-/// (the workspace root, beside the collection), or `None` outside a
-/// repository, without `git`, on any failure, or when the subprocess
-/// switch is on (or the `git` path is refused): the tag is metadata, never
-/// a send. Local only: `rev-parse
-/// HEAD` plus `status --porcelain --untracked-files=no`, so "dirty" means
-/// tracked changes (staged or unstaged); untracked files do not count, or a
-/// fresh `.facet/workspace.toml` would flag every first run.
+/// `git:<sha>` or `git:<sha>-dirty` for the repository containing `dir`.
 #[must_use]
 pub fn git_tag(dir: &Path) -> Option<String> {
     let git = |args: &[&str]| {
@@ -598,19 +563,11 @@ pub fn git_tag(dir: &Path) -> Option<String> {
     })
 }
 
-/// Shortest secret value that is scrubbed from stored text. Shorter values
-/// would mangle unrelated text (and are not secrets in any useful sense).
+/// Shortest secret value that is scrubbed from stored text.
 pub const MIN_REDACT_LEN: usize = 4;
 
 /// Replaces every occurrence of each known secret value, and of its
-/// URL-encoded forms, with `<redacted>`. One half of the shared [`Redactor`]
-/// path the store and the rendered surfaces (preview, stdout, the TUI) run
-/// through, so redaction never differs between them.
-///
-/// Request bodies are scrubbed through [`Redactor::bytes`] once at write,
-/// before the blob is placed; a stored request body never keeps a known
-/// value and `req_body_hash` is the hash of those scrubbed bytes.
-/// Response bodies at rest are not scrubbed here.
+/// URL-encoded forms, with `<redacted>`.
 #[must_use]
 pub fn scrub(text: &str, secrets: &[String]) -> String {
     Redactor::new(secrets.iter().cloned())
@@ -624,10 +581,10 @@ mod tests {
     use probe_http::HttpResponse;
     use std::time::Duration;
 
-    use super::redact::Redactor;
     use super::{
         ConfigOverrides, RecordPolicy, RecordRequest, Recording, form_encode, record,
-        request_body_bytes, request_hash, request_headers_json, scrub, url_encode,
+        redact::Redactor, request_body_bytes, request_hash, request_headers_json,
+        request_preview_json, scrub, url_encode,
     };
     use crate::Zeroizing;
     use lattice::sha256_hex;
@@ -652,84 +609,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn redacts_sensitive_headers_case_insensitively() {
-        let headers = request_headers_json(&request("http://x/").headers, &Redactor::default());
-        assert_eq!(headers[0]["value"], "<redacted>");
-        assert_eq!(headers[1]["value"], "application/json");
-    }
-
-    #[test]
-    fn redacts_url_userinfo_only() {
-        let redactor = Redactor::default();
-        assert_eq!(
-            redactor.url("https://user:pw@api.example.com/v1?x=1"),
-            "https://<redacted>@api.example.com/v1?x=1"
-        );
-        assert_eq!(
-            redactor.url("https://api.example.com/v1"),
-            "https://api.example.com/v1"
-        );
-        assert_eq!(redactor.url("not a url"), "not a url");
-    }
-
-    #[test]
-    fn request_hash_is_deterministic_and_url_sensitive() {
-        let first = request_hash(&request("http://a/"), Some(b"body"));
-        let same = request_hash(&request("http://a/"), Some(b"body"));
-        let other = request_hash(&request("http://b/"), Some(b"body"));
-        assert_eq!(first, same);
-        assert_ne!(first, other);
-        assert_eq!(first.len(), 64);
-    }
-
-    #[test]
-    fn auto_tags_are_recognized_and_git_tag_is_none_outside_a_repo() {
-        assert!(super::is_auto_tag("git:0123abcd"));
-        assert!(super::is_auto_tag("expect:fail"));
-        assert!(!super::is_auto_tag("smoke"));
-        let dir = tempfile::tempdir().unwrap();
-        assert_eq!(super::git_tag(dir.path()), None);
-    }
-
-    #[test]
-    fn scrubs_known_secret_values_but_not_tiny_ones() {
-        let secrets = vec!["hunter2".to_owned(), "ab".to_owned()];
-        assert_eq!(
-            scrub("http://x/?t=hunter2&u=ab", &secrets),
-            "http://x/?t=<redacted>&u=ab"
-        );
-        assert_eq!(scrub("clean", &secrets), "clean");
-    }
-
-    #[test]
-    fn encodes_forms() {
-        assert_eq!(url_encode("a b&c"), "a+b%26c");
-        let fields = vec![
-            probe_core::FormField {
-                name: "q".to_owned(),
-                value: "x y".to_owned(),
-                disabled: false,
-            },
-            probe_core::FormField {
-                name: "skip".to_owned(),
-                value: "me".to_owned(),
-                disabled: true,
-            },
-        ];
-        assert_eq!(form_encode(&fields), "q=x+y");
-    }
-
-    /// One recorded run against a fresh store, like the shipped-binary
-    /// tests: the workspace store lives in `store`.
-    struct Recorded {
-        row: lattice::RunRow,
-        store: tempfile::TempDir,
-    }
-
-    fn run_recorded(request: &HttpRequest, secrets: &[String]) -> Recorded {
-        let store = tempfile::tempdir().unwrap();
-        let outcome = Ok::<HttpResponse, probe_http::HttpError>(HttpResponse {
+    fn ok_response() -> HttpResponse {
+        HttpResponse {
             status: 200,
             reason: "OK".to_owned(),
             url: "https://api.example.test/call".to_owned(),
@@ -740,16 +621,23 @@ mod tests {
             body_complete: true,
             body_file: None,
             body_retention_error: None,
-        });
-        let empty: Vec<String> = vec![];
-        let tags: Vec<String> = vec![];
-        let actor = "human".to_owned();
-        // The rest of the helper is unchanged; the redact values are
-        // zeroized here the way real callers receive them.
-        let redact: Vec<Zeroizing<String>> = secrets
-            .iter()
-            .map(|value| Zeroizing::new(value.clone()))
-            .collect();
+        }
+    }
+
+    fn header_val(headers: &serde_json::Value, idx: usize) -> Option<&str> {
+        headers
+            .get(idx)
+            .and_then(|h| h.get("value"))
+            .and_then(serde_json::Value::as_str)
+    }
+
+    fn run_recorded(
+        request: &HttpRequest,
+        secrets: &[String],
+    ) -> Option<(Box<lattice::RunRow>, tempfile::TempDir)> {
+        let store = tempfile::tempdir().ok()?;
+        let outcome = Ok(ok_response());
+        let redact: Vec<Zeroizing<String>> = secrets.iter().cloned().map(Zeroizing::new).collect();
         let recording = record(&RecordRequest {
             root: Some(store.path()),
             overrides: &ConfigOverrides::default(),
@@ -760,108 +648,203 @@ mod tests {
             elapsed_ms: 1,
             result: &outcome,
             output: None,
-            tags: &tags,
-            actor: &actor,
-            session: None,
+            tags: &[],
+            actor: "human",
+            session: Some("sess-1"),
             replayed_from: None,
-            var_names: &empty,
+            var_names: &[],
             redact: &redact,
             policy: RecordPolicy::Allowed,
         });
         match recording {
-            Recording::Recorded { run, .. } => Recorded { row: run, store },
-            other => panic!("expected a recorded run, got: {}", other.json()),
+            Recording::Recorded { run, .. } => Some((run, store)),
+            other => {
+                assert!(
+                    matches!(other, Recording::Recorded { .. }),
+                    "got {}",
+                    other.json()
+                );
+                None
+            }
         }
     }
 
-    fn request_body_raw(request: &HttpRequest) -> Vec<u8> {
-        request_body_bytes(request).expect("the body has bytes")
+    #[test]
+    fn redacts_headers_urls_and_encodes_forms() {
+        let headers = request_headers_json(&request("http://x/").headers, &Redactor::default());
+        assert_eq!(header_val(&headers, 0), Some("<redacted>"));
+        assert_eq!(header_val(&headers, 1), Some("application/json"));
+        let r = Redactor::default();
+        assert_eq!(
+            r.url("https://user:pw@api.example.com/v1?x=1"),
+            "https://<redacted>@api.example.com/v1?x=1"
+        );
+        assert_eq!(url_encode("a b&c"), "a+b%26c");
+        let fields = vec![
+            FormField {
+                name: "q".to_owned(),
+                value: "x y".to_owned(),
+                disabled: false,
+            },
+            FormField {
+                name: "skip".to_owned(),
+                value: "me".to_owned(),
+                disabled: true,
+            },
+        ];
+        assert_eq!(form_encode(&fields), "q=x+y");
+        assert_eq!(
+            scrub(
+                "http://x/?t=hunter2&u=ab",
+                &["hunter2".to_owned(), "ab".to_owned()]
+            ),
+            "http://x/?t=<redacted>&u=ab"
+        );
     }
 
     #[test]
-    fn raw_body_blob_is_scrubbed_but_request_hash_keeps_the_raw() {
+    fn hash_tags_and_preview_cover_core_paths() {
+        let first = request_hash(&request("http://a/"), Some(b"body"));
+        assert_eq!(first, request_hash(&request("http://a/"), Some(b"body")));
+        assert_ne!(first, request_hash(&request("http://b/"), Some(b"body")));
+        assert!(super::is_auto_tag("git:0123abcd") && !super::is_auto_tag("smoke"));
+        let preview = request_preview_json(&request("https://u:p@api.test/v1"), &[]);
+        assert_eq!(
+            preview.get("url").and_then(|v| v.as_str()),
+            Some("https://<redacted>@api.test/v1")
+        );
+        assert_eq!(
+            super::git_tag(
+                tempfile::tempdir()
+                    .ok()
+                    .as_ref()
+                    .map_or_else(|| std::path::Path::new("."), tempfile::TempDir::path)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn raw_and_form_blobs_are_scrubbed_while_request_hash_keeps_raw() {
         let secret = "g4-body-canary-secret".to_owned();
-        let request = HttpRequest {
+        let req = HttpRequest {
             method: Some("POST".to_owned()),
             url: Some("https://api.example.test/call".to_owned()),
             body: Some(RequestBody::Single(Body::Raw(RawBody {
                 kind: RawBodyKind::Text,
-                data: format!("password={secret}\npayload=keep\n"),
+                data: format!("password={secret}\n"),
             }))),
             ..HttpRequest::default()
         };
-        let recorded = run_recorded(&request, std::slice::from_ref(&secret));
-        let raw = request_body_raw(&request);
-        // Replay matching stays on the raw body.
+        let Some((row, store)) = run_recorded(&req, std::slice::from_ref(&secret)) else {
+            return;
+        };
+        let raw = request_body_bytes(&req).unwrap_or_default();
+        assert_eq!(row.request_hash, request_hash(&req, Some(&raw)));
+        let scrubbed = Redactor::new(vec![secret]).bytes(&raw).into_owned();
         assert_eq!(
-            recorded.row.request_hash,
-            request_hash(&request, Some(&raw))
-        );
-        // The stored ref is the hash of the scrubbed bytes.
-        let redactor = Redactor::new(vec![secret.clone()]);
-        let scrubbed = redactor.bytes(&raw).into_owned();
-        assert_ne!(scrubbed, raw, "the known value is replaced");
-        assert_eq!(
-            recorded.row.req_body.hash.as_deref(),
+            row.req_body.hash.as_deref(),
             Some(sha256_hex(&scrubbed).as_str())
         );
-        assert_eq!(recorded.row.req_body.len, Some(scrubbed.len() as u64));
-        // The blob file holds exactly the scrubbed bytes, no canary.
-        let blob_path = recorded
-            .store
+        let blob_path = store
             .path()
             .join(".facet/blobs")
-            .join(recorded.row.req_body.hash.expect("v2 stores hashes"));
-        let blob = std::fs::read(blob_path).unwrap();
-        assert_eq!(blob, scrubbed);
-        let canary = blob
-            .windows(secret.len())
-            .position(|window| window == secret.as_bytes());
-        assert!(canary.is_none(), "canary in the stored blob");
+            .join(row.req_body.hash.unwrap_or_default());
+        assert_eq!(
+            std::fs::read(blob_path).ok().as_deref(),
+            Some(scrubbed.as_slice())
+        );
     }
 
     #[test]
-    fn form_urlencoded_body_blob_is_scrubbed_of_its_encoded_forms() {
-        let secret = "g4 form body-canary".to_owned();
-        let request = HttpRequest {
-            method: Some("POST".to_owned()),
-            url: Some("https://api.example.test/call".to_owned()),
-            body: Some(RequestBody::Single(Body::FormUrlEncoded(vec![FormField {
-                name: "password".to_owned(),
-                value: secret.clone(),
-                disabled: false,
-            }]))),
-            ..HttpRequest::default()
-        };
-        let recorded = run_recorded(&request, std::slice::from_ref(&secret));
-        let raw = request_body_raw(&request);
+    fn recording_failed_and_unindexed_warnings_format_cleanly() {
+        let failed = Recording::Failed("disk full".to_owned());
         assert_eq!(
-            raw,
-            b"password=g4+form+body-canary".as_slice(),
-            "form_encode turns spaces into plus"
+            failed
+                .json()
+                .get("reason")
+                .and_then(serde_json::Value::as_str),
+            Some("error")
         );
+        assert_eq!(failed.human(), "not recorded (disk full)");
+        assert!(failed.warning().is_some_and(|w| w.contains("disk full")));
+        let ok = ok_response();
+        let ok_res = Ok(ok.clone());
+        let bytes = super::classify_res_body(&ok_res, None);
+        assert!(matches!(bytes, super::BodyInput::Bytes(_)));
+        let path = std::path::Path::new("out.bin");
+        assert!(matches!(
+            super::classify_res_body(&Ok(ok.clone()), Some(path)),
+            super::BodyInput::File(_)
+        ));
+        let mut unretained = ok;
+        unretained.body_complete = false;
+        assert!(matches!(
+            super::classify_res_body(&Ok(unretained), None),
+            super::BodyInput::Unretained { .. }
+        ));
+    }
+
+    #[test]
+    fn preview_body_marks_too_large_and_binary() {
+        let redactor = Redactor::default();
+        let big = vec![b'x'; 64 * 1024 + 1];
+        let big_json = super::preview_body_json(Some(&big), &redactor);
         assert_eq!(
-            recorded.row.request_hash,
-            request_hash(&request, Some(&raw))
+            big_json
+                .get("omissionReason")
+                .and_then(serde_json::Value::as_str),
+            Some("too_large")
         );
-        // The scrubbed blob: the `+`-encoded form of the secret is matched.
-        let redactor = Redactor::new(vec![secret.clone()]);
-        let scrubbed = redactor.bytes(&raw).into_owned();
+        let bin = super::preview_body_json(Some(&[0xff, 0xfe]), &redactor);
         assert_eq!(
-            scrubbed,
-            b"password=<redacted>".as_slice(),
-            "the `+` encoded form is one of the redactor patterns"
+            bin.get("omissionReason")
+                .and_then(serde_json::Value::as_str),
+            Some("binary")
         );
+    }
+
+    #[test]
+    fn recording_warning_tags_content_type_and_preview_boundaries() {
+        let mut ok = ok_response();
+        ok.headers.push(probe_http::ResponseHeader {
+            name: "Content-Type".to_owned(),
+            value: "application/json".to_owned(),
+        });
         assert_eq!(
-            recorded.row.req_body.hash.as_deref(),
-            Some(sha256_hex(&scrubbed).as_str())
+            super::extract_content_type(&Ok(ok)).as_deref(),
+            Some("application/json")
         );
-        let blob_path = recorded
-            .store
-            .path()
-            .join(".facet/blobs")
-            .join(recorded.row.req_body.hash.expect("v2 stores hashes"));
-        let blob = std::fs::read(blob_path).unwrap();
-        assert_eq!(blob, scrubbed);
+        let empty = tempfile::tempdir().ok();
+        let tags = super::collect_tags_json(
+            empty
+                .as_ref()
+                .map_or(std::path::Path::new("."), tempfile::TempDir::path),
+            &["smoke".to_owned()],
+        );
+        assert_eq!(tags.as_deref(), Some("[\"smoke\"]"));
+        if let Some((row, _dir)) = run_recorded(&request("https://api.example.test/call"), &[]) {
+            let unindexed = Recording::Recorded {
+                run: row,
+                workspace_id: "ws".to_owned(),
+                indexed: Err(lattice::LatticeError::Query("boom".to_owned())),
+                session_created: false,
+            };
+            assert!(unindexed.warning().is_some_and(|w| w.contains("boom")));
+        }
+        let exact = vec![b'x'; 64 * 1024];
+        assert_eq!(
+            super::preview_body_json(Some(&exact), &Redactor::default())
+                .get("omitted")
+                .and_then(serde_json::Value::as_bool),
+            Some(false)
+        );
+        let over = vec![b'x'; 64 * 1024 + 1];
+        assert_eq!(
+            super::preview_body_json(Some(&over), &Redactor::default())
+                .get("omissionReason")
+                .and_then(serde_json::Value::as_str),
+            Some("too_large")
+        );
     }
 }

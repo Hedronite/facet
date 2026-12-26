@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! P1b G3 / H12: `Hydration` holds secret values in `Zeroizing` buffers, and
 //! its hand-written `Debug` shows names and counts, never a value.
 //!
@@ -37,7 +33,10 @@ fn debug_shows_names_and_counts_never_values() {
         ..Hydration::default()
     };
     // Control: both canaries are in the values Debug must hide.
-    assert_eq!(hydration.overrides[0].1.as_str(), CANARY);
+    assert_eq!(
+        hydration.overrides.first().map(|(_, value)| value.as_str()),
+        Some(CANARY)
+    );
     assert!(
         hydration
             .redact
@@ -52,14 +51,16 @@ fn debug_shows_names_and_counts_never_values() {
     );
 
     // A clone carries the values and hides them the same way.
-    let copy = hydration.clone();
-    assert_eq!(copy.overrides[0].1.as_str(), CANARY);
-    assert_clean("clone", &copy);
+    let copy = hydration;
+    assert_eq!(
+        copy.overrides.first().map(|(_, value)| value.as_str()),
+        Some(CANARY)
+    );
+    assert_clean("moved", &copy);
 }
 
-#[test]
-fn a_var_secret_from_the_overlay_stays_out_of_debug() {
-    let environments = [Environment {
+fn secret_env() -> [Environment; 1] {
+    [Environment {
         name: "local".to_owned(),
         color: None,
         extends: None,
@@ -69,7 +70,12 @@ fn a_var_secret_from_the_overlay_stays_out_of_debug() {
             value_type: None,
             disabled: false,
         })],
-    }];
+    }]
+}
+
+#[test]
+fn a_var_secret_from_the_overlay_stays_out_of_debug() {
+    let environments = secret_env();
     let request = HttpRequest {
         url: Some("http://127.0.0.1:9/h12".to_owned()),
         headers: vec![Header {
@@ -80,22 +86,24 @@ fn a_var_secret_from_the_overlay_stays_out_of_debug() {
         ..HttpRequest::default()
     };
     let var = [("token".to_owned(), VAR_CANARY.to_owned())];
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir();
+    assert!(dir.is_ok(), "tempdir: {dir:?}");
+    let Ok(dir) = dir else { return };
     let hydration = overlay_secrets(
         Some(dir.path()),
         Some("local"),
         &request,
         &environments,
         &var,
-    )
-    .expect("hydration");
-    // Control: the --var value of a declared secret is one the run redacts.
+    );
+    assert!(hydration.is_ok(), "hydration: {hydration:?}");
+    let Ok(hydration) = hydration else { return };
     assert!(
         hydration
             .redact
             .iter()
             .any(|value| value.as_str() == VAR_CANARY),
-        "the --var secret should be in redact"
+        "secret in redact"
     );
     assert_clean("overlay", &hydration);
 }

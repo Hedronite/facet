@@ -1361,6 +1361,7 @@ dependencies = [
  "facet-lattice",
  "probe-core",
  "probe-http",
+ "proptest",
  "rcgen",
  "serde",
  "serde_json",

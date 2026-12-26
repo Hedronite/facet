@@ -38,6 +38,7 @@ pub fn disabled() -> bool {
 
 /// The programs Facet is allowed to run at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Program {
     /// `gh` from the GitHub CLI.
     Gh,
@@ -73,6 +74,7 @@ impl Program {
 /// a path: a caller-supplied path may be confidential, and the category
 /// contract must hold for every program and every surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChildError {
     /// The disable switch: [`disable`] or non-empty `FACET_NO_SUBPROCESS`.
     Disabled,
@@ -149,6 +151,12 @@ impl Child {
 /// override and the fixed list. `Err` is only for the switch or a bad
 /// override; no candidate present on the fixed list and no override is
 /// `Ok(None)`, like a spawn that cannot find its file on the base.
+///
+/// # Errors
+///
+/// Returns [`ChildError::Disabled`] when subprocesses are disabled, or
+/// [`ChildError::PathRefused`] when the override variable does not name an
+/// existing absolute regular file.
 pub fn child(program: Program) -> Result<Option<Child>, ChildError> {
     if disabled() {
         return Err(ChildError::Disabled);
@@ -173,6 +181,11 @@ pub fn child(program: Program) -> Result<Option<Child>, ChildError> {
 /// Runs `program` with `args` to completion: stdin null, stdout and stderr
 /// piped. `Err` only when the switch is on or the path is refused; a
 /// spawn that fails for any other reason is `Ok(None)`, as on the base.
+///
+/// # Errors
+///
+/// Returns [`ChildError::Disabled`] when subprocesses are disabled, or
+/// [`ChildError::PathRefused`] when the override path is rejected.
 pub fn output<I>(program: Program, args: I) -> Result<Option<Output>, ChildError>
 where
     I: IntoIterator,
