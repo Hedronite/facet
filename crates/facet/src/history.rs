@@ -300,7 +300,12 @@ pub(crate) fn gc(args: &[String]) -> Result<CommandOutput, FacetError> {
         ));
     };
     let store = open_store(&root, &overrides)?;
-    let report = store.gc(apply).map_err(FacetError::lattice)?;
+    let mode = if apply {
+        lattice::GcMode::Apply
+    } else {
+        lattice::GcMode::DryRun
+    };
+    let report = store.gc(mode).map_err(FacetError::lattice)?;
 
     let mut human = format!(
         "Retention: {}\nExpired runs: {}\nOrphaned blobs: {} ({})\n",

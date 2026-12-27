@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! Secrets at rest.
 //!
 //! Two backends, picked by configuration:
@@ -60,6 +56,7 @@ const XCHACHA20_NONCE_LEN: usize = 24;
 
 /// Failures raised by the secrets layer.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SecretError {
     /// The platform has no keyring backend and `FACET_SECRET_KEY` is unset.
     NoSecretStore,
@@ -94,6 +91,7 @@ impl std::error::Error for SecretError {}
 
 /// Which backend holds a secret.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SecretBackend {
     /// OS keyring.
     Keyring,
@@ -138,6 +136,11 @@ impl SecretConfig {
 
     /// Reads `FACET_SECRET_KEY` from the environment. Set and non-empty ->
     /// [`Self::encrypted`]; unset -> [`Self::keyring`]; empty -> error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecretError::EmptySecretKey`] when `FACET_SECRET_KEY` is set
+    /// to an empty string.
     pub fn from_env() -> Result<Self, SecretError> {
         match env::var(SECRET_KEY_ENV) {
             Ok(value) if value.is_empty() => Err(SecretError::EmptySecretKey),
@@ -174,22 +177,42 @@ enum Backend<'a> {
 }
 
 /// Stores one secret value using the environment-selected backend.
+///
+/// # Errors
+///
+/// Returns [`SecretError`] if the environment key is empty or the selected
+/// backend fails to store the value.
 pub fn put_secret(value: &str) -> Result<StoredSecret, SecretError> {
     put_secret_with(value, &SecretConfig::from_env()?)
 }
 
 /// Resolves a `secret_ref` back to the secret value using the environment key.
+///
+/// # Errors
+///
+/// Returns [`SecretError`] if the reference prefix is unknown, the backend is
+/// unavailable, or decryption fails.
 pub fn get_secret(reference: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
     get_secret_with(reference, &SecretConfig::from_env()?)
 }
 
 /// Deletes the secret behind a `secret_ref` (best effort; missing is fine).
+///
+/// # Errors
+///
+/// Returns [`SecretError`] if the environment key is empty, the reference
+/// prefix is unknown, or the keyring rejects deletion.
 pub fn delete_secret(reference: &str) -> Result<(), SecretError> {
     delete_secret_with(reference, &SecretConfig::from_env()?)
 }
 
 /// [`put_secret`] with an explicit config (for tests and callers that already
 /// resolved the backend).
+///
+/// # Errors
+///
+/// Returns [`SecretError`] if the keyring rejects the write or encryption
+/// fails.
 pub fn put_secret_with(value: &str, config: &SecretConfig) -> Result<StoredSecret, SecretError> {
     match config.backend() {
         Backend::Keyring => {
@@ -211,6 +234,11 @@ pub fn put_secret_with(value: &str, config: &SecretConfig) -> Result<StoredSecre
 
 /// [`get_secret`] with an explicit config. Encrypted refs need the config's
 /// key; keyring refs resolve through the OS keyring regardless of config.
+///
+/// # Errors
+///
+/// Returns [`SecretError`] if the reference prefix is unknown, an encrypted
+/// reference has no key, decryption fails, or the keyring rejects the read.
 pub fn get_secret_with(
     reference: &str,
     config: &SecretConfig,
@@ -219,46 +247,74 @@ pub fn get_secret_with(
         return Ok(None);
     }
     if let Some(user) = reference.strip_prefix(KEYRING_REF_PREFIX) {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, user)
-            .map_err(|error| SecretError::Keyring(error.to_string()))?;
-        return match entry.get_password() {
-            Ok(value) => Ok(Some(Zeroizing::new(value))),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(SecretError::Keyring(error.to_string())),
-        };
+        return get_keyring_secret(user);
     }
     if let Some(payload) = reference.strip_prefix(ENCRYPTED_REF_PREFIX) {
-        let key = config
-            .master_key
-            .as_ref()
-            .ok_or(SecretError::NoSecretStore)?;
-        // The decrypted bytes pass through `from_utf8` plain: the value the
-        // store hands out — the return of `get_secret_with` — is always
-        // `Zeroizing`.
-        let value = String::from_utf8(decrypt_secret(key, payload)?)
-            .map_err(|error| SecretError::BadCiphertext(error.to_string()))?;
-        return Ok(Some(Zeroizing::new(value)));
+        return get_encrypted_secret(payload, config);
     }
     Err(SecretError::UnknownRef(reference.to_owned()))
 }
 
-/// [`delete_secret`] with an explicit config.
-pub fn delete_secret_with(reference: &str, _config: &SecretConfig) -> Result<(), SecretError> {
-    if let Some(user) = reference.strip_prefix(KEYRING_REF_PREFIX) {
-        let entry = keyring::Entry::new(KEYRING_SERVICE, user)
-            .map_err(|error| SecretError::Keyring(error.to_string()))?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(SecretError::Keyring(error.to_string())),
-        }
-    } else if reference.starts_with(ENCRYPTED_REF_PREFIX) {
-        // Encrypted secrets live in the row; deleting the row deletes them.
-        Ok(())
-    } else if reference.is_empty() {
-        Ok(())
-    } else {
-        Err(SecretError::UnknownRef(reference.to_owned()))
+fn map_keyring_read(
+    result: Result<String, keyring::Error>,
+) -> Result<Option<Zeroizing<String>>, SecretError> {
+    match result {
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(SecretError::Keyring(error.to_string())),
     }
+}
+
+fn map_keyring_delete(result: Result<(), keyring::Error>) -> Result<(), SecretError> {
+    match result {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(SecretError::Keyring(error.to_string())),
+    }
+}
+
+fn get_keyring_secret(user: &str) -> Result<Option<Zeroizing<String>>, SecretError> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, user)
+        .map_err(|error| SecretError::Keyring(error.to_string()))?;
+    map_keyring_read(entry.get_password())
+}
+
+fn get_encrypted_secret(
+    payload: &str,
+    config: &SecretConfig,
+) -> Result<Option<Zeroizing<String>>, SecretError> {
+    let key = config
+        .master_key
+        .as_ref()
+        .ok_or(SecretError::NoSecretStore)?;
+    // The decrypted bytes pass through `from_utf8` plain: the value the
+    // store hands out — the return of `get_secret_with` — is always
+    // `Zeroizing`.
+    let value = String::from_utf8(decrypt_secret(key, payload)?)
+        .map_err(|error| SecretError::BadCiphertext(error.to_string()))?;
+    Ok(Some(Zeroizing::new(value)))
+}
+
+/// [`delete_secret`] with an explicit config.
+///
+/// # Errors
+///
+/// Returns [`SecretError`] if the reference prefix is unknown or the keyring
+/// rejects deletion.
+pub fn delete_secret_with(reference: &str, _config: &SecretConfig) -> Result<(), SecretError> {
+    if reference.is_empty() || reference.starts_with(ENCRYPTED_REF_PREFIX) {
+        // Encrypted secrets live in the row; deleting the row deletes them.
+        return Ok(());
+    }
+    let Some(user) = reference.strip_prefix(KEYRING_REF_PREFIX) else {
+        return Err(SecretError::UnknownRef(reference.to_owned()));
+    };
+    delete_keyring_secret(user)
+}
+
+fn delete_keyring_secret(user: &str) -> Result<(), SecretError> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, user)
+        .map_err(|error| SecretError::Keyring(error.to_string()))?;
+    map_keyring_delete(entry.delete_credential())
 }
 
 /// Which backend a `secret_ref` points at, or `None` when it is not a secret.
@@ -276,8 +332,11 @@ pub fn backend_of(reference: &str) -> Option<SecretBackend> {
 fn derive_key(ikm: &[u8]) -> Key {
     let hkdf = Hkdf::<Sha256>::new(Some(HKDF_SALT), ikm);
     let mut key = Key::default();
-    hkdf.expand(HKDF_INFO, &mut key)
-        .expect("Hkdf expands into a 32-byte key");
+    let expanded = hkdf.expand(HKDF_INFO, &mut key);
+    debug_assert!(
+        expanded.is_ok(),
+        "32-byte key fits HKDF-SHA256 output limit"
+    );
     key
 }
 
@@ -357,13 +416,17 @@ fn hex_encode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ENCRYPTED_REF_PREFIX, SecretBackend, SecretConfig, SecretError, backend_of,
-        delete_secret_with, get_secret_with, put_secret_with,
+        ENCRYPTED_REF_PREFIX, SECRET_KEY_ENV, SecretBackend, SecretConfig, SecretError, backend_of,
+        delete_secret_with, derive_key, encrypt_secret, get_secret_with, hex_encode,
+        put_secret_with,
     };
 
     #[test]
     fn encrypted_round_trips_and_is_prefixed() {
         let config = SecretConfig::encrypted(b"test-master-key-not-secret");
+        assert!(config.is_encrypted());
+        assert!(!SecretConfig::default().is_encrypted());
+        assert_ne!(derive_key(b"a"), derive_key(b"b"));
         let stored = put_secret_with("hunter2", &config).unwrap();
         assert_eq!(stored.backend, SecretBackend::Encrypted);
         assert!(stored.reference.starts_with(ENCRYPTED_REF_PREFIX));
@@ -371,7 +434,7 @@ mod tests {
             get_secret_with(&stored.reference, &config)
                 .unwrap()
                 .as_deref()
-                .map(|value| value.as_str()),
+                .map(String::as_str),
             Some("hunter2")
         );
         assert_eq!(
@@ -385,52 +448,169 @@ mod tests {
             get_secret_with(&again.reference, &config)
                 .unwrap()
                 .as_deref()
-                .map(|value| value.as_str()),
+                .map(String::as_str),
             Some("hunter2")
         );
         delete_secret_with(&stored.reference, &config).unwrap();
     }
 
     #[test]
-    fn encrypted_wrong_key_does_not_decrypt() {
+    fn encrypted_error_paths_fail_closed() {
         let one = SecretConfig::encrypted(b"key-one");
         let two = SecretConfig::encrypted(b"key-two");
         let stored = put_secret_with("secret", &one).unwrap();
         assert!(get_secret_with(&stored.reference, &two).is_err());
-    }
-
-    #[test]
-    fn empty_reference_is_none() {
-        let config = SecretConfig::encrypted(b"k");
-        assert_eq!(get_secret_with("", &config).unwrap(), None);
-    }
-
-    #[test]
-    fn unknown_ref_prefix_is_an_error() {
-        let config = SecretConfig::encrypted(b"k");
+        assert_eq!(get_secret_with("", &one).unwrap(), None);
         assert!(matches!(
-            get_secret_with("nope:abc", &config),
+            get_secret_with("nope:abc", &one),
             Err(SecretError::UnknownRef(_))
         ));
-    }
-
-    #[test]
-    fn encrypted_ref_without_key_is_no_secret_store() {
-        let config = SecretConfig::keyring();
-        let stored = put_secret_with("x", &SecretConfig::encrypted(b"k")).unwrap();
         assert!(matches!(
-            get_secret_with(&stored.reference, &config),
+            delete_secret_with("nope:abc", &one),
+            Err(SecretError::UnknownRef(_))
+        ));
+        assert!(delete_secret_with("", &one).is_ok());
+        assert!(matches!(
+            get_secret_with(&format!("{ENCRYPTED_REF_PREFIX}!!!"), &one),
+            Err(SecretError::BadCiphertext(_))
+        ));
+        assert!(matches!(
+            get_secret_with(&format!("{ENCRYPTED_REF_PREFIX}AAAA"), &one),
+            Err(SecretError::BadCiphertext(_))
+        ));
+        let key = derive_key(b"bad-utf8");
+        let bad_utf8 = encrypt_secret(&key, &[0xFF, 0xFE]).unwrap();
+        assert!(matches!(
+            get_secret_with(&bad_utf8, &SecretConfig::encrypted(b"bad-utf8")),
+            Err(SecretError::BadCiphertext(_))
+        ));
+        assert!(matches!(
+            get_secret_with(&stored.reference, &SecretConfig::keyring()),
             Err(SecretError::NoSecretStore)
         ));
     }
 
     #[test]
-    fn keyring_prefix_is_classified_even_without_backend() {
-        // We do not call put here (no keyring backend on CI); we only check the
-        // classifier and that deleting a missing keyring entry is not an error.
+    fn error_display_and_classifiers_cover_all_variants() {
+        assert!(
+            SecretError::NoSecretStore
+                .to_string()
+                .contains(SECRET_KEY_ENV)
+        );
+        assert!(
+            SecretError::Keyring("denied".into())
+                .to_string()
+                .contains("denied")
+        );
+        assert!(
+            SecretError::EmptySecretKey
+                .to_string()
+                .contains(SECRET_KEY_ENV)
+        );
+        assert!(
+            SecretError::BadCiphertext("bad".into())
+                .to_string()
+                .contains("bad")
+        );
+        assert!(
+            SecretError::UnknownRef("x:".into())
+                .to_string()
+                .contains("x:")
+        );
         assert_eq!(backend_of("kr:facet/abc"), Some(SecretBackend::Keyring));
         assert_eq!(backend_of(""), None);
-        let config = SecretConfig::keyring();
-        let _ = delete_secret_with("kr:facet/does-not-exist", &config);
+        assert_eq!(hex_encode(&[0x0a, 0xff]), "0aff");
+        drop(delete_secret_with(
+            "kr:facet/does-not-exist",
+            &SecretConfig::keyring(),
+        ));
+    }
+
+    #[test]
+    fn from_env_classifies_unset_empty_and_set_in_subprocesses() {
+        if let Ok(mode) = std::env::var("FACET_LATTICE_SEC_MODE") {
+            match mode.as_str() {
+                "unset" => assert!(!SecretConfig::from_env().unwrap().is_encrypted()),
+                "empty" => assert!(matches!(
+                    SecretConfig::from_env(),
+                    Err(SecretError::EmptySecretKey)
+                )),
+                _ => {
+                    let stored = super::put_secret("sub-val").unwrap();
+                    assert_eq!(
+                        super::get_secret(&stored.reference)
+                            .unwrap()
+                            .as_deref()
+                            .map(String::as_str),
+                        Some("sub-val")
+                    );
+                    super::delete_secret(&stored.reference).unwrap();
+                }
+            }
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        for (mode, val) in [("unset", None), ("empty", Some("")), ("set", Some("k"))] {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.args([
+                "--exact",
+                "secrets::tests::from_env_classifies_unset_empty_and_set_in_subprocesses",
+            ])
+            .env("FACET_LATTICE_SEC_MODE", mode);
+            match val {
+                Some(v) => {
+                    cmd.env(SECRET_KEY_ENV, v);
+                }
+                None => {
+                    cmd.env_remove(SECRET_KEY_ENV);
+                }
+            }
+            assert!(cmd.output().unwrap().status.success(), "mode={mode}");
+        }
+    }
+
+    #[test]
+    fn keyring_helpers_and_entry_handle_all_outcomes() {
+        use std::ops::Deref;
+        assert_eq!(
+            super::map_keyring_read(Ok("pw".into()))
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("pw")
+        );
+        assert_eq!(
+            super::map_keyring_read(Err(keyring::Error::NoEntry)).unwrap(),
+            None
+        );
+        assert!(matches!(
+            super::map_keyring_read(Err(keyring::Error::Invalid("x".into(), "y".into()))),
+            Err(SecretError::Keyring(_))
+        ));
+        assert!(super::map_keyring_delete(Ok(())).is_ok());
+        assert!(super::map_keyring_delete(Err(keyring::Error::NoEntry)).is_ok());
+        assert!(matches!(
+            super::map_keyring_delete(Err(keyring::Error::Invalid("x".into(), "y".into()))),
+            Err(SecretError::Keyring(_))
+        ));
+        if let Ok(entry) = super::fresh_keyring_entry() {
+            assert!(entry.keyring_user().starts_with("facet/"));
+            let _inner: &keyring::Entry = entry.deref();
+        }
+        // Missing keyring entry is Ok(None) where a backend exists or Err(Keyring) on headless CI.
+        let missing = get_secret_with("kr:facet/does-not-exist", &SecretConfig::keyring());
+        assert!(matches!(missing, Ok(None) | Err(SecretError::Keyring(_))));
+    }
+
+    #[test]
+    fn empty_keyring_user_is_rejected_before_backend_access() {
+        assert!(matches!(
+            super::get_keyring_secret(""),
+            Err(SecretError::Keyring(_))
+        ));
+        assert!(matches!(
+            super::delete_keyring_secret(""),
+            Err(SecretError::Keyring(_))
+        ));
     }
 }

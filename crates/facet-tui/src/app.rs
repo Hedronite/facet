@@ -14,8 +14,8 @@ use facet_record::{ConfigOverrides, RecordPolicy, RecordRequest, Recording, Zero
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use lattice::{
-    EnvironmentRow, HistoryQuery, LatticeConfig, MachineStore, RunRow, SecretConfig, SqlValue,
-    WorkspaceStore,
+    EnvEntry, EnvironmentRow, EnvironmentValue, HistoryQuery, LatticeConfig, MachineStore, RunRow,
+    SecretConfig, SqlValue, WorkspaceStore,
 };
 use probe_core::{
     FolderKey, Header, HttpRequest, QueryParameter, RequestKey, RequestUpdate, TransportLock,
@@ -1862,17 +1862,15 @@ impl App {
             self.status = RunStatus::Failed(format!("env: {error}"));
             return;
         }
-        let result = self.env_machine().and_then(|machine| {
-            machine
-                .set_environment(
-                    &workspace_id,
-                    &form.environment,
-                    &form.name,
-                    &value,
-                    form.secret,
-                )
-                .map_err(|error| error.to_string())
-        });
+        let env_val = if form.secret {
+            EnvironmentValue::Secret(&value)
+        } else {
+            EnvironmentValue::Plain(&value)
+        };
+        let entry = EnvEntry::new(&workspace_id, &form.environment, &form.name, env_val);
+        let result = self
+            .env_machine()
+            .and_then(|m| m.set_environment(entry).map_err(|e| e.to_string()));
         drop(value);
         match result {
             Ok(()) => {
