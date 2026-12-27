@@ -302,4 +302,120 @@ mod tests {
             super::response_from_output("https://api.github.com/", now, mock_output(0, b"{}", b""));
         assert_eq!(ok.ok().map(|r| r.status), Some(200));
     }
+
+    #[cfg(unix)]
+    fn write_stub_gh(dir: &std::path::Path, body: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("gh");
+        std::fs::write(&path, body).ok()?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).ok()?;
+        Some(path)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auth_token_and_api_fallback_exercise_stub_gh() {
+        let mut req = HttpRequest {
+            url: Some("https://api.github.com/repos/a/b".to_owned()),
+            body: Some(RequestBody::Single(Body::Raw(RawBody {
+                kind: RawBodyKind::Text,
+                data: "hello".to_owned(),
+            }))),
+            headers: vec![Header {
+                name: "Authorization".to_owned(),
+                value: "Bearer {{githubToken}}".to_owned(),
+                disabled: false,
+            }],
+            ..HttpRequest::default()
+        };
+        if std::env::var_os("FACET_GH_SUBPROC").is_some() {
+            let tok = auth_token_for(&req, &[]).ok().flatten();
+            assert_eq!(tok.as_deref().map(String::as_str), Some("ghp_stub_123"));
+            assert_eq!(
+                auth_token_for(&req, &[("githubToken".to_owned(), "ov".to_owned())])
+                    .ok()
+                    .flatten(),
+                None
+            );
+            req.headers.clear();
+            assert_eq!(auth_token_for(&req, &[]).ok().flatten(), None);
+            let res = api_fallback(&req, TransportLock::Open, &[]).and_then(Result::ok);
+            assert!(res.is_some_and(
+                |r| r.status == 200 && String::from_utf8_lossy(&r.body).contains("hello")
+            ));
+            return;
+        }
+        run_gh_subproc();
+    }
+
+    #[cfg(unix)]
+    fn run_gh_subproc() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Some(gh) = write_stub_gh(
+            tmp.path(),
+            "#!/bin/sh\nif [ \"$1\" = auth ]; then echo ghp_stub_123; else cat; fi\n",
+        ) else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "github::tests::auth_token_and_api_fallback_exercise_stub_gh",
+                "--nocapture",
+            ])
+            .env("FACET_GH_SUBPROC", "1")
+            .env("FACET_GH", &gh)
+            .env_remove("FACET_NO_SUBPROCESS")
+            .output();
+        assert!(out.is_ok_and(|o| o.status.success()), "gh subproc failed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_token_output_and_header_guards_kill_all_branches() {
+        let wrong_name = HttpRequest {
+            headers: vec![Header {
+                name: "X-Other".to_owned(),
+                value: "{{githubToken}}".to_owned(),
+                disabled: false,
+            }],
+            ..HttpRequest::default()
+        };
+        let wrong_val = HttpRequest {
+            headers: vec![Header {
+                name: "Authorization".to_owned(),
+                value: "Bearer plain".to_owned(),
+                disabled: false,
+            }],
+            ..HttpRequest::default()
+        };
+        assert!(!references_github_token(&wrong_name) && !references_github_token(&wrong_val));
+        assert_eq!(
+            parse_token_output(&mock_output(0, b"  tok_abc \n", b""))
+                .as_deref()
+                .map(String::as_str),
+            Some("tok_abc")
+        );
+        assert!(parse_token_output(&mock_output(0, b"   \n", b"")).is_none());
+        assert!(parse_token_output(&mock_output(256, b"tok_abc", b"")).is_none());
+        assert!(parse_token_output(&mock_output(0, &[0xff], b"")).is_none());
+        let known = [Zeroizing::new("secret-val".to_owned())];
+        let h = |name: &str, value: &str| Header {
+            name: name.to_owned(),
+            value: value.to_owned(),
+            disabled: false,
+        };
+        assert!(should_forward_header(&h("X-Ok", "plain"), &known));
+        assert!(!should_forward_header(
+            &h("Authorization", "Bearer ok"),
+            &known
+        ));
+        assert!(!should_forward_header(&h("X-Ok", "has secret-val"), &known));
+        assert!(!should_forward_header(&h("Cookie", "secret-val"), &known));
+    }
 }

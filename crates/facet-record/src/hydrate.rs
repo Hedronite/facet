@@ -975,4 +975,133 @@ mod tests {
             assert!(super::interpolate_preserving("http://x/{{}}", &resolved).is_err());
         }
     }
+
+    #[test]
+    fn lift_strict_and_interpolate_prefix_behave_as_specified() {
+        let err: Result<Option<()>, lattice::LatticeError> =
+            Err(lattice::LatticeError::Query("q".to_owned()));
+        assert!(super::lift_strict(err, super::Strictness::BestEffort).ok() == Some(None));
+        let err2: Result<Option<()>, lattice::LatticeError> =
+            Err(lattice::LatticeError::Query("q".to_owned()));
+        assert!(super::lift_strict(err2, super::Strictness::Strict).is_err());
+        let resolved = probe_core::resolve_environment_with_overrides(&[], None, &[]).ok();
+        if let Some(resolved) = resolved {
+            let out = super::interpolate_preserving("prefix-{{missing}}-end", &resolved).ok();
+            assert_eq!(out.as_deref(), Some("prefix-{{missing}}-end"));
+        }
+    }
+
+    #[test]
+    fn config_for_row_and_read_row_value_handle_plain_and_empty() {
+        if std::env::var_os("FACET_HY_SUBPROC").is_some() {
+            assert_config_and_empty_row();
+            return;
+        }
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "hydrate::tests::config_for_row_and_read_row_value_handle_plain_and_empty",
+                "--nocapture",
+            ])
+            .env("FACET_HY_SUBPROC", "1")
+            .env("FACET_DATA_DIR", tmp.path().join("data"))
+            .env("FACET_SECRET_KEY", "test-key-canary")
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "hydrate subproc failed"
+        );
+    }
+
+    fn plain_info(name: &str) -> probe_core::RequestVariableInfo {
+        probe_core::RequestVariableInfo {
+            name: name.to_owned(),
+            defined: true,
+            secret: false,
+            usages: Vec::new(),
+        }
+    }
+
+    fn secret_info(name: &str) -> probe_core::RequestVariableInfo {
+        probe_core::RequestVariableInfo {
+            name: name.to_owned(),
+            defined: true,
+            secret: true,
+            usages: Vec::new(),
+        }
+    }
+
+    fn assert_filled_row(ctx: &super::HydrateCtx<'_>) {
+        assert!(
+            ctx.machine
+                .set_environment_with(
+                    ctx.workspace_id,
+                    ctx.environment,
+                    "filled",
+                    "val",
+                    false,
+                    &ctx.plain_config
+                )
+                .is_ok()
+        );
+        let filled = plain_info("filled");
+        let got = super::read_row_value(ctx, &filled, &ctx.plain_config)
+            .ok()
+            .flatten();
+        assert_eq!(got.as_deref().map(String::as_str), Some("val"));
+    }
+
+    fn assert_config_and_empty_row() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(store) =
+            lattice::WorkspaceStore::open(tmp.path(), lattice::LatticeConfig::default())
+        else {
+            return;
+        };
+        let Ok(machine) = lattice::MachineStore::open(store.config()) else {
+            return;
+        };
+        let plain_cfg = lattice::SecretConfig::keyring();
+        assert!(
+            machine
+                .set_environment_with(store.workspace_id(), "dev", "empty", "", false, &plain_cfg)
+                .is_ok()
+        );
+        let ctx = super::HydrateCtx {
+            machine: &machine,
+            workspace_id: store.workspace_id(),
+            environment: "dev",
+            rows: &[],
+            secret_config: Err(lattice::SecretError::Keyring("unavailable".to_owned())),
+            plain_config: plain_cfg,
+        };
+        assert_config_and_read(&ctx);
+        assert_filled_row(&ctx);
+    }
+
+    fn assert_config_and_read(ctx: &super::HydrateCtx<'_>) {
+        let info = plain_info("empty");
+        let sec = super::RowSensitivity::Secret;
+        assert!(
+            super::config_for_row(ctx, sec, &info)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+        assert!(super::config_for_row(ctx, sec, &secret_info("tok")).is_err());
+        assert!(
+            super::read_row_value(ctx, &info, &ctx.plain_config)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+    }
 }

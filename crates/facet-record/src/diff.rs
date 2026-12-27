@@ -423,14 +423,17 @@ fn edit_script(a: &[&str], b: &[&str]) -> Vec<(Op, usize, usize)> {
     let table = build_lcs_table(a, b);
     let mut ops = Vec::with_capacity(n + m);
     let (mut i, mut j) = (0, 0);
-    while i < n && j < m {
-        let down = table.get((i + 1) * width + j).copied().unwrap_or(0);
-        let right = table.get(i * width + j + 1).copied().unwrap_or(0);
-        if a.get(i) == b.get(j) {
+    while let (Some(left), Some(rhs)) = (a.get(i), b.get(j)) {
+        if left == rhs {
             ops.push((Op::Equal, i, j));
             i += 1;
             j += 1;
-        } else if down >= right {
+            continue;
+        }
+        // When a[i] != b[j], table[i, j] == max(down, right), so down >= right iff down == cur.
+        let down = table.get((i + 1) * width + j).copied().unwrap_or(0);
+        let cur = table.get(i * width + j).copied().unwrap_or(0);
+        if down == cur {
             ops.push((Op::Delete, i, j));
             i += 1;
         } else {
@@ -593,6 +596,112 @@ mod tests {
                 super::BlobPresence::Absent
             ),
             (None, Some("too_large"))
+        );
+    }
+
+    #[test]
+    fn compute_present_body_diff_checks_exact_cap_both_sides() {
+        let exact = vec![b'a'; super::MAX_IN_MEMORY_RESPONSE_BYTES];
+        let over = vec![b'a'; super::MAX_IN_MEMORY_RESPONSE_BYTES + 1];
+        assert_eq!(
+            compute_body_diff(Some(&exact), Some(&exact), super::BlobPresence::Absent).1,
+            None
+        );
+        assert_eq!(
+            compute_body_diff(Some(&over), Some(b"x"), super::BlobPresence::Absent),
+            (None, Some("too_large"))
+        );
+        assert_eq!(
+            compute_body_diff(Some(b"x"), Some(&over), super::BlobPresence::Absent),
+            (None, Some("too_large"))
+        );
+    }
+
+    #[test]
+    fn find_hunk_end_merges_within_double_context_and_splits_after() {
+        let a6 = "c0\ne1\ne2\ne3\ne4\ne5\ne6\nc1\n";
+        let b6 = "C0\ne1\ne2\ne3\ne4\ne5\ne6\nC1\n";
+        let merged = unified_diff(a6, b6, "a", "b").unwrap_or_default();
+        assert_eq!(
+            merged.matches("@@ ").count(),
+            1,
+            "6 equal lines merge: {merged}"
+        );
+        let a7 = "c0\ne1\ne2\ne3\ne4\ne5\ne6\ne7\nc1\n";
+        let b7 = "C0\ne1\ne2\ne3\ne4\ne5\ne6\ne7\nC1\n";
+        let split = unified_diff(a7, b7, "a", "b").unwrap_or_default();
+        assert_eq!(
+            split.matches("@@ ").count(),
+            2,
+            "7 equal lines split: {split}"
+        );
+        assert!(
+            split.contains(" e1\n e2\n e3\n@@ "),
+            "exact 3 trailing context: {split}"
+        );
+        let a_tail = "c0\nt1\nt2\nt3\nt4\n";
+        let b_tail = "C0\nt1\nt2\nt3\nt4\n";
+        let tail = unified_diff(a_tail, b_tail, "a", "b").unwrap_or_default();
+        assert!(
+            tail.ends_with(" t1\n t2\n t3\n") && !tail.contains("t4"),
+            "clamped tail: {tail}"
+        );
+    }
+
+    #[test]
+    fn lcs_table_and_edit_script_match_asymmetric_inputs() {
+        use super::{Op, build_lcs_table, edit_script};
+        let a = ["a", "b", "c", "d"];
+        let b = ["a", "x", "c", "y", "z", "d"];
+        let tbl = build_lcs_table(&a, &b);
+        assert_eq!(tbl.first().copied(), Some(3));
+        assert_eq!(tbl.get(7).copied(), Some(2));
+        assert_eq!(tbl.get(14).copied(), Some(2));
+        assert_eq!(tbl.len(), 35);
+        let ops = edit_script(&a, &b);
+        let expected = vec![
+            (Op::Equal, 0, 0),
+            (Op::Delete, 1, 1),
+            (Op::Insert, 2, 1),
+            (Op::Equal, 2, 2),
+            (Op::Insert, 3, 3),
+            (Op::Insert, 3, 4),
+            (Op::Equal, 3, 5),
+        ];
+        assert_eq!(ops, expected);
+    }
+
+    #[test]
+    fn lcs_and_edit_script_kill_all_index_and_boundary_mutants() {
+        use super::{Op, build_lcs_table, edit_script};
+        assert_eq!(
+            build_lcs_table(&["k", "m", "n"], &["k", "k", "m", "n"])
+                .first()
+                .copied(),
+            Some(3)
+        );
+        assert_eq!(
+            build_lcs_table(&["k", "k", "m", "n"], &["k", "m", "n"])
+                .first()
+                .copied(),
+            Some(3)
+        );
+        assert_eq!(
+            edit_script(&["a"], &["a", "b"]),
+            vec![(Op::Equal, 0, 0), (Op::Insert, 1, 1)]
+        );
+        assert_eq!(
+            edit_script(&["a", "b"], &["a", "a", "a"]),
+            vec![
+                (Op::Equal, 0, 0),
+                (Op::Delete, 1, 1),
+                (Op::Insert, 2, 1),
+                (Op::Insert, 2, 2)
+            ]
+        );
+        assert_eq!(
+            edit_script(&["a", "b"], &["x", "a", "b"]),
+            vec![(Op::Insert, 0, 0), (Op::Equal, 0, 1), (Op::Equal, 1, 2)]
         );
     }
 }

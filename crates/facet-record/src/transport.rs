@@ -296,4 +296,61 @@ mod tests {
         let bad = std::ffi::OsString::from(String::new());
         assert!(super::parse_kube_context(Err(std::env::VarError::NotUnicode(bad))).is_err());
     }
+
+    #[test]
+    fn kube_api_base_from_env_returns_configured_server() {
+        if std::env::var_os("FACET_KUBE_SUBPROC").is_some() {
+            assert_eq!(
+                kube_api_base_from_env().ok().flatten().as_deref(),
+                Some("https://127.0.0.1:6443")
+            );
+            return;
+        }
+        run_kube_subproc();
+    }
+
+    fn run_kube_subproc() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Some(cfg) = write_test_kubeconfig(tmp.path()) else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "transport::tests::kube_api_base_from_env_returns_configured_server",
+                "--nocapture",
+            ])
+            .env("FACET_KUBE_SUBPROC", "1")
+            .env("FACET_KUBECONFIG", &cfg)
+            .env_remove("FACET_KUBE_CONTEXT")
+            .output();
+        assert!(out.is_ok_and(|o| o.status.success()), "kube subproc failed");
+    }
+
+    fn write_test_kubeconfig(dir: &std::path::Path) -> Option<PathBuf> {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, "ca");
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let key = KeyPair::generate().ok()?;
+        let cert = params.self_signed(&key).ok()?;
+        let ca = BASE64_STANDARD.encode(cert.pem());
+        let ck = BASE64_STANDARD.encode(key.serialize_pem());
+        let doc = serde_json::json!({
+            "apiVersion": "v1", "kind": "Config", "current-context": "m1",
+            "clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1:6443/", "certificate-authority-data": ca}}],
+            "users": [{"name": "u", "user": {"client-certificate-data": ca, "client-key-data": ck}}],
+            "contexts": [{"name": "m1", "context": {"cluster": "c", "user": "u"}}]
+        });
+        let path = dir.join("config");
+        std::fs::write(&path, serde_json::to_vec(&doc).ok()?).ok()?;
+        Some(path)
+    }
 }

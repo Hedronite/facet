@@ -847,4 +847,55 @@ mod tests {
             Some("too_large")
         );
     }
+
+    #[test]
+    fn index_run_writes_machine_store_and_tracks_session_creation() {
+        if std::env::var_os("FACET_LIB_SUBPROC").is_some() {
+            let Ok(tmp) = tempfile::tempdir() else {
+                return;
+            };
+            let req = request("https://api.example.test/call");
+            let Some((row, ws_dir)) = run_recorded(&req, &[]) else {
+                return;
+            };
+            let Ok(store) =
+                lattice::WorkspaceStore::open(ws_dir.path(), lattice::LatticeConfig::default())
+            else {
+                return;
+            };
+            let mut row2 = *row;
+            row2.session_id = Some("sess-brand-new".to_owned());
+            let (res1, created1) = super::index_run(&store, &row2);
+            assert!(res1.is_ok() && created1, "first index creates session");
+            let (res2, created2) = super::index_run(&store, &row2);
+            assert!(res2.is_ok() && !created2, "second index reuses session");
+            let machine = lattice::MachineStore::open(store.config()).ok();
+            let _ = tmp;
+            assert!(machine.is_some());
+            return;
+        }
+        run_index_subproc();
+    }
+
+    fn run_index_subproc() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tests::index_run_writes_machine_store_and_tracks_session_creation",
+                "--nocapture",
+            ])
+            .env("FACET_LIB_SUBPROC", "1")
+            .env("FACET_DATA_DIR", tmp.path().join("data"))
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "index_run subproc failed"
+        );
+    }
 }

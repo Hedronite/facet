@@ -399,4 +399,13 @@ mod tests {
         assert!(!debug.contains("canary"), "Debug shows a value");
         assert!(debug.contains("known: 1"));
     }
+
+    #[test]
+    fn redact_query_catches_percent_encoded_unreserved_chars() {
+        let r = Redactor::new(vec!["alpha-secret".to_owned()]);
+        assert_eq!(
+            r.url("https://api.test/p?k=%61lpha-secret&ok=1"),
+            "https://api.test/p?k=<redacted>&ok=1"
+        );
+    }
 }

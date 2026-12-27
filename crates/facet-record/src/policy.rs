@@ -343,11 +343,9 @@ mod tests {
             return;
         };
         let big = tmp.path().join("huge.yml");
-        assert!(
-            fs::File::create(&big)
-                .and_then(|f| f.set_len(MAX_POLICY_BYTES + 1))
-                .is_ok()
-        );
+        let mut yaml = b"# ".to_vec();
+        yaml.resize(usize::try_from(MAX_POLICY_BYTES).unwrap_or(0) + 2, b'a');
+        assert!(fs::write(&big, yaml).is_ok());
         assert_eq!(
             policy_of(Some(&big), "items/0"),
             Some(RecordPolicy::Forbidden)
