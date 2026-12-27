@@ -1090,18 +1090,66 @@ mod tests {
     fn assert_config_and_read(ctx: &super::HydrateCtx<'_>) {
         let info = plain_info("empty");
         let sec = super::RowSensitivity::Secret;
-        assert!(
-            super::config_for_row(ctx, sec, &info)
-                .ok()
-                .flatten()
-                .is_none()
-        );
+        assert!(matches!(super::config_for_row(ctx, sec, &info), Ok(None)));
         assert!(super::config_for_row(ctx, sec, &secret_info("tok")).is_err());
         assert!(
             super::read_row_value(ctx, &info, &ctx.plain_config)
                 .ok()
                 .flatten()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn map_read_error_distinguishes_plain_secret_and_lattice() {
+        let plain = plain_info("p");
+        let secret = secret_info("s");
+        let q = lattice::LatticeError::Query("boom".to_owned());
+        assert!(matches!(super::map_read_error(&plain, q), Ok(None)));
+        let q2 = lattice::LatticeError::Query("boom".to_owned());
+        assert!(matches!(
+            super::map_read_error(&secret, q2),
+            Err(HydrateError::Lattice(_))
+        ));
+        let sec = lattice::LatticeError::Secret(lattice::SecretError::Keyring("locked".to_owned()));
+        assert!(matches!(
+            super::map_read_error(&secret, sec),
+            Err(HydrateError::BackendUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn finalize_hydration_treats_empty_secret_key_env_as_keyring() {
+        if std::env::var_os("FACET_HY_EMPTY_KEY").is_some() {
+            let mut h = Hydration {
+                secrets: 1,
+                ..Hydration::default()
+            };
+            super::finalize_hydration(
+                &mut h,
+                Vec::new(),
+                TransportLock::Open,
+                Vec::new(),
+                super::StoreSecretState::Absent,
+            );
+            assert_eq!(h.source, Some("keyring"));
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "hydrate::tests::finalize_hydration_treats_empty_secret_key_env_as_keyring",
+                "--nocapture",
+            ])
+            .env("FACET_HY_EMPTY_KEY", "1")
+            .env(super::SECRET_KEY_ENV, "")
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "empty key subproc failed"
         );
     }
 }

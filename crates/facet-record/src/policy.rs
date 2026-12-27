@@ -267,7 +267,7 @@ fn document_at(path: &Path) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_POLICY_BYTES, PolicyError, RecordPolicy, record_policy};
+    use super::{PolicyError, RecordPolicy, record_policy};
     use std::{fs, path::Path, path::PathBuf};
 
     const CANARY: &str = "g3-policy-canary";
@@ -343,11 +343,24 @@ mod tests {
             return;
         };
         let big = tmp.path().join("huge.yml");
-        let mut yaml = b"# ".to_vec();
-        yaml.resize(usize::try_from(MAX_POLICY_BYTES).unwrap_or(0) + 2, b'a');
-        assert!(fs::write(&big, yaml).is_ok());
+        let write_comment = |len: usize| {
+            let mut yaml = format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}# ").into_bytes();
+            yaml.resize(len, b'a');
+            fs::write(&big, yaml).is_ok()
+        };
+        assert!(write_comment(4_194_304));
         assert_eq!(
-            policy_of(Some(&big), "items/0"),
+            policy_of(Some(&big), "items/1"),
+            Some(RecordPolicy::Allowed)
+        );
+        assert!(write_comment(4_194_305));
+        assert_eq!(
+            policy_of(Some(&big), "items/1"),
+            Some(RecordPolicy::Forbidden)
+        );
+        assert!(write_comment(4_194_306));
+        assert_eq!(
+            policy_of(Some(&big), "items/1"),
             Some(RecordPolicy::Forbidden)
         );
     }
