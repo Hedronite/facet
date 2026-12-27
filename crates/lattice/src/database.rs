@@ -22,6 +22,18 @@ use crate::{Engine, LatticeConfig, LatticeError, io_error};
 
 type Result<T> = std::result::Result<T, LatticeError>;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenMode {
+    ReadWrite,
+    ReadOnly,
+}
+
+impl OpenMode {
+    fn is_read_only(self) -> bool {
+        self == Self::ReadOnly
+    }
+}
+
 pub(crate) enum Connection {
     Sqlite(rusqlite::Connection),
 }
@@ -35,38 +47,20 @@ impl std::fmt::Debug for Connection {
 }
 
 impl Connection {
-    pub(crate) fn open(path: &Path, config: &LatticeConfig, read_only: bool) -> Result<Self> {
+    pub(crate) fn open(path: &Path, config: &LatticeConfig, mode: OpenMode) -> Result<Self> {
         if config.engine == Engine::Turso {
             return Err(LatticeError::Engine(
                 "Turso engine is not supported in this build".into(),
             ));
         }
-        verify_engine(path, config.engine, read_only)?;
-        let flags = if read_only {
+        verify_engine(path, config.engine, mode)?;
+        let flags = if mode.is_read_only() {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
         };
         let mut conn = rusqlite::Connection::open_with_flags(path, flags)?;
-        conn.busy_timeout(Duration::from_millis(config.busy_timeout_ms))?;
-        if read_only {
-            conn.pragma_update(None, "query_only", true)?;
-            // Replaced by [`Connection::install_sql_authorizer`] for `--sql`.
-            // This default still blocks ATTACH on any other read-only open.
-            conn.authorizer(Some(|ctx: AuthContext<'_>| {
-                if matches!(
-                    ctx.action,
-                    AuthAction::Attach { .. } | AuthAction::Detach { .. }
-                ) {
-                    Authorization::Deny
-                } else {
-                    Authorization::Allow
-                }
-            }))?;
-        } else if config.wal {
-            conn.pragma_update(None, "journal_mode", "WAL")?;
-            conn.pragma_update(None, "synchronous", "NORMAL")?;
-        }
+        configure_connection(&mut conn, config, mode)?;
         Ok(Self::Sqlite(conn))
     }
 
@@ -147,6 +141,37 @@ impl Connection {
     }
 }
 
+fn configure_connection(
+    conn: &mut rusqlite::Connection,
+    config: &LatticeConfig,
+    mode: OpenMode,
+) -> Result<()> {
+    conn.busy_timeout(Duration::from_millis(config.busy_timeout_ms))?;
+    match mode {
+        OpenMode::ReadOnly => {
+            conn.pragma_update(None, "query_only", true)?;
+            // Replaced by [`Connection::install_sql_authorizer`] for `--sql`.
+            // This default still blocks ATTACH on any other read-only open.
+            conn.authorizer(Some(|ctx: AuthContext<'_>| {
+                if matches!(
+                    ctx.action,
+                    AuthAction::Attach { .. } | AuthAction::Detach { .. }
+                ) {
+                    Authorization::Deny
+                } else {
+                    Authorization::Allow
+                }
+            }))?;
+        }
+        OpenMode::ReadWrite if config.wal => {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+            conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        OpenMode::ReadWrite => {}
+    }
+    Ok(())
+}
+
 /// Columns the `--sql` authorizer reads as NULL.
 ///
 /// Workspace `runs`: bodies and headers. `req_body` was dropped in migration
@@ -214,15 +239,20 @@ fn authorize_sql(ctx: AuthContext<'_>, redacted: &Mutex<BTreeSet<String>>) -> Au
             table_name,
             column_name,
         } => authorize_read(table_name, column_name, redacted),
-        AuthAction::Function { function_name }
-            if function_name.eq_ignore_ascii_case("load_extension") =>
-        {
-            Authorization::Deny
+        action if is_denied_action(&action) => Authorization::Deny,
+        _ => Authorization::Allow,
+    }
+}
+
+fn is_denied_action(action: &AuthAction<'_>) -> bool {
+    match action {
+        AuthAction::Function { function_name } => {
+            function_name.eq_ignore_ascii_case("load_extension")
         }
         AuthAction::Pragma {
             pragma_name,
             pragma_value,
-        } if pragma_writes(pragma_name, pragma_value) => Authorization::Deny,
+        } => pragma_writes(pragma_name, *pragma_value),
         AuthAction::Attach { .. }
         | AuthAction::Detach { .. }
         | AuthAction::AlterTable { .. }
@@ -248,12 +278,24 @@ fn authorize_sql(ctx: AuthContext<'_>, redacted: &Mutex<BTreeSet<String>>) -> Au
         | AuthAction::DropVtable { .. }
         | AuthAction::Insert { .. }
         | AuthAction::Reindex { .. }
-        | AuthAction::Update { .. } => Authorization::Deny,
-        // Bundled SQLite has no load_extension action code. An unknown code
-        // from another build is denied rather than treated as a read.
-        AuthAction::Unknown { .. } => Authorization::Deny,
-        _ => Authorization::Allow,
+        | AuthAction::Update { .. }
+        | AuthAction::Unknown { .. } => true,
+        _ => false,
     }
+}
+
+fn is_raw_page_table(table: &str) -> bool {
+    RAW_PAGE_TABLES
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(table))
+}
+
+fn is_secret_column(table: &str, column: &str) -> bool {
+    SECRET_SQL_COLUMNS
+        .iter()
+        .any(|(secret_table, secret_column)| {
+            secret_table.eq_ignore_ascii_case(table) && secret_column.eq_ignore_ascii_case(column)
+        })
 }
 
 fn authorize_read(
@@ -266,33 +308,24 @@ fn authorize_read(
         return Authorization::Allow;
     }
     let table = base_ident(table_name);
-    if RAW_PAGE_TABLES
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(table))
-    {
+    if is_raw_page_table(table) {
         return Authorization::Deny;
     }
     let column = base_ident(column_name);
-    if !SECRET_SQL_COLUMNS
-        .iter()
-        .any(|(secret_table, secret_column)| {
-            secret_table.eq_ignore_ascii_case(table) && secret_column.eq_ignore_ascii_case(column)
-        })
-    {
+    if !is_secret_column(table, column) {
         return Authorization::Allow;
     }
     // SQLITE_IGNORE substitutes NULL for this column reference wherever it
     // appears: aliases, functions, CTEs, subqueries, and views.
-    if let Ok(mut guard) = redacted.lock() {
-        guard.insert(format!(
-            "{}.{}",
-            table.to_ascii_lowercase(),
-            column.to_ascii_lowercase()
-        ));
-        Authorization::Ignore
-    } else {
-        Authorization::Deny
-    }
+    let Ok(mut guard) = redacted.lock() else {
+        return Authorization::Deny;
+    };
+    guard.insert(format!(
+        "{}.{}",
+        table.to_ascii_lowercase(),
+        column.to_ascii_lowercase()
+    ));
+    Authorization::Ignore
 }
 
 fn base_ident(name: &str) -> &str {
@@ -315,49 +348,59 @@ fn pragma_writes(name: &str, value: Option<&str>) -> bool {
 
 /// Never infer Turso compatibility from a SQLite header. Legacy unmarked files
 /// belong to SQLite; changing configuration cannot silently convert them.
-fn verify_engine(path: &Path, engine: Engine, read_only: bool) -> Result<()> {
+fn verify_engine(path: &Path, engine: Engine, mode: OpenMode) -> Result<()> {
     let marker = path.with_added_extension("engine");
-    match fs::read_to_string(&marker) {
-        Ok(value) if value == format!("{}\n", engine.as_str()) => return Ok(()),
-        Ok(value) => {
-            return Err(LatticeError::Engine(format!(
-                "{} belongs to {:?}, requested {}; use a separate store or explicit conversion",
-                path.display(),
-                value.trim(),
-                engine.as_str()
-            )));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_error(&marker, error)),
+    if let Some(matched) = check_existing_marker(&marker, path, engine)? {
+        return matched;
     }
+    open_without_marker(path, &marker, engine, mode)
+}
+
+fn open_without_marker(path: &Path, marker: &Path, engine: Engine, mode: OpenMode) -> Result<()> {
     if path.exists() && engine != Engine::Sqlite {
         return Err(LatticeError::Engine(format!(
             "{} is an unmarked SQLite store; refusing a Turso open",
             path.display()
         )));
     }
-    if read_only {
-        if engine == Engine::Sqlite {
-            return Ok(());
-        }
-        return Err(LatticeError::Engine(
+    match mode {
+        OpenMode::ReadOnly if engine == Engine::Sqlite => Ok(()),
+        OpenMode::ReadOnly => Err(LatticeError::Engine(
             "Turso store is missing its engine marker".into(),
-        ));
+        )),
+        OpenMode::ReadWrite => create_engine_marker(marker, path, engine),
     }
+}
+
+fn check_existing_marker(marker: &Path, path: &Path, engine: Engine) -> Result<Option<Result<()>>> {
+    match fs::read_to_string(marker) {
+        Ok(value) if value == format!("{}\n", engine.as_str()) => Ok(Some(Ok(()))),
+        Ok(value) => Err(LatticeError::Engine(format!(
+            "{} belongs to {:?}, requested {}; use a separate store or explicit conversion",
+            path.display(),
+            value.trim(),
+            engine.as_str()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error(marker, error)),
+    }
+}
+
+fn create_engine_marker(marker: &Path, path: &Path, engine: Engine) -> Result<()> {
     match fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&marker)
+        .open(marker)
     {
         Ok(mut file) => {
-            writeln!(file, "{}", engine.as_str()).map_err(|error| io_error(&marker, error))?;
-            file.sync_all().map_err(|error| io_error(&marker, error))?;
+            writeln!(file, "{}", engine.as_str()).map_err(|error| io_error(marker, error))?;
+            file.sync_all().map_err(|error| io_error(marker, error))?;
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            verify_engine(path, engine, true)
+            verify_engine(path, engine, OpenMode::ReadOnly)
         }
-        Err(error) => Err(io_error(&marker, error)),
+        Err(error) => Err(io_error(marker, error)),
     }
 }
 
@@ -501,7 +544,7 @@ impl Transaction<'_> {
 impl Drop for Transaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.conn.execute_batch("ROLLBACK");
+            drop(self.conn.execute_batch("ROLLBACK"));
         }
     }
 }
@@ -510,15 +553,19 @@ impl Drop for Transaction<'_> {
 mod tests {
     use super::*;
 
+    fn assert_row_count(conn: &Connection, expected: i64) {
+        let count = conn
+            .query_row("SELECT count(*) FROM entries", [], |row| row.get::<i64>(0))
+            .unwrap();
+        assert_eq!(count, expected);
+    }
+
     #[test]
     fn failed_transaction_rolls_back() {
         let dir = tempfile::tempdir().unwrap();
-        let conn = Connection::open(
-            &dir.path().join("transaction.db"),
-            &LatticeConfig::default(),
-            false,
-        )
-        .unwrap();
+        let path = dir.path().join("transaction.db");
+        let conn = Connection::open(&path, &LatticeConfig::default(), OpenMode::ReadWrite).unwrap();
+        assert!(format!("{conn:?}").contains("Sqlite"));
         conn.execute_batch("CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
             .unwrap();
         {
@@ -530,31 +577,163 @@ mod tests {
                     .is_err()
             );
         }
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM entries", [], |row| row.get::<i64>(0))
-                .unwrap(),
-            0
-        );
+        assert_row_count(&conn, 0);
         let tx = conn.transaction().unwrap();
         tx.execute("INSERT INTO entries VALUES (2, 'committed')", [])
             .unwrap();
         tx.commit().unwrap();
-        assert_eq!(
-            conn.query_row("SELECT count(*) FROM entries", [], |row| row.get::<i64>(0))
-                .unwrap(),
-            1
+        assert_row_count(&conn, 1);
+        assert!(
+            conn.query_row("SELECT value FROM entries WHERE id = 2", [], |r| {
+                r.get::<i64>(0)
+            })
+            .is_err()
+        );
+        assert!(
+            conn.query_row("SELECT value FROM entries WHERE id = 2", [], |r| {
+                r.get::<String>(9)
+            })
+            .is_err()
         );
     }
 
     #[test]
-    fn sqlite_authorizer_blocks_commented_attach() {
+    fn verify_engine_checks_markers_and_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        assert!(verify_engine(&db, Engine::Sqlite, OpenMode::ReadOnly).is_ok());
+        assert!(verify_engine(&db, Engine::Turso, OpenMode::ReadOnly).is_err());
+        let dir_marker = dir.path().join("dir.engine");
+        fs::create_dir(&dir_marker).unwrap();
+        assert!(check_existing_marker(&dir_marker, &db, Engine::Sqlite).is_err());
+        let no_parent = dir.path().join("missing-dir").join("store.engine");
+        assert!(create_engine_marker(&no_parent, &db, Engine::Sqlite).is_err());
+
+        fs::write(&db, b"existing").unwrap();
+        assert!(verify_engine(&db, Engine::Turso, OpenMode::ReadWrite).is_err());
+        assert!(verify_engine(&db, Engine::Sqlite, OpenMode::ReadWrite).is_ok());
+        assert_eq!(
+            fs::read_to_string(db.with_added_extension("engine")).unwrap(),
+            "sqlite\n"
+        );
+        assert!(verify_engine(&db, Engine::Sqlite, OpenMode::ReadWrite).is_ok());
+        assert!(verify_engine(&db, Engine::Turso, OpenMode::ReadWrite).is_err());
+
+        let marker = db.with_added_extension("engine");
+        fs::write(&marker, "turso\n").unwrap();
+        assert!(verify_engine(&db, Engine::Sqlite, OpenMode::ReadWrite).is_err());
+        assert!(create_engine_marker(&marker, &db, Engine::Turso).is_ok());
+    }
+
+    #[test]
+    fn sqlite_authorizer_blocks_commented_attach_and_writes() {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::WorkspaceStore::open(dir.path(), LatticeConfig::default()).unwrap();
         for sql in [
             "/* prefix */ ATTACH ':memory:' AS other",
             "-- prefix\nATTACH ':memory:' AS other",
+            "PRAGMA optimize",
+            "PRAGMA user_version = 9",
         ] {
-            assert!(matches!(store.query(sql), Err(LatticeError::ReadOnlyQuery)));
+            assert!(
+                matches!(store.query(sql), Err(LatticeError::ReadOnlyQuery)),
+                "{sql}"
+            );
         }
+        assert!(store.query("SELECT load_extension('nope')").is_err());
+        assert!(store.query("PRAGMA table_info(runs)").is_ok());
+    }
+
+    #[test]
+    fn bind_slice_and_row_out_of_range_errors_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let conn = Connection::open(
+            &dir.path().join("bind.db"),
+            &LatticeConfig {
+                wal: false,
+                ..LatticeConfig::default()
+            },
+            OpenMode::ReadWrite,
+        )
+        .unwrap();
+        let val: i64 = 300;
+        let params: &[&dyn ToSql] = &[&val];
+        assert_eq!(params.values().unwrap().len(), 1);
+        let row = Row(vec![Value::Integer(300)]);
+        assert!(row.get::<u8>(0).is_err());
+        let ro = Connection::open(
+            &dir.path().join("bind.db"),
+            &LatticeConfig::default(),
+            OpenMode::ReadOnly,
+        )
+        .unwrap();
+        assert!(matches!(
+            ro.prepare_read_only("CREATE TABLE x (id INT)"),
+            Err(LatticeError::ReadOnlyQuery)
+        ));
+        assert!(
+            Connection::open(
+                &dir.path().join("turso.db"),
+                &LatticeConfig {
+                    engine: Engine::Turso,
+                    ..LatticeConfig::default()
+                },
+                OpenMode::ReadWrite,
+            )
+            .is_err()
+        );
+        drop(conn);
+    }
+
+    #[test]
+    fn authorizer_helpers_match_tables_and_columns() {
+        let redacted = Mutex::new(BTreeSet::new());
+        assert_eq!(authorize_read("runs", "", &redacted), Authorization::Allow);
+        assert_eq!(
+            authorize_read("sqlite_dbpage", "data", &redacted),
+            Authorization::Deny
+        );
+        assert_eq!(
+            authorize_read("main.runs", "res_headers", &redacted),
+            Authorization::Ignore
+        );
+        assert_eq!(
+            authorize_read("runs", "method", &redacted),
+            Authorization::Allow
+        );
+        assert!(pragma_writes("wal_checkpoint", None));
+        assert!(!pragma_writes("table_info", Some("runs")));
+        assert!(pragma_writes("user_version", Some("1")));
+        assert!(is_denied_action(&AuthAction::Function {
+            function_name: "LOAD_EXTENSION"
+        }));
+        assert!(is_denied_action(&AuthAction::Unknown {
+            code: 999,
+            arg1: None,
+            arg2: None,
+        }));
+        assert!(is_denied_action(&AuthAction::Pragma {
+            pragma_name: "user_version",
+            pragma_value: Some("1"),
+        }));
+        assert!(!is_denied_action(&AuthAction::Pragma {
+            pragma_name: "table_info",
+            pragma_value: Some("runs"),
+        }));
+        assert_eq!(base_ident("main.runs"), "runs");
+        assert_eq!(base_ident("runs"), "runs");
+    }
+
+    #[test]
+    fn read_only_open_refuses_missing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            Connection::open(
+                &dir.path().join("never-exists.db"),
+                &LatticeConfig::default(),
+                OpenMode::ReadOnly,
+            )
+            .is_err()
+        );
     }
 }

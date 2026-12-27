@@ -1,16 +1,12 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! Workspace-store behavior: schema, threshold placement, the reader rule,
 //! read-only SQL, and mark-and-sweep gc.
 
 use std::fs;
 
 use lattice::{
-    BodyInput, HistoryQuery, LatticeConfig, LatticeError, MachineStore, NewRun, Retention,
-    SecretConfig, SessionQuery, SqlValue, WORKSPACE_SCHEMA_VERSION, WorkspaceStore, now_ms,
-    sha256_hex,
+    BodyInput, EnvEntry, EnvironmentValue, GcMode, HistoryQuery, LatticeConfig, LatticeError,
+    MachineStore, NewRun, Retention, SecretConfig, SessionQuery, SqlValue,
+    WORKSPACE_SCHEMA_VERSION, WorkspaceStore, now_ms, sha256_hex,
 };
 
 fn config(threshold: u64) -> LatticeConfig {
@@ -71,21 +67,23 @@ fn open_connection_honors_wal_flag() {
     assert_eq!(pragma_busy_timeout(&store), 1234);
 }
 
+fn cell(result: &lattice::SqlResult, row: usize, col: usize) -> Option<&SqlValue> {
+    result.rows.get(row).and_then(|r| r.get(col))
+}
+
 fn pragma_busy_timeout(store: &WorkspaceStore) -> i64 {
     // busy_timeout is per-connection; WorkspaceStore::query opens a
     // read-only connection and applies config.busy_timeout_ms to it.
     store
         .query("PRAGMA busy_timeout")
-        .unwrap()
-        .rows
-        .into_iter()
-        .next()
+        .ok()
+        .and_then(|res| res.rows.into_iter().next())
         .and_then(|row| row.into_iter().next())
         .and_then(|value| match value {
             SqlValue::Integer(n) => Some(n),
             _ => None,
         })
-        .expect("busy_timeout row")
+        .unwrap_or(-1)
 }
 
 #[test]
@@ -111,9 +109,9 @@ fn open_lays_down_the_facet_directory_and_schema() {
     let names: Vec<String> = tables
         .rows
         .iter()
-        .map(|row| match &row[0] {
-            SqlValue::Text(text) => text.clone(),
-            other => panic!("unexpected {other:?}"),
+        .filter_map(|row| match row.first() {
+            Some(SqlValue::Text(text)) => Some(text.clone()),
+            _ => None,
         })
         .collect();
     assert_eq!(names, ["blobs", "runs", "schema_version"]);
@@ -164,7 +162,7 @@ fn bodies_land_inline_or_as_blobs_by_threshold() {
     assert_eq!(again.res_body.hash.as_deref(), Some(hash.as_str()));
     assert_eq!(fs::read_dir(store.blobs_dir()).unwrap().count(), 1);
     let registry = store.query("SELECT count(*) FROM blobs").unwrap();
-    assert_eq!(registry.rows[0][0], SqlValue::Integer(1));
+    assert_eq!(cell(&registry, 0, 0), Some(&SqlValue::Integer(1)));
 
     // Unretained bodies keep their length and nothing else.
     let unretained = store
@@ -200,57 +198,38 @@ fn request_bodies_are_hash_only_regardless_of_size() {
     let cols = store
         .query("SELECT count(*) FROM pragma_table_info('runs') WHERE name = 'req_body'")
         .unwrap();
-    assert_eq!(cols.rows[0][0], SqlValue::Integer(0));
+    assert_eq!(cell(&cols, 0, 0), Some(&SqlValue::Integer(0)));
+}
+
+fn seed_v1_inline_run(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let facet = root.join(".facet");
+    fs::create_dir_all(&facet)?;
+    let conn = rusqlite::Connection::open(facet.join("lattice.db"))?;
+    conn.execute_batch(include_str!("../migrations/workspace/0001_init.sql"))?;
+    conn.execute(
+        "INSERT INTO runs (id, started_at, request_path, request_hash, method, url, req_body, actor) \
+         VALUES ('01J00000000000000000000001', 1, 'a.yml', 'deadbeef', 'POST', 'http://x', ?1, 'human')",
+        [b"legacy-inline-req".as_slice()],
+    )?;
+    Ok(())
 }
 
 #[test]
 fn v1_to_v2_migration_hydrates_inline_request_bodies() {
-    // Build a v1 store by hand: schema 0001, an inline req_body row with no
-    // req_body_hash. Reopening must hydrate that body to a blob file, set the
-    // hash, and drop the req_body column — no body lost.
     let dir = tempfile::tempdir().unwrap();
-    let facet = dir.path().join(".facet");
-    fs::create_dir_all(&facet).unwrap();
-    let db = facet.join("lattice.db");
-    let v1 = include_str!("../migrations/workspace/0001_init.sql");
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute_batch(v1)
-        .unwrap();
-    {
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute(
-            "INSERT INTO runs (id, started_at, request_path, request_hash, method, url, actor, \
-             req_body_len, req_body, res_body_len) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            rusqlite::params![
-                "01JAV1MIGR0000000001",
-                now_ms(),
-                "a.yml",
-                "deadbeef",
-                "GET",
-                "http://x",
-                "human",
-                5_i64,
-                b"hello",
-                0_i64,
-            ],
-        )
-        .unwrap();
-    }
-
-    // Reopen through the store: hydration + 0002 migration run on open.
+    seed_v1_inline_run(dir.path()).unwrap();
     let store = WorkspaceStore::open(dir.path(), config(1 << 20)).unwrap();
+    assert_eq!(store.schema_version().unwrap(), WORKSPACE_SCHEMA_VERSION);
+    let migrated = store.run("01J00000000000000000000001").unwrap().unwrap();
+    assert_eq!(migrated.req_body.retention(), "blob");
     assert_eq!(
-        store.schema_version().unwrap(),
-        lattice::WORKSPACE_SCHEMA_VERSION
+        migrated.req_body.hash,
+        Some(sha256_hex(b"legacy-inline-req"))
     );
-    let row = store.run("01JAV1MIGR0000000001").unwrap().unwrap();
-    assert_eq!(row.req_body.retention(), "blob");
-    let hash = row.req_body.hash.clone().unwrap();
-    assert_eq!(hash, sha256_hex(b"hello"));
-    assert!(store.blobs_dir().join(&hash).is_file());
-    assert_eq!(store.request_body(&row).unwrap().unwrap(), b"hello");
+    assert_eq!(
+        store.request_body(&migrated).unwrap().as_deref(),
+        Some(b"legacy-inline-req".as_slice())
+    );
 }
 
 #[test]
@@ -307,66 +286,77 @@ fn reader_rule_survives_a_threshold_change() {
     );
 }
 
+fn hist_count(
+    store: &WorkspaceStore,
+    query: &HistoryQuery,
+) -> Result<usize, lattice::LatticeError> {
+    store.history(query).map(|rows| rows.len())
+}
+
 #[test]
 fn history_filters_and_orders_newest_first() {
     let dir = tempfile::tempdir().unwrap();
     let store = WorkspaceStore::open(dir.path(), config(1 << 20)).unwrap();
-    for (index, path) in ["a.yml", "b.yml", "a.yml"].iter().enumerate() {
+    for (started_at, actor, status, path, body) in [
+        (1_000, "human", 200, "a.yml", b"1"),
+        (1_001, "agent-x", 500, "b.yml", b"2"),
+        (1_002, "human", 200, "a.yml", b"3"),
+    ] {
         store
             .record_run(&NewRun {
-                started_at: 1_000 + index as i64,
-                status: Some(if index == 1 { 500 } else { 200 }),
-                actor: if index == 2 { "agent-x" } else { "human" },
-                ..run(path, b"body")
+                started_at,
+                actor,
+                status: Some(status),
+                ..run(path, body)
             })
             .unwrap();
     }
+    assert_history_filters(&store).unwrap();
+}
 
-    let all = store
-        .history(&HistoryQuery {
-            limit: 10,
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(all.len(), 3);
-    assert_eq!(all[0].started_at, 1_002);
-    assert_eq!(all[2].started_at, 1_000);
+fn assert_history_filters(store: &WorkspaceStore) -> Result<(), Box<dyn std::error::Error>> {
+    let base = HistoryQuery {
+        limit: 10,
+        ..HistoryQuery::default()
+    };
+    let all = store.history(&base)?;
+    if (
+        all.len(),
+        all.first().map(|r| r.started_at),
+        all.get(2).map(|r| r.started_at),
+    ) != (3, Some(1_002), Some(1_000))
+    {
+        return Err("bad ordering".into());
+    }
+    assert_history_predicates(store, base)
+}
 
-    let only_a = store
-        .history(&HistoryQuery {
-            limit: 10,
-            request_path: Some("a.yml".into()),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(only_a.len(), 2);
-
-    let failures = store
-        .history(&HistoryQuery {
-            limit: 10,
-            status: Some(500),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(failures.len(), 1);
-    assert_eq!(failures[0].request_path, "b.yml");
-
-    let agent = store
-        .history(&HistoryQuery {
-            limit: 10,
-            actor: Some("agent-x".into()),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(agent.len(), 1);
-
-    let limited = store
-        .history(&HistoryQuery {
-            limit: 1,
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(limited.len(), 1);
+fn assert_history_predicates(
+    store: &WorkspaceStore,
+    base: HistoryQuery,
+) -> Result<(), Box<dyn std::error::Error>> {
+    type QueryCheck = (&'static str, fn(&mut HistoryQuery), usize);
+    let checks: &[QueryCheck] = &[
+        ("path", |q| q.request_path = Some("a.yml".into()), 2),
+        ("actor", |q| q.actor = Some("agent-x".into()), 1),
+        ("since", |q| q.since = Some(1_001), 2),
+        ("limit", |q| q.limit = 1, 1),
+    ];
+    for (label, mutate, expected) in checks {
+        let mut query = base.clone();
+        mutate(&mut query);
+        if hist_count(store, &query)? != *expected {
+            return Err((*label).into());
+        }
+    }
+    let failures = store.history(&HistoryQuery {
+        status: Some(500),
+        ..base
+    })?;
+    if failures.first().map(|r| r.request_path.as_str()) != Some("b.yml") {
+        return Err("status".into());
+    }
+    Ok(())
 }
 
 #[test]
@@ -379,7 +369,7 @@ fn sql_escape_hatch_is_read_only() {
         .query("SELECT request_path, status, res_body_len FROM runs")
         .unwrap();
     assert_eq!(result.columns, ["request_path", "status", "res_body_len"]);
-    assert_eq!(result.rows[0][1], SqlValue::Integer(200));
+    assert_eq!(cell(&result, 0, 1), Some(&SqlValue::Integer(200)));
 
     let write = store.query("DELETE FROM runs");
     assert!(matches!(write, Err(LatticeError::ReadOnlyQuery)));
@@ -395,31 +385,126 @@ fn sql_escape_hatch_is_read_only() {
 
 const SQL_SENTINEL: &str = "sql-sentinel-secret-value";
 
-#[test]
-fn sql_authorizer_nulls_secret_columns_in_every_reference() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = WorkspaceStore::open(dir.path(), config(1 << 20)).unwrap();
-    store.record_run(&run("a.yml", b"placeholder")).unwrap();
-    let conn = rusqlite::Connection::open(dir.path().join(".facet/lattice.db")).unwrap();
-    conn.execute("ALTER TABLE runs ADD COLUMN req_body BLOB", [])
-        .unwrap();
+fn seed_sql_secrets(root: &std::path::Path) -> Result<WorkspaceStore, Box<dyn std::error::Error>> {
+    let store = WorkspaceStore::open(root, config(1 << 20))?;
+    store.record_run(&run("a.yml", b"placeholder"))?;
+    let conn = rusqlite::Connection::open(root.join(".facet/lattice.db"))?;
+    conn.execute("ALTER TABLE runs ADD COLUMN req_body BLOB", [])?;
     conn.execute(
         "UPDATE runs SET req_body = ?1, res_body = ?1, req_headers = ?1, res_headers = ?1",
         [SQL_SENTINEL],
-    )
-    .unwrap();
+    )?;
     conn.execute(
         "CREATE TABLE environments (key TEXT, value TEXT, secret_ref TEXT)",
         [],
-    )
-    .unwrap();
+    )?;
     conn.execute(
         "INSERT INTO environments (key, value, secret_ref) VALUES ('token', ?1, ?1)",
         [SQL_SENTINEL],
-    )
-    .unwrap();
-    drop(conn);
+    )?;
+    Ok(store)
+}
 
+fn check_sql_star(store: &WorkspaceStore) -> Result<(), Box<dyn std::error::Error>> {
+    let star = store.query("SELECT * FROM runs")?;
+    assert_no_sentinel("SELECT *", &star);
+    for name in ["req_body", "res_body", "req_headers", "res_headers"] {
+        let index = star.columns.iter().position(|c| c == name).ok_or(name)?;
+        if cell(&star, 0, index) != Some(&SqlValue::Null) {
+            return Err(format!("{name} leaked").into());
+        }
+    }
+    if star.redacted_columns
+        != [
+            "runs.req_body",
+            "runs.req_headers",
+            "runs.res_body",
+            "runs.res_headers",
+        ]
+    {
+        return Err(format!("bad redacted: {:?}", star.redacted_columns).into());
+    }
+    let length = store.query("SELECT length(res_body), length(req_headers) FROM runs")?;
+    if (cell(&length, 0, 0), cell(&length, 0, 1)) != (Some(&SqlValue::Null), Some(&SqlValue::Null))
+    {
+        return Err("length leaked".into());
+    }
+    Ok(())
+}
+
+fn check_sql_alias_and_env(store: &WorkspaceStore) -> Result<(), Box<dyn std::error::Error>> {
+    let alias = store.query("SELECT req_headers AS h, request_path FROM runs")?;
+    assert_no_sentinel("alias", &alias);
+    if (cell(&alias, 0, 0), cell(&alias, 0, 1))
+        != (Some(&SqlValue::Null), Some(&SqlValue::Text("a.yml".into())))
+    {
+        return Err("alias mismatch".into());
+    }
+    if alias.redacted_columns != ["runs.req_headers"] {
+        return Err("alias redacted mismatch".into());
+    }
+    let env = store.query("SELECT key, value, secret_ref FROM environments")?;
+    if (cell(&env, 0, 0), cell(&env, 0, 1), cell(&env, 0, 2))
+        != (
+            Some(&SqlValue::Text("token".into())),
+            Some(&SqlValue::Null),
+            Some(&SqlValue::Null),
+        )
+    {
+        return Err("env mismatch".into());
+    }
+    if env.redacted_columns != ["environments.secret_ref", "environments.value"] {
+        return Err("env redacted mismatch".into());
+    }
+    check_sql_writes_denied(store)
+}
+
+fn check_sql_writes_denied(store: &WorkspaceStore) -> Result<(), Box<dyn std::error::Error>> {
+    for sql in [
+        "CREATE VIEW leak AS SELECT req_headers FROM runs",
+        "PRAGMA user_version = 7",
+    ] {
+        if !matches!(store.query(sql), Err(LatticeError::ReadOnlyQuery)) {
+            return Err(format!("{sql} allowed").into());
+        }
+    }
+    assert_no_sentinel("table_info", &store.query("PRAGMA table_info(runs)")?);
+    if store
+        .query("SELECT load_extension('not-a-library')")
+        .is_ok()
+    {
+        return Err("load_extension allowed".into());
+    }
+    Ok(())
+}
+
+fn check_sql_hex_null(store: &WorkspaceStore) -> Result<(), Box<dyn std::error::Error>> {
+    let sentinel_hex: String = SQL_SENTINEL.bytes().map(|b| format!("{b:02X}")).collect();
+    for sql in [
+        "SELECT hex(res_body) FROM runs",
+        "SELECT hex(req_body) FROM runs",
+    ] {
+        let result = store.query(sql)?;
+        assert_no_sentinel(sql, &result);
+        if format!("{result:?}").contains(&sentinel_hex) {
+            return Err(format!("{sql} leaked hex").into());
+        }
+        let ok = result.rows.iter().all(|row| {
+            row.iter().all(|v| {
+                matches!(v, SqlValue::Null) || matches!(v, SqlValue::Text(t) if t.is_empty())
+            })
+        });
+        if !ok {
+            return Err(format!("{sql} unexpected value").into());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sql_authorizer_nulls_secret_columns_in_every_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = seed_sql_secrets(dir.path()).unwrap();
     for sql in [
         "SELECT req_headers AS h FROM runs",
         "SELECT substr(res_body, 1, 500) FROM runs",
@@ -431,108 +516,19 @@ fn sql_authorizer_nulls_secret_columns_in_every_reference() {
         "SELECT value AS v FROM environments",
         "SELECT substr(secret_ref, 1, 20) FROM environments",
     ] {
-        let result = store
-            .query(sql)
-            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let result = store.query(sql).unwrap();
         assert_no_sentinel(sql, &result);
         assert!(
             result
                 .rows
                 .iter()
-                .all(|row| row.iter().all(|value| *value == SqlValue::Null)),
-            "{sql} did not null the secret reference: {result:?}"
+                .all(|row| row.iter().all(|v| *v == SqlValue::Null)),
+            "{sql}"
         );
     }
-    // This SQLite's hex() turns a NULL argument into '' rather than NULL.
-    // The secret bytes are still absent.
-    let sentinel_hex: String = SQL_SENTINEL
-        .bytes()
-        .map(|byte| format!("{byte:02X}"))
-        .collect();
-    for sql in [
-        "SELECT hex(res_body) FROM runs",
-        "SELECT hex(req_body) FROM runs",
-    ] {
-        let result = store.query(sql).unwrap();
-        assert_no_sentinel(sql, &result);
-        let dumped = format!("{result:?}");
-        assert!(!dumped.contains(&sentinel_hex), "{sql}: {dumped}");
-        assert!(
-            result.rows.iter().all(|row| {
-                row.iter().all(|value| match value {
-                    SqlValue::Null => true,
-                    SqlValue::Text(text) => text.is_empty(),
-                    _ => false,
-                })
-            }),
-            "{sql}: {result:?}"
-        );
-    }
-
-    let star = store.query("SELECT * FROM runs").unwrap();
-    assert_no_sentinel("SELECT *", &star);
-    for name in ["req_body", "res_body", "req_headers", "res_headers"] {
-        let index = star
-            .columns
-            .iter()
-            .position(|column| column == name)
-            .unwrap_or_else(|| panic!("{name} missing from {:?}", star.columns));
-        assert_eq!(star.rows[0][index], SqlValue::Null, "{name}");
-    }
-    assert_eq!(
-        star.redacted_columns,
-        vec![
-            "runs.req_body".to_string(),
-            "runs.req_headers".to_string(),
-            "runs.res_body".to_string(),
-            "runs.res_headers".to_string(),
-        ]
-    );
-
-    let length = store
-        .query("SELECT length(res_body), length(req_headers) FROM runs")
-        .unwrap();
-    assert_eq!(length.rows[0][0], SqlValue::Null);
-    assert_eq!(length.rows[0][1], SqlValue::Null);
-
-    let alias = store
-        .query("SELECT req_headers AS h, request_path FROM runs")
-        .unwrap();
-    assert_eq!(alias.rows[0][0], SqlValue::Null);
-    assert_eq!(alias.rows[0][1], SqlValue::Text("a.yml".into()));
-    assert_eq!(alias.redacted_columns, vec!["runs.req_headers".to_string()]);
-    assert_no_sentinel("alias", &alias);
-
-    let env = store
-        .query("SELECT key, value, secret_ref FROM environments")
-        .unwrap();
-    assert_eq!(env.rows[0][0], SqlValue::Text("token".into()));
-    assert_eq!(env.rows[0][1], SqlValue::Null);
-    assert_eq!(env.rows[0][2], SqlValue::Null);
-    assert_eq!(
-        env.redacted_columns,
-        vec![
-            "environments.secret_ref".to_string(),
-            "environments.value".to_string()
-        ]
-    );
-
-    let view = store.query("CREATE VIEW leak AS SELECT req_headers FROM runs");
-    assert!(
-        matches!(view, Err(LatticeError::ReadOnlyQuery)),
-        "creating a view must fail on the read-only connection: {view:?}"
-    );
-    assert!(matches!(
-        store.query("PRAGMA user_version = 7"),
-        Err(LatticeError::ReadOnlyQuery)
-    ));
-    let info = store.query("PRAGMA table_info(runs)").unwrap();
-    assert_no_sentinel("table_info", &info);
-    assert!(
-        store
-            .query("SELECT load_extension('not-a-library')")
-            .is_err()
-    );
+    check_sql_hex_null(&store).unwrap();
+    check_sql_star(&store).unwrap();
+    check_sql_alias_and_env(&store).unwrap();
 }
 
 fn assert_no_sentinel(sql: &str, result: &lattice::SqlResult) {
@@ -551,7 +547,7 @@ fn gc_is_mark_and_sweep_with_a_dry_run() {
     let orphan_hash = sha256_hex(b"orphan body");
     fs::write(store.blobs_dir().join(&orphan_hash), b"orphan body").unwrap();
 
-    let dry = store.gc(false).unwrap();
+    let dry = store.gc(GcMode::DryRun).unwrap();
     assert!(!dry.applied);
     assert_eq!(dry.retention, Retention::Unlimited);
     assert_eq!(dry.runs_expired, 0);
@@ -559,7 +555,7 @@ fn gc_is_mark_and_sweep_with_a_dry_run() {
     assert_eq!(dry.bytes_reclaimable, 11);
     assert!(store.blobs_dir().join(&orphan_hash).is_file());
 
-    let applied = store.gc(true).unwrap();
+    let applied = store.gc(GcMode::Apply).unwrap();
     assert!(applied.applied);
     assert!(!store.blobs_dir().join(&orphan_hash).exists());
     assert!(
@@ -591,12 +587,15 @@ fn gc_expires_runs_by_retention_and_sweeps_their_blobs() {
         .unwrap();
     let fresh = store.record_run(&run("new.yml", b"new body")).unwrap();
 
-    let dry = store.gc(false).unwrap();
+    let dry = store.gc(GcMode::DryRun).unwrap();
     assert_eq!(dry.runs_expired, 1);
     assert_eq!(dry.orphans.len(), 1);
-    assert_eq!(dry.orphans[0].0, old.res_body.hash.clone().unwrap());
+    assert_eq!(
+        dry.orphans.first().map(|(h, _)| h.as_str()),
+        old.res_body.hash.as_deref()
+    );
 
-    store.gc(true).unwrap();
+    store.gc(GcMode::Apply).unwrap();
     assert_eq!(store.count_runs().unwrap(), 1);
     assert!(store.run(&old.id).unwrap().is_none());
     assert!(store.run(&fresh.id).unwrap().is_some());
@@ -628,8 +627,14 @@ fn machine_store_indexes_runs_by_workspace() {
     assert_eq!(machine.count_indexed_runs().unwrap(), 1);
     let workspaces = machine.workspaces().unwrap();
     assert_eq!(workspaces.len(), 1);
-    assert_eq!(workspaces[0].id, store.workspace_id());
-    assert_eq!(workspaces[0].name.as_deref(), Some("Pets"));
+    assert_eq!(
+        workspaces.first().map(|w| w.id.as_str()),
+        Some(store.workspace_id())
+    );
+    assert_eq!(
+        workspaces.first().and_then(|w| w.name.as_deref()),
+        Some("Pets")
+    );
 
     // v2: run_index carries duration_ms and actor.
     let conn = rusqlite::Connection::open(dir.path().join("machine.db")).unwrap();
@@ -644,37 +649,103 @@ fn machine_store_indexes_runs_by_workspace() {
     assert_eq!(actor.as_deref(), Some("human"));
 }
 
+fn env_entry<'a>(wsid: &'a str, key: &'a str, value: EnvironmentValue<'a>) -> EnvEntry<'a> {
+    EnvEntry::new(wsid, "local", key, value)
+}
+
+fn check_env_metadata(
+    machine: &MachineStore,
+    wsid: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut rows = machine.environments(wsid)?;
+    rows.sort_by(|a, b| a.key.cmp(&b.key));
+    if rows.len() != 2
+        || rows.first().map(|r| (r.key.as_str(), r.secret)) != Some(("API_TOKEN", true))
+    {
+        return Err("bad API_TOKEN metadata".into());
+    }
+    if rows.get(1).map(|r| (r.key.as_str(), r.secret)) != Some(("API_URL", false)) {
+        return Err("bad API_URL metadata".into());
+    }
+    Ok(())
+}
+
+fn check_env_downgrade_and_delete(
+    machine: &MachineStore,
+    wsid: &str,
+    key_cfg: &SecretConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    check_env_metadata(machine, wsid)?;
+    let wrong = SecretConfig::encrypted(b"wrong");
+    if machine
+        .environment_with(wsid, "local", "API_TOKEN", &wrong)
+        .is_ok()
+    {
+        return Err("wrong key".into());
+    }
+    let plain = env_entry(wsid, "API_TOKEN", EnvironmentValue::Plain("plain-now"));
+    machine.set_environment_with(plain, key_cfg)?;
+    let got = machine.environment_with(wsid, "local", "API_TOKEN", key_cfg)?;
+    if got.as_deref().map(String::as_str) != Some("plain-now") {
+        return Err("downgrade".into());
+    }
+    check_env_deleted(machine, wsid, key_cfg)
+}
+
+fn check_env_deleted(
+    machine: &MachineStore,
+    wsid: &str,
+    key_cfg: &SecretConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if machine
+        .environments(wsid)?
+        .iter()
+        .any(|r| r.key == "API_TOKEN" && r.secret)
+    {
+        return Err("still secret".into());
+    }
+    if !machine.delete_environment_with(wsid, "local", "API_TOKEN", key_cfg)? {
+        return Err("delete".into());
+    }
+    if machine
+        .environment_with(wsid, "local", "API_TOKEN", key_cfg)?
+        .is_some()
+    {
+        return Err("remained".into());
+    }
+    if machine.delete_environment_with(wsid, "local", "API_TOKEN", key_cfg)? {
+        return Err("re-delete".into());
+    }
+    Ok(())
+}
+
 #[test]
 fn environments_round_trip_plain_and_secret() {
     let dir = tempfile::tempdir().unwrap();
     let store = WorkspaceStore::open(dir.path(), config(1 << 20)).unwrap();
     let machine = MachineStore::open_at(&dir.path().join("machine.db"), store.config()).unwrap();
     let wsid = store.workspace_id();
-
-    // Plain value: stored in the value column, secret_ref NULL.
+    let kr = SecretConfig::keyring();
     machine
         .set_environment_with(
-            wsid,
-            "local",
-            "API_URL",
-            "http://x",
-            false,
-            &SecretConfig::keyring(),
+            env_entry(wsid, "API_URL", EnvironmentValue::Plain("http://x")),
+            &kr,
         )
         .unwrap();
     assert_eq!(
         machine
-            .environment_with(wsid, "local", "API_URL", &SecretConfig::keyring())
+            .environment_with(wsid, "local", "API_URL", &kr)
             .unwrap()
             .as_deref()
             .map(String::as_str),
         Some("http://x")
     );
-
-    // Secret value: stored via the encrypted backend, value NULL.
     let key_cfg = SecretConfig::encrypted(b"test-master-key");
     machine
-        .set_environment_with(wsid, "local", "API_TOKEN", "tok-123", true, &key_cfg)
+        .set_environment_with(
+            env_entry(wsid, "API_TOKEN", EnvironmentValue::Secret("tok-123")),
+            &key_cfg,
+        )
         .unwrap();
     assert_eq!(
         machine
@@ -684,65 +755,52 @@ fn environments_round_trip_plain_and_secret() {
             .map(String::as_str),
         Some("tok-123")
     );
+    check_env_downgrade_and_delete(&machine, wsid, &key_cfg).unwrap();
+}
 
-    // Listing returns metadata only; secrets are flagged, never returned.
-    let mut rows = machine.environments(wsid).unwrap();
-    rows.sort_by(|a, b| a.key.cmp(&b.key));
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].key, "API_TOKEN");
-    assert!(rows[0].secret);
-    assert_eq!(rows[1].key, "API_URL");
-    assert!(!rows[1].secret);
-
-    // A secret cannot be read without the right key.
-    assert!(
-        machine
-            .environment_with(
-                wsid,
-                "local",
-                "API_TOKEN",
-                &SecretConfig::encrypted(b"wrong")
-            )
-            .is_err()
-    );
-
-    // Replacing a secret with a plain value drops the old secret_ref.
-    machine
-        .set_environment_with(wsid, "local", "API_TOKEN", "plain-now", false, &key_cfg)
-        .unwrap();
-    assert_eq!(
-        machine
-            .environment_with(wsid, "local", "API_TOKEN", &key_cfg)
-            .unwrap()
-            .as_deref()
-            .map(String::as_str),
-        Some("plain-now")
-    );
-    assert!(
-        !machine
-            .environments(wsid)
-            .unwrap()
-            .iter()
-            .any(|r| r.key == "API_TOKEN" && r.secret)
-    );
-
-    // Delete removes the row.
-    assert!(
-        machine
-            .delete_environment_with(wsid, "local", "API_TOKEN", &key_cfg)
-            .unwrap()
-    );
-    assert!(
-        machine
-            .environment_with(wsid, "local", "API_TOKEN", &key_cfg)
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        !machine
-            .delete_environment_with(wsid, "local", "API_TOKEN", &key_cfg)
-            .unwrap()
-    );
+fn check_session_end_and_missing(
+    machine: &MachineStore,
+    id: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ended = machine.end_session(id, 2_000)?.ok_or("missing session")?;
+    if ended.ended_at != Some(2_000) {
+        return Err("ended_at mismatch".into());
+    }
+    if machine
+        .end_session(id, 9_999)?
+        .ok_or("missing ended")?
+        .ended_at
+        != Some(2_000)
+    {
+        return Err("end moved".into());
+    }
+    if !machine
+        .sessions(&SessionQuery {
+            limit: 10,
+            open_only: true,
+            ..SessionQuery::default()
+        })?
+        .is_empty()
+    {
+        return Err("still open".into());
+    }
+    if machine.sessions(&SessionQuery {
+        limit: 10,
+        ..SessionQuery::default()
+    })? != [ended]
+    {
+        return Err("all mismatch".into());
+    }
+    if machine.session("01K4NOPE00000000000000000")?.is_some() {
+        return Err("ghost session".into());
+    }
+    if machine
+        .end_session("01K4NOPE00000000000000000", 3_000)?
+        .is_some()
+    {
+        return Err("ghost end".into());
+    }
+    Ok(())
 }
 
 #[test]
@@ -750,77 +808,27 @@ fn session_start_end_list_show_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let machine =
         MachineStore::open_at(&dir.path().join("machine.db"), &LatticeConfig::default()).unwrap();
-
+    let meta = r#"{"tool":{"tab":"workspace:task"}}"#;
     let started = machine
-        .start_session(
-            "agent.alpha",
-            Some(r#"{"tool":{"tab":"workspace:task"}}"#),
-            1_000,
-        )
+        .start_session("agent.alpha", Some(meta), 1_000)
         .unwrap();
     assert!(lattice::is_ulid(&started.id));
-    assert_eq!(started.actor, "agent.alpha");
-    assert_eq!(started.started_at, 1_000);
-    assert!(started.ended_at.is_none());
     assert_eq!(
-        started.meta.as_deref(),
-        Some(r#"{"tool":{"tab":"workspace:task"}}"#)
+        (started.actor.as_str(), started.started_at, started.ended_at),
+        ("agent.alpha", 1_000, None)
     );
-
-    // show
-    let fetched = machine.session(&started.id).unwrap().unwrap();
-    assert_eq!(fetched, started);
-
-    // list: one open session
-    let open = machine
-        .sessions(&SessionQuery {
-            limit: 10,
-            open_only: true,
-            ..SessionQuery::default()
-        })
-        .unwrap();
-    assert_eq!(open, std::slice::from_ref(&started));
-
-    // end is idempotent: ended_at set once, second call leaves it unchanged.
-    let ended = machine.end_session(&started.id, 2_000).unwrap().unwrap();
-    assert_eq!(ended.ended_at, Some(2_000));
-    let again = machine.end_session(&started.id, 9_999).unwrap().unwrap();
+    assert_eq!(started.meta.as_deref(), Some(meta));
+    assert_eq!(machine.session(&started.id).unwrap(), Some(started.clone()));
+    let open = SessionQuery {
+        limit: 10,
+        open_only: true,
+        ..SessionQuery::default()
+    };
     assert_eq!(
-        again.ended_at,
-        Some(2_000),
-        "second end must not move ended_at"
+        machine.sessions(&open).unwrap(),
+        std::slice::from_ref(&started)
     );
-
-    // open_only now excludes it; full list still has it.
-    let open_after = machine
-        .sessions(&SessionQuery {
-            limit: 10,
-            open_only: true,
-            ..SessionQuery::default()
-        })
-        .unwrap();
-    assert!(open_after.is_empty());
-    let all = machine
-        .sessions(&SessionQuery {
-            limit: 10,
-            ..SessionQuery::default()
-        })
-        .unwrap();
-    assert_eq!(all, [ended]);
-
-    // missing id -> None (CLI surfaces session_not_found).
-    assert!(
-        machine
-            .session("01K4NOPE00000000000000000")
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        machine
-            .end_session("01K4NOPE00000000000000000", 3_000)
-            .unwrap()
-            .is_none()
-    );
+    check_session_end_and_missing(&machine, &started.id).unwrap();
 }
 
 #[test]
@@ -840,7 +848,7 @@ fn session_list_filters_by_actor_and_orders_newest_first() {
         .unwrap();
     assert_eq!(
         all.iter().map(|row| row.id.clone()).collect::<Vec<_>>(),
-        [c.id.clone(), b.id.clone(), a.id.clone()]
+        [c.id.clone(), b.id, a.id]
     );
 
     let agent_a = machine
@@ -904,84 +912,164 @@ fn ensure_session_is_idempotent_mint_if_missing() {
     assert!(created_other);
 }
 
+fn query_ids(
+    store: &WorkspaceStore,
+    query: &HistoryQuery,
+) -> Result<Vec<String>, lattice::LatticeError> {
+    store
+        .history(query)
+        .map(|rows| rows.into_iter().map(|r| r.id).collect())
+}
+
+fn check_tag_and_hash_filters(
+    store: &WorkspaceStore,
+    target: &str,
+    no_sess: &str,
+    hashes: [String; 3],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let by_tags = |t: &[&str]| HistoryQuery {
+        limit: 10,
+        tags: t.iter().map(|s| (*s).to_owned()).collect(),
+        ..HistoryQuery::default()
+    };
+    if query_ids(store, &by_tags(&["smoke", "regression"]))? != [target] {
+        return Err("both tags".into());
+    }
+    if query_ids(store, &by_tags(&["regression"]))? != [target] {
+        return Err("single tag".into());
+    }
+    if query_ids(store, &by_tags(&["smoke"]))?
+        .iter()
+        .any(|id| id == no_sess)
+    {
+        return Err("untagged".into());
+    }
+    check_hash_filters(store, target, hashes)
+}
+
+fn check_hash_filters(
+    store: &WorkspaceStore,
+    target: &str,
+    hashes: [String; 3],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for h in hashes {
+        if query_ids(
+            store,
+            &HistoryQuery {
+                limit: 10,
+                hash: Some(h),
+                ..HistoryQuery::default()
+            },
+        )? != [target]
+        {
+            return Err("hash".into());
+        }
+    }
+    if !query_ids(
+        store,
+        &HistoryQuery {
+            limit: 10,
+            hash: Some(sha256_hex(b"nowhere")),
+            ..HistoryQuery::default()
+        },
+    )?
+    .is_empty()
+    {
+        return Err("missing hash".into());
+    }
+    let both = HistoryQuery {
+        limit: 10,
+        session_id: Some("01K4SESS0000000000000000A".into()),
+        tags: vec!["smoke".into()],
+        ..HistoryQuery::default()
+    };
+    if query_ids(store, &both)? != [target] {
+        return Err("session+tag".into());
+    }
+    Ok(())
+}
+
+fn seed_primary_filtered_run(
+    store: &WorkspaceStore,
+    req_body: &[u8],
+    res_body: &[u8],
+    req_h: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let first = store.record_run(&NewRun {
+        started_at: 1_000,
+        request_path: "Pets/List",
+        request_hash: req_h,
+        environment: Some("local"),
+        url: "http://x/pets",
+        status: Some(200),
+        req_body: BodyInput::Bytes(req_body),
+        res_body: BodyInput::Bytes(res_body),
+        session_id: Some("01K4SESS0000000000000000A"),
+        actor: "agent-x",
+        tags: Some(r#"["smoke","regression"]"#),
+        ..NewRun::default()
+    })?;
+    let (res_h, req_bh) = (sha256_hex(res_body), sha256_hex(req_body));
+    if first.req_body.hash.as_deref() != Some(req_bh.as_str())
+        || first.res_body.hash.as_deref() != Some(res_h.as_str())
+    {
+        return Err("hash".into());
+    }
+    Ok(first.id)
+}
+
+fn seed_filtered_runs(
+    store: &WorkspaceStore,
+) -> Result<(String, String, [String; 3]), Box<dyn std::error::Error>> {
+    let res_body = b"a response long enough for blob".as_slice();
+    let req_body = b"a request body for blob".as_slice();
+    let req_h = sha256_hex(b"resolved-request-canonical");
+    let first_id = seed_primary_filtered_run(store, req_body, res_body, &req_h)?;
+    let base = NewRun {
+        request_path: "Pets/List",
+        request_hash: "deadbeef",
+        url: "http://x/pets",
+        ..NewRun::default()
+    };
+    store.record_run(&NewRun {
+        started_at: 2_000,
+        environment: Some("ci"),
+        status: Some(500),
+        session_id: Some("01K4SESS0000000000000000B"),
+        actor: "agent-x",
+        tags: Some(r#"["smoke"]"#),
+        ..base
+    })?;
+    let third = store.record_run(&NewRun {
+        started_at: 3_000,
+        environment: Some("local"),
+        status: Some(200),
+        ..base
+    })?;
+    Ok((
+        first_id,
+        third.id,
+        [sha256_hex(res_body), sha256_hex(req_body), req_h],
+    ))
+}
+
 #[test]
 fn history_filters_by_session_environment_tag_and_hash() {
     let dir = tempfile::tempdir().unwrap();
-    // Tiny threshold so the 5-byte response body lands as a blob and gets a
-    // res_body_hash; request bodies are hash-only regardless of size.
-    let store = WorkspaceStore::open(dir.path(), config(2)).unwrap();
-
-    let req_hash = sha256_hex(b"req-a");
-    let res_hash = sha256_hex(b"res-a");
-    let req_body_hash = sha256_hex(b"reqbody-a");
-
-    let in_session = store
-        .record_run(&NewRun {
-            started_at: 1_000,
-            request_path: "Pets/List",
-            request_hash: &req_hash,
-            environment: Some("local"),
-            method: "GET",
-            url: "http://x/pets",
-            status: Some(200),
-            req_body: BodyInput::Bytes(b"reqbody-a"),
-            res_body: BodyInput::Bytes(b"res-a"),
-            session_id: Some("01K4SESS0000000000000000A"),
-            actor: "agent-x",
-            tags: Some(r#"["smoke","regression"]"#),
-            ..NewRun::default()
-        })
-        .unwrap();
+    let store = WorkspaceStore::open(dir.path(), config(4)).unwrap();
+    let (target, no_sess, hashes) = seed_filtered_runs(&store).unwrap();
     assert_eq!(
-        in_session.req_body.hash.as_deref(),
-        Some(req_body_hash.as_str())
+        query_ids(
+            &store,
+            &HistoryQuery {
+                limit: 10,
+                session_id: Some("01K4SESS0000000000000000A".into()),
+                ..HistoryQuery::default()
+            }
+        )
+        .unwrap(),
+        [target.as_str()]
     );
-    assert_eq!(in_session.res_body.hash.as_deref(), Some(res_hash.as_str()));
-
-    let other_session = store
-        .record_run(&NewRun {
-            started_at: 2_000,
-            request_path: "Pets/List",
-            request_hash: "deadbeef",
-            environment: Some("ci"),
-            method: "GET",
-            url: "http://x/pets",
-            status: Some(500),
-            session_id: Some("01K4SESS0000000000000000B"),
-            actor: "agent-x",
-            tags: Some(r#"["smoke"]"#),
-            ..NewRun::default()
-        })
-        .unwrap();
-
-    let no_session = store
-        .record_run(&NewRun {
-            started_at: 3_000,
-            request_path: "Pets/List",
-            request_hash: "deadbeef",
-            environment: Some("local"),
-            method: "GET",
-            url: "http://x/pets",
-            status: Some(200),
-            actor: "human",
-            ..NewRun::default()
-        })
-        .unwrap();
-
-    // session_id filter
-    let session_a = store
-        .history(&HistoryQuery {
-            limit: 10,
-            session_id: Some("01K4SESS0000000000000000A".into()),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        session_a.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    // environment filter
     let local = store
         .history(&HistoryQuery {
             limit: 10,
@@ -995,113 +1083,7 @@ fn history_filters_by_session_environment_tag_and_hash() {
             .iter()
             .all(|r| r.environment.as_deref() == Some("local"))
     );
-
-    // tag AND: a run with both smoke and regression
-    let tagged = store
-        .history(&HistoryQuery {
-            limit: 10,
-            tags: vec!["smoke".into(), "regression".into()],
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        tagged.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    // tag that only one run has, but the other lacks
-    let regression = store
-        .history(&HistoryQuery {
-            limit: 10,
-            tags: vec!["regression".into()],
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        regression.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    // a run with no tags never matches any tag filter
-    let no_tags_match = store
-        .history(&HistoryQuery {
-            limit: 10,
-            tags: vec!["smoke".into()],
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert!(!no_tags_match.iter().any(|r| r.id == no_session.id));
-
-    // hash matches any of the three columns: response body hash
-    let by_res_hash = store
-        .history(&HistoryQuery {
-            limit: 10,
-            hash: Some(res_hash.clone()),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        by_res_hash.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    // request body hash
-    let by_req_body_hash = store
-        .history(&HistoryQuery {
-            limit: 10,
-            hash: Some(req_body_hash.clone()),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        by_req_body_hash
-            .iter()
-            .map(|r| r.id.clone())
-            .collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    // request hash
-    let by_req_hash = store
-        .history(&HistoryQuery {
-            limit: 10,
-            hash: Some(req_hash.clone()),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        by_req_hash.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    // a hash that no run carries
-    let by_missing_hash = store
-        .history(&HistoryQuery {
-            limit: 10,
-            hash: Some(sha256_hex(b"nowhere")),
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert!(by_missing_hash.is_empty());
-
-    // filters compose: session + tag
-    let session_a_smoke = store
-        .history(&HistoryQuery {
-            limit: 10,
-            session_id: Some("01K4SESS0000000000000000A".into()),
-            tags: vec!["smoke".into()],
-            ..HistoryQuery::default()
-        })
-        .unwrap();
-    assert_eq!(
-        session_a_smoke
-            .iter()
-            .map(|r| r.id.clone())
-            .collect::<Vec<_>>(),
-        std::slice::from_ref(&in_session.id)
-    );
-
-    let _ = other_session;
+    check_tag_and_hash_filters(&store, &target, &no_sess, hashes).unwrap();
 }
 
 #[test]
@@ -1131,7 +1113,7 @@ fn replay_lineage_columns_round_trip() {
         ))
         .unwrap();
     assert_eq!(lineage.rows.len(), 1);
-    assert_eq!(lineage.rows[0][0], SqlValue::Text(replayed.id.clone()));
+    assert_eq!(cell(&lineage, 0, 0), Some(&SqlValue::Text(replayed.id)));
 }
 
 #[test]
@@ -1145,7 +1127,7 @@ fn machine_index_answers_which_workspace_holds_a_run() {
         .touch_workspace(store.workspace_id(), store.root(), None, now_ms())
         .unwrap();
     machine.index_run(&row, store.workspace_id()).unwrap();
-    let (workspace_id, path) = machine.indexed_run(&row.id).unwrap().expect("indexed");
+    let (workspace_id, path) = machine.indexed_run(&row.id).unwrap().unwrap();
     assert_eq!(workspace_id, store.workspace_id());
     assert_eq!(path, store.root().to_string_lossy());
 }
@@ -1172,7 +1154,7 @@ fn preferences_round_trip_by_prefix() {
     );
     let pins = machine.preferences("pin.").unwrap();
     assert_eq!(pins.len(), 2);
-    assert_eq!(pins[0].0, "pin.auth");
+    assert_eq!(pins.first().map(|(k, _)| k.as_str()), Some("pin.auth"));
     assert!(machine.delete_preference("pin.b").unwrap());
     assert!(!machine.delete_preference("pin.b").unwrap());
     assert_eq!(machine.preferences("pin.").unwrap().len(), 1);

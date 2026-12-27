@@ -1041,12 +1041,13 @@ mod tests {
         assert!(
             ctx.machine
                 .set_environment_with(
-                    ctx.workspace_id,
-                    ctx.environment,
-                    "filled",
-                    "val",
-                    false,
-                    &ctx.plain_config
+                    lattice::EnvEntry::new(
+                        ctx.workspace_id,
+                        ctx.environment,
+                        "filled",
+                        lattice::EnvironmentValue::Plain("val")
+                    ),
+                    &ctx.plain_config,
                 )
                 .is_ok()
         );
@@ -1072,7 +1073,15 @@ mod tests {
         let plain_cfg = lattice::SecretConfig::keyring();
         assert!(
             machine
-                .set_environment_with(store.workspace_id(), "dev", "empty", "", false, &plain_cfg)
+                .set_environment_with(
+                    lattice::EnvEntry::new(
+                        store.workspace_id(),
+                        "dev",
+                        "empty",
+                        lattice::EnvironmentValue::Plain("")
+                    ),
+                    &plain_cfg
+                )
                 .is_ok()
         );
         let ctx = super::HydrateCtx {

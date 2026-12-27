@@ -35,6 +35,7 @@ sha2 = "0.11"
 toml = "1"
 
 [dev-dependencies]
+proptest.workspace = true
 rusqlite = { version = "0.42", features = ["bundled", "hooks"] }
 tempfile = "3"
 

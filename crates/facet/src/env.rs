@@ -14,7 +14,9 @@
 use std::io::{IsTerminal, Read};
 
 use facet_record::Zeroizing;
-use lattice::{LatticeConfig, LatticeError, MachineStore, SecretConfig};
+use lattice::{
+    EnvEntry, EnvironmentValue, LatticeConfig, LatticeError, MachineStore, SecretConfig,
+};
 use serde_json::{Value, json};
 
 use crate::{
@@ -80,13 +82,21 @@ fn set(args: &[String], stdin: &mut impl Read) -> Result<CommandOutput, FacetErr
     };
     let store = open_store(&root, &ConfigOverrides::default())?;
     let machine = open_machine(&store.config().clone())?;
-    if secret {
+    let env_val = if secret {
         // Fail before writing when the backend cannot hold a secret.
         SecretConfig::from_env()
             .map_err(|error| FacetError::lattice(LatticeError::Secret(error)))?;
-    }
+        EnvironmentValue::Secret(&value)
+    } else {
+        EnvironmentValue::Plain(&value)
+    };
     machine
-        .set_environment(store.workspace_id(), environment, name, &value, secret)
+        .set_environment(EnvEntry::new(
+            store.workspace_id(),
+            environment,
+            name,
+            env_val,
+        ))
         .map_err(FacetError::lattice)?;
     let row = machine
         .environments(store.workspace_id())

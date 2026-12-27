@@ -7,12 +7,13 @@ use std::{fmt, fs, path::Path};
 use serde::Deserialize;
 
 /// Default inline body threshold: 64 KiB. A guess until measured.
-pub const DEFAULT_INLINE_BODY_MAX: u64 = 64 * 1024;
+pub(crate) const DEFAULT_INLINE_BODY_MAX: u64 = 64 * 1024;
 /// Default `busy_timeout` in milliseconds.
-pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
+pub(crate) const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
 /// Run-history retention window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Retention {
     /// Never expire runs.
     Unlimited,
@@ -43,6 +44,7 @@ impl fmt::Display for Retention {
 /// Engine used for both workspace history and machine state.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Engine {
     /// Bundled SQLite, the default for existing installations.
     #[default]
@@ -91,6 +93,7 @@ impl Default for LatticeConfig {
 
 /// Configuration parse failure.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ConfigError {
     /// A byte-size string such as `64KiB` could not be parsed.
     InvalidByteSize(String),
@@ -143,6 +146,11 @@ struct LatticeSection {
 impl LatticeConfig {
     /// Loads the machine file (if any) and then the workspace file (if any)
     /// over the built-in default.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] when an existing machine or workspace config
+    /// file cannot be read or fails to parse.
     pub fn load(workspace_root: &Path) -> Result<Self, ConfigError> {
         let mut config = Self::default();
         if let Some(dir) = crate::machine_config_dir() {
@@ -157,6 +165,11 @@ impl LatticeConfig {
     }
 
     /// Applies a config file when it exists. A missing file is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Io`] if reading fails with an error other than
+    /// `NotFound`, or a parse error if the file content is invalid.
     pub fn apply_file(&mut self, path: &Path) -> Result<(), ConfigError> {
         match fs::read_to_string(path) {
             Ok(source) => self.apply_source(&source),
@@ -166,22 +179,31 @@ impl LatticeConfig {
     }
 
     /// Applies a TOML document over the current values.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the TOML is malformed or any field value is
+    /// invalid.
     pub fn apply_source(&mut self, source: &str) -> Result<(), ConfigError> {
         let file: ConfigFile =
             toml::from_str(source).map_err(|error| ConfigError::Toml(error.to_string()))?;
-        if let Some(value) = file.lattice.engine {
+        self.apply_section(file.lattice)
+    }
+
+    fn apply_section(&mut self, section: LatticeSection) -> Result<(), ConfigError> {
+        if let Some(value) = section.engine {
             self.engine = value;
         }
-        if let Some(value) = file.lattice.inline_body_max {
+        if let Some(value) = section.inline_body_max {
             self.inline_body_max = parse_byte_size(&value)?;
         }
-        if let Some(value) = file.lattice.history_retention {
+        if let Some(value) = section.history_retention {
             self.history_retention = parse_retention(&value)?;
         }
-        if let Some(value) = file.lattice.wal {
+        if let Some(value) = section.wal {
             self.wal = value;
         }
-        if let Some(value) = file.lattice.busy_timeout_ms {
+        if let Some(value) = section.busy_timeout_ms {
             self.busy_timeout_ms = value;
         }
         Ok(())
@@ -189,6 +211,11 @@ impl LatticeConfig {
 }
 
 /// Parses `64KiB`, `1MiB`, `2GiB`, `4096`, or `0` into bytes.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::InvalidByteSize`] for malformed numbers, unknown
+/// units, or overflow.
 pub fn parse_byte_size(value: &str) -> Result<u64, ConfigError> {
     let trimmed = value.trim();
     let split = trimmed
@@ -211,6 +238,11 @@ pub fn parse_byte_size(value: &str) -> Result<u64, ConfigError> {
 }
 
 /// Parses `unlimited` or `<days>d`.
+///
+/// # Errors
+///
+/// Returns [`ConfigError::InvalidRetention`] when `value` is neither
+/// `unlimited` nor a positive integer followed by `d`.
 pub fn parse_retention(value: &str) -> Result<Retention, ConfigError> {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("unlimited") {
@@ -226,45 +258,86 @@ pub fn parse_retention(value: &str) -> Result<Retention, ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LatticeConfig, Retention, parse_byte_size, parse_retention};
+    use super::{ConfigError, Engine, LatticeConfig, Retention, parse_byte_size, parse_retention};
 
     #[test]
     fn parses_human_byte_sizes() {
         assert_eq!(parse_byte_size("64KiB").unwrap(), 65_536);
         assert_eq!(parse_byte_size("1 MiB").unwrap(), 1_048_576);
+        assert_eq!(parse_byte_size("2GiB").unwrap(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("3k").unwrap(), 3 * 1024);
+        assert_eq!(parse_byte_size("4b").unwrap(), 4);
         assert_eq!(parse_byte_size("0").unwrap(), 0);
         assert_eq!(parse_byte_size("4096").unwrap(), 4096);
         assert!(parse_byte_size("lots").is_err());
         assert!(parse_byte_size("1TB").is_err());
+        assert!(parse_byte_size("18446744073709551615GiB").is_err());
     }
 
     #[test]
-    fn parses_retention() {
-        assert_eq!(parse_retention("unlimited").unwrap(), Retention::Unlimited);
+    fn parses_and_formats_retention_and_engine() {
+        assert_eq!(parse_retention("UNLIMITED").unwrap(), Retention::Unlimited);
+        assert_eq!(Retention::Unlimited.window_ms(), None);
+        assert_eq!(Retention::Unlimited.to_string(), "unlimited");
         assert_eq!(parse_retention("30d").unwrap(), Retention::Days(30));
+        assert_eq!(Retention::Days(30).window_ms(), Some(30 * 86_400_000));
+        assert_eq!(Retention::Days(30).to_string(), "30d");
         assert!(parse_retention("0d").is_err());
         assert!(parse_retention("30").is_err());
+        assert_eq!(Engine::Sqlite.as_str(), "sqlite");
+        assert_eq!(Engine::Turso.as_str(), "turso");
     }
 
     #[test]
-    fn applies_toml_over_defaults() {
+    fn applies_toml_and_files_over_defaults() {
         let mut config = LatticeConfig::default();
         config
             .apply_source(
-                "[lattice]\ninline_body_max = \"1MiB\"\nhistory_retention = \"90d\"\nwal = false\n",
+                "[lattice]\ninline_body_max = \"1MiB\"\nhistory_retention = \"90d\"\nwal = false\nbusy_timeout_ms = 2500\n",
             )
             .unwrap();
         assert_eq!(config.inline_body_max, 1_048_576);
         assert_eq!(config.history_retention, Retention::Days(90));
         assert!(!config.wal);
-        assert_eq!(config.busy_timeout_ms, 5_000);
+        assert_eq!(config.busy_timeout_ms, 2_500);
+
+        let dir = tempfile::tempdir().unwrap();
+        config.apply_file(&dir.path().join("missing.toml")).unwrap();
+        assert!(config.apply_file(dir.path()).is_err());
+        let file = dir.path().join("config.toml");
+        std::fs::write(&file, "[lattice]\nwal = true\n").unwrap();
+        config.apply_file(&file).unwrap();
+        assert!(config.wal);
+        assert!(
+            config
+                .apply_source("[lattice]\ninline_body_max = \"bad\"\n")
+                .is_err()
+        );
+        assert!(
+            config
+                .apply_source("[lattice]\nhistory_retention = \"0d\"\n")
+                .is_err()
+        );
     }
 
     #[test]
-    fn empty_document_keeps_defaults() {
+    fn empty_document_and_error_display_behave_cleanly() {
         let mut config = LatticeConfig::default();
         config.apply_source("").unwrap();
         assert_eq!(config, LatticeConfig::default());
+        assert_eq!(config.inline_body_max, 65_536);
+        assert!(
+            ConfigError::InvalidByteSize("x".into())
+                .to_string()
+                .contains("x")
+        );
+        assert!(
+            ConfigError::InvalidRetention("y".into())
+                .to_string()
+                .contains("y")
+        );
+        assert!(ConfigError::Toml("z".into()).to_string().contains("z"));
+        assert!(ConfigError::Io("w".into()).to_string().contains("w"));
     }
 }
 

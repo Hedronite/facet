@@ -80,6 +80,43 @@ pub struct SessionQuery {
     pub open_only: bool,
 }
 
+/// Whether an environment entry is stored as plaintext or via the secrets layer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum EnvironmentValue<'a> {
+    /// Stored directly in the `value` column.
+    Plain(&'a str),
+    /// Stored via the secrets layer with a reference in `secret_ref`.
+    Secret(&'a str),
+}
+
+/// Parameters for persisting one environment variable entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EnvEntry<'a> {
+    workspace_id: &'a str,
+    name: &'a str,
+    key: &'a str,
+    value: EnvironmentValue<'a>,
+}
+
+impl<'a> EnvEntry<'a> {
+    /// Builds a validated parameter bundle for persisting an environment row.
+    #[must_use]
+    pub fn new(
+        workspace_id: &'a str,
+        name: &'a str,
+        key: &'a str,
+        value: EnvironmentValue<'a>,
+    ) -> Self {
+        Self {
+            workspace_id,
+            name,
+            key,
+            value,
+        }
+    }
+}
+
 /// An open machine store.
 #[derive(Debug)]
 pub struct MachineStore {
@@ -89,6 +126,11 @@ pub struct MachineStore {
 
 impl MachineStore {
     /// Opens (creating when needed) the machine store in the data directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError::NoDataDir`] if no data directory can be
+    /// resolved, or an I/O or SQLite error on open/migration failure.
     pub fn open(config: &LatticeConfig) -> Result<Self, LatticeError> {
         let dir = machine_data_dir().ok_or(LatticeError::NoDataDir)?;
         fs::create_dir_all(&dir).map_err(|error| io_error(&dir, error))?;
@@ -96,6 +138,10 @@ impl MachineStore {
     }
 
     /// Opens (creating when needed) a machine store at an explicit path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the database cannot be opened or migrated.
     pub fn open_at(path: &Path, config: &LatticeConfig) -> Result<Self, LatticeError> {
         let conn = open_connection(path, config)?;
         migrate(&conn, MACHINE_MIGRATIONS)?;
@@ -118,6 +164,10 @@ impl MachineStore {
     }
 
     /// Highest applied migration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn schema_version(&self) -> Result<i64, LatticeError> {
         self.conn.query_row(
             "SELECT coalesce(max(version), 0) FROM schema_version",
@@ -127,6 +177,10 @@ impl MachineStore {
     }
 
     /// Registers or refreshes a workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the upsert fails.
     pub fn touch_workspace(
         &self,
         id: &str,
@@ -144,6 +198,10 @@ impl MachineStore {
     }
 
     /// Writes the cross-workspace pointer row for a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the insert fails.
     pub fn index_run(&self, run: &RunRow, workspace_id: &str) -> Result<(), LatticeError> {
         self.conn.execute(
             "INSERT OR REPLACE INTO run_index (run_id, workspace_id, started_at, request_path, status, duration_ms, actor) \
@@ -162,6 +220,10 @@ impl MachineStore {
     }
 
     /// Registered workspaces, most recently seen first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn workspaces(&self) -> Result<Vec<WorkspaceRow>, LatticeError> {
         let mut statement = self.conn.prepare(
             "SELECT id, path, name, last_seen FROM workspaces ORDER BY last_seen DESC, id",
@@ -182,6 +244,10 @@ impl MachineStore {
     /// The workspace (`id`, last known path) the index knows a run under,
     /// or `None`. One query; `facet replay` uses it as a breadcrumb when a
     /// run id belongs to another workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn indexed_run(&self, run_id: &str) -> Result<Option<(String, String)>, LatticeError> {
         match self.conn.query_row(
             "SELECT run_index.workspace_id, coalesce(workspaces.path, '') FROM run_index \
@@ -197,6 +263,10 @@ impl MachineStore {
     }
 
     /// Total pointer rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn count_indexed_runs(&self) -> Result<i64, LatticeError> {
         self.conn
             .query_row("SELECT count(*) FROM run_index", [], |row| row.get(0))
@@ -205,6 +275,10 @@ impl MachineStore {
     // ----- Sessions (Goal 1) --------------------------------------------
 
     /// Starts a new session, returning the row. The id is a fresh ULID.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the insert fails.
     pub fn start_session(
         &self,
         actor: &str,
@@ -230,6 +304,10 @@ impl MachineStore {
     /// exists yet. Returns `true` when a row was created, `false` when one
     /// already existed (in which case nothing is written). Used by
     /// `facet-record` when `FACET_SESSION` is set on a run.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the insert fails.
     pub fn ensure_session(&self, id: &str, actor: &str, now: i64) -> Result<bool, LatticeError> {
         let inserted = self.conn.execute(
             "INSERT OR IGNORE INTO sessions (id, actor, started_at, ended_at, meta) \
@@ -242,6 +320,10 @@ impl MachineStore {
     /// Ends a session. Idempotent: calling this on an already-ended session
     /// leaves `ended_at` unchanged and returns the row. Returns `None` when
     /// no session with `id` exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the update or follow-up read fails.
     pub fn end_session(&self, id: &str, now: i64) -> Result<Option<SessionRow>, LatticeError> {
         self.conn.execute(
             "UPDATE sessions SET ended_at = ?2 WHERE id = ?1 AND ended_at IS NULL",
@@ -251,6 +333,10 @@ impl MachineStore {
     }
 
     /// Fetches one session by id, or `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn session(&self, id: &str) -> Result<Option<SessionRow>, LatticeError> {
         let row = match self.conn.query_row(
             "SELECT id, actor, started_at, ended_at, meta FROM sessions WHERE id = ?1",
@@ -265,6 +351,10 @@ impl MachineStore {
     }
 
     /// Lists sessions newest first, optionally filtered by actor and open state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn sessions(&self, query: &SessionQuery) -> Result<Vec<SessionRow>, LatticeError> {
         let mut sql = String::from("SELECT id, actor, started_at, ended_at, meta FROM sessions");
         let mut clauses = Vec::new();
@@ -297,6 +387,10 @@ impl MachineStore {
     // ----- Preferences (pins first; TUI-private state later) -------------
 
     /// Sets one preference. `value` is JSON text; the caller owns its shape.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the upsert fails.
     pub fn set_preference(&self, key: &str, value: &str) -> Result<(), LatticeError> {
         self.conn.execute(
             "INSERT INTO preferences (key, value) VALUES (?1, ?2) \
@@ -307,6 +401,10 @@ impl MachineStore {
     }
 
     /// Reads one preference's JSON text, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn preference(&self, key: &str) -> Result<Option<String>, LatticeError> {
         match self.conn.query_row(
             "SELECT value FROM preferences WHERE key = ?1",
@@ -320,6 +418,10 @@ impl MachineStore {
     }
 
     /// All `(key, value)` pairs whose key starts with `prefix`, sorted by key.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn preferences(&self, prefix: &str) -> Result<Vec<(String, String)>, LatticeError> {
         let mut statement = self.conn.prepare(
             "SELECT key, value FROM preferences WHERE substr(key, 1, ?1) = ?2 ORDER BY key",
@@ -334,6 +436,10 @@ impl MachineStore {
     }
 
     /// Deletes one preference; `false` when it was not set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the delete fails.
     pub fn delete_preference(&self, key: &str) -> Result<bool, LatticeError> {
         let removed = self
             .conn
@@ -343,92 +449,81 @@ impl MachineStore {
 
     // ----- Environments --------------------------------------------------
 
-    /// Sets one environment value for a workspace. When `secret` is true the
-    /// value is routed through the secrets layer (OS keyring by default,
-    /// encrypted under `FACET_SECRET_KEY` in headless mode) and the row stores
-    /// a `secret_ref`; otherwise the value is stored in plaintext in `value`.
+    /// Sets one environment value for a workspace. Secret entries route
+    /// through the secrets layer (OS keyring by default, encrypted under
+    /// `FACET_SECRET_KEY` in headless mode); plain entries store `value`
+    /// directly.
     ///
     /// Replacing an existing entry cleans up the previous secret reference
     /// (keyring entry deleted, encrypted blob dropped with the old row).
-    pub fn set_environment(
-        &self,
-        workspace_id: &str,
-        name: &str,
-        key: &str,
-        value: &str,
-        secret: bool,
-    ) -> Result<(), LatticeError> {
-        self.set_environment_with(
-            workspace_id,
-            name,
-            key,
-            value,
-            secret,
-            &SecretConfig::from_env()?,
-        )
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if secret configuration, storage, or the
+    /// database upsert fails.
+    pub fn set_environment(&self, entry: EnvEntry<'_>) -> Result<(), LatticeError> {
+        self.set_environment_with(entry, &SecretConfig::from_env()?)
     }
 
     /// [`Self::set_environment`] with an explicit secrets config (for tests).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the environment update takes one argument per persisted axis"
-    )]
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if secret storage or the database upsert fails.
     pub fn set_environment_with(
         &self,
-        workspace_id: &str,
-        name: &str,
-        key: &str,
-        value: &str,
-        secret: bool,
+        entry: EnvEntry<'_>,
         config: &SecretConfig,
     ) -> Result<(), LatticeError> {
         let now = crate::now_ms();
-        let old_ref: Option<String> = match self.conn.query_row(
-            "SELECT secret_ref FROM environments WHERE workspace_id = ?1 AND name = ?2 AND key = ?3",
-            params![workspace_id, name, key],
-            |row| row.get::<Option<String>>(0),
-        ) {
-            Ok(value) => value,
-            Err(LatticeError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => None,
-            Err(other) => return Err(other),
-        };
-
-        let (stored_value, stored_ref): (Option<String>, Option<String>) = if secret {
-            let StoredSecret { reference, .. } = put_secret_with(value, config)?;
-            // Drop the old keyring entry if the previous row held one.
-            if let Some(previous) = &old_ref
-                && backend_of(previous).is_some()
-                && previous != &reference
-            {
-                let _ = delete_secret_with(previous, config);
-            }
-            (None, Some(reference))
-        } else {
-            // Downgrading from secret to plain: clean up the old secret.
-            if let Some(previous) = &old_ref
-                && backend_of(previous).is_some()
-            {
-                let _ = delete_secret_with(previous, config);
-            }
-            (Some(value.to_owned()), None)
-        };
-
+        let old_ref = self.lookup_secret_ref(entry.workspace_id, entry.name, entry.key)?;
+        let (stored_value, stored_ref) = store_env_value(entry.value, old_ref.as_deref(), config)?;
         self.conn.execute(
             "INSERT INTO environments (workspace_id, name, key, value, secret_ref, updated_at) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
              ON CONFLICT(workspace_id, name, key) DO UPDATE SET \
              value = excluded.value, secret_ref = excluded.secret_ref, updated_at = excluded.updated_at",
-            params![workspace_id, name, key, stored_value, stored_ref, now],
+            params![
+                entry.workspace_id,
+                entry.name,
+                entry.key,
+                stored_value,
+                stored_ref,
+                now
+            ],
         )?;
         Ok(())
+    }
+
+    fn lookup_secret_ref(
+        &self,
+        workspace_id: &str,
+        name: &str,
+        key: &str,
+    ) -> Result<Option<String>, LatticeError> {
+        match self.conn.query_row(
+            "SELECT secret_ref FROM environments \
+             WHERE workspace_id = ?1 AND name = ?2 AND key = ?3",
+            params![workspace_id, name, key],
+            |row| row.get::<Option<String>>(0),
+        ) {
+            Ok(value) => Ok(value),
+            Err(LatticeError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => Ok(None),
+            Err(other) => Err(other),
+        }
     }
 
     /// Reads one environment value, resolving secrets through the secrets
     /// layer. Returns `None` when the row is absent. Every value the store
     /// hands out is `Zeroizing`, whether the row is plaintext or a
     /// `secret_ref`. A secret whose backend is unavailable (for example an
-    /// encrypted ref with no `FACET_SECRET_KEY`) surfaces as [`SecretError`]
-    /// wrapped in [`LatticeError::Secret`].
+    /// encrypted ref with no `FACET_SECRET_KEY`) surfaces as
+    /// [`crate::SecretError`] wrapped in [`LatticeError::Secret`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the database query or secret resolution
+    /// fails.
     pub fn environment(
         &self,
         workspace_id: &str,
@@ -439,6 +534,11 @@ impl MachineStore {
     }
 
     /// [`Self::environment`] with an explicit secrets config (for tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the database query or secret resolution
+    /// fails.
     pub fn environment_with(
         &self,
         workspace_id: &str,
@@ -468,6 +568,10 @@ impl MachineStore {
     /// Lists environment entries for a workspace as metadata only: name, key,
     /// whether the value is a secret, and `updated_at`. Secret values are
     /// never returned here; resolve them with [`Self::environment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the query fails.
     pub fn environments(&self, workspace_id: &str) -> Result<Vec<EnvironmentRow>, LatticeError> {
         let mut statement = self.conn.prepare(
             "SELECT name, key, secret_ref IS NOT NULL AND secret_ref != '', updated_at \
@@ -490,6 +594,11 @@ impl MachineStore {
     /// Deletes one environment entry, also removing its secret from the
     /// keyring when it was a keyring-backed secret. Missing rows are not an
     /// error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if secret configuration or the database
+    /// delete fails.
     pub fn delete_environment(
         &self,
         workspace_id: &str,
@@ -500,6 +609,10 @@ impl MachineStore {
     }
 
     /// [`Self::delete_environment`] with an explicit secrets config (for tests).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LatticeError`] if the database lookup or delete fails.
     pub fn delete_environment_with(
         &self,
         workspace_id: &str,
@@ -507,29 +620,47 @@ impl MachineStore {
         key: &str,
         config: &SecretConfig,
     ) -> Result<bool, LatticeError> {
-        let secret_ref: Option<String> = match self.conn.query_row(
-            "SELECT secret_ref FROM environments \
-             WHERE workspace_id = ?1 AND name = ?2 AND key = ?3",
-            params![workspace_id, name, key],
-            |row| row.get::<Option<String>>(0),
-        ) {
-            Ok(value) => value,
-            Err(LatticeError::Sqlite(rusqlite::Error::QueryReturnedNoRows)) => None,
-            Err(other) => return Err(other),
-        };
+        let secret_ref = self.lookup_secret_ref(workspace_id, name, key)?;
         let removed = self.conn.execute(
             "DELETE FROM environments WHERE workspace_id = ?1 AND name = ?2 AND key = ?3",
             params![workspace_id, name, key],
         )?;
-        if removed > 0
-            && let Some(reference) = &secret_ref
-            && backend_of(reference).is_some()
-        {
-            // Best effort: a missing keyring entry is not an error.
-            let _ = delete_secret_with(reference, config);
+        let deleted = removed > 0;
+        if deleted {
+            let _ = cleanup_secret_ref(secret_ref.as_deref(), None, config);
         }
-        Ok(removed > 0)
+        Ok(deleted)
     }
+}
+
+fn store_env_value(
+    value: EnvironmentValue<'_>,
+    old_ref: Option<&str>,
+    config: &SecretConfig,
+) -> Result<(Option<String>, Option<String>), LatticeError> {
+    match value {
+        EnvironmentValue::Secret(secret) => {
+            let StoredSecret { reference, .. } = put_secret_with(secret, config)?;
+            let _ = cleanup_secret_ref(old_ref, Some(&reference), config);
+            Ok((None, Some(reference)))
+        }
+        EnvironmentValue::Plain(plain) => {
+            let _ = cleanup_secret_ref(old_ref, None, config);
+            Ok((Some(plain.to_owned()), None))
+        }
+    }
+}
+
+fn cleanup_secret_ref(old_ref: Option<&str>, keep: Option<&str>, config: &SecretConfig) -> bool {
+    if let Some(previous) = old_ref
+        && backend_of(previous).is_some()
+        && keep != Some(previous)
+    {
+        // Best effort: a missing keyring entry is not an error.
+        drop(delete_secret_with(previous, config));
+        return true;
+    }
+    false
 }
 
 /// One row of `environments` as metadata (never carries a secret value).
@@ -553,4 +684,116 @@ fn row_to_session(row: &Row) -> rusqlite::Result<SessionRow> {
         ended_at: row.get(3)?,
         meta: row.get(4)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EnvEntry, EnvironmentValue, MachineStore, machine_config_dir, machine_data_dir};
+    use crate::{Engine, LatticeConfig, SECRET_KEY_ENV};
+
+    fn run_machine_store_child(dir: &std::path::Path) {
+        assert_eq!(machine_data_dir(), Some(dir.to_path_buf()));
+        assert_eq!(machine_config_dir(), Some(dir.to_path_buf()));
+        let store = MachineStore::open(&LatticeConfig::default()).unwrap();
+        assert_eq!(store.path(), dir.join(crate::DB_FILE));
+        assert_eq!(store.engine(), Engine::Sqlite);
+        let entry = EnvEntry::new("ws-1", "dev", "TOK", EnvironmentValue::Secret("shh"));
+        store.set_environment(entry).unwrap();
+        assert_eq!(
+            store
+                .environment("ws-1", "dev", "TOK")
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("shh")
+        );
+        assert!(store.delete_environment("ws-1", "dev", "TOK").unwrap());
+    }
+
+    #[test]
+    fn machine_store_accessors_and_env_wrappers_work() {
+        if let Some(dir) = std::env::var_os("FACET_LATTICE_MACHINE_TEST_DIR") {
+            run_machine_store_child(std::path::Path::new(&dir));
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "machine::tests::machine_store_accessors_and_env_wrappers_work",
+            ])
+            .env("FACET_LATTICE_MACHINE_TEST_DIR", tmp.path())
+            .env("FACET_DATA_DIR", tmp.path())
+            .env("FACET_CONFIG_DIR", tmp.path())
+            .env(SECRET_KEY_ENV, "machine-test-key")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn machine_store_environment_cleanup_and_missing_row_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            MachineStore::open_at(&tmp.path().join("m.db"), &LatticeConfig::default()).unwrap();
+        let cfg = crate::SecretConfig::encrypted(b"k");
+        assert_eq!(
+            store
+                .environment_with("ws", "dev", "MISSING", &cfg)
+                .unwrap(),
+            None
+        );
+        assert!(
+            !store
+                .delete_environment_with("ws", "dev", "MISSING", &cfg)
+                .unwrap()
+        );
+        let first = EnvEntry::new("ws", "dev", "K", EnvironmentValue::Secret("one"));
+        store.set_environment_with(first, &cfg).unwrap();
+        let second = EnvEntry::new("ws", "dev", "K", EnvironmentValue::Secret("two"));
+        store.set_environment_with(second, &cfg).unwrap();
+        assert_eq!(
+            store
+                .environment_with("ws", "dev", "K", &cfg)
+                .unwrap()
+                .as_deref()
+                .map(String::as_str),
+            Some("two")
+        );
+    }
+
+    #[test]
+    fn lookup_and_cleanup_secret_ref_behave_explicitly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store =
+            MachineStore::open_at(&tmp.path().join("m.db"), &LatticeConfig::default()).unwrap();
+        let cfg = crate::SecretConfig::encrypted(b"k");
+        let entry = EnvEntry::new("ws", "dev", "K", EnvironmentValue::Secret("val"));
+        store.set_environment_with(entry, &cfg).unwrap();
+        assert!(
+            store
+                .lookup_secret_ref("ws", "dev", "K")
+                .unwrap()
+                .is_some_and(|r| r.starts_with("enc:v1:"))
+        );
+        assert_eq!(store.lookup_secret_ref("ws", "dev", "NOPE").unwrap(), None);
+        assert!(!super::cleanup_secret_ref(None, None, &cfg));
+        assert!(!super::cleanup_secret_ref(Some("plain"), None, &cfg));
+        assert!(!super::cleanup_secret_ref(
+            Some("enc:v1:a"),
+            Some("enc:v1:a"),
+            &cfg
+        ));
+        assert!(super::cleanup_secret_ref(
+            Some("enc:v1:a"),
+            Some("enc:v1:b"),
+            &cfg
+        ));
+        assert!(super::cleanup_secret_ref(Some("enc:v1:a"), None, &cfg));
+    }
 }
