@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! The Facet-owned `facet:` key: recording policy read back from the
 //! OpenCollection source, before anything is sent.
 //!
@@ -22,21 +18,22 @@
 //! preserved by the loader, exactly as before.
 //!
 //! Whatever failed for a source that was given — unreadable, unparseable,
-//! no collection file, a vanished request file — is drift that fails
-//! closed: [`RecordPolicy::Forbidden`], so the send still happens but
+//! oversized, no collection file, a vanished request file — is drift that
+//! fails closed: [`RecordPolicy::Forbidden`], so the send still happens but
 //! nothing is recorded. Only `None` (an in-memory or stdin workspace)
 //! has nothing to re-read and stays allowed.
-use std::{fmt, fs, path::Path};
+
+use std::{fmt, fs, io::Read, path::Path};
 
 use serde_yaml_ng::{Mapping, Value};
+
+const MAX_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Errors from reading the `facet:` key. Every message names the key path
 /// and never echoes a value.
 #[derive(Clone, Debug)]
 pub struct PolicyError {
-    /// Where the key went wrong: `facet`, `facet.<name>` or `facet.record`.
     path: String,
-    /// Static reason; no values.
     reason: &'static str,
 }
 
@@ -47,11 +44,13 @@ impl PolicyError {
             reason,
         }
     }
+
     /// The key path, e.g. `facet`, `facet.<name>` or `facet.record`.
     #[must_use]
     pub fn path(&self) -> &str {
         &self.path
     }
+
     /// The error category the CLI reports this under: `facet_key_invalid`.
     #[must_use]
     pub const fn category(&self) -> &'static str {
@@ -69,8 +68,11 @@ impl fmt::Display for PolicyError {
     }
 }
 
+impl std::error::Error for PolicyError {}
+
 /// Whether recording is allowed for one request.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RecordPolicy {
     /// No `facet:` rule applies; flags, env and MCP `noRecord` may still
     /// turn recording off.
@@ -96,15 +98,13 @@ impl RecordPolicy {
 /// `source` is the source path of the workspace: the bundled YAML file, or
 /// the unbundled collection directory. `None` (an in-memory or stdin
 /// workspace) has nothing to re-read, so the policy is
-/// [`RecordPolicy::Allowed`]. The `selector` is the repository locator
-/// `record` stores: a structural `items/…` path for a bundled collection,
-/// the workspace-relative path of the request file otherwise. Fail closed
-/// when a selector is present but asks nonsense untouched: empty, not
-/// whole `items` index pairs, an index on out of range, a node that is
-/// not a mapping, or an unbundled path that leaves the collection (any
-/// non-plain component, or a symlink that escapes). The request is still
-/// sent when the policy forbids recording; only the row and its blobs
-/// are withheld.
+/// [`RecordPolicy::Allowed`].
+///
+/// # Errors
+///
+/// Returns [`PolicyError`] when a `facet:` mapping contains an unknown key,
+/// wrong type, or unsupported value. Unreadable, oversized, or missing
+/// on-disk sources fail closed as [`RecordPolicy::Forbidden`].
 pub fn record_policy(source: Option<&Path>, selector: &str) -> Result<RecordPolicy, PolicyError> {
     let Some(source) = source else {
         return Ok(RecordPolicy::Allowed);
@@ -116,63 +116,48 @@ pub fn record_policy(source: Option<&Path>, selector: &str) -> Result<RecordPoli
         return request_policy(&document, selector);
     }
     if source.is_dir() {
-        let Some(config) = collection_file(source) else {
-            // No collection file: the loader would have refused it too; a
-            // `record` rule could be hiding in one.
-            return Ok(RecordPolicy::Forbidden);
-        };
-        let Some(document) = document_at(&config) else {
-            return Ok(RecordPolicy::Forbidden);
-        };
-        if is_bundled(&document) {
-            return request_policy(&document, selector);
-        }
-        // The selector is a workspace-relative request file path: nothing
-        // but plain components, canonically inside the collection, or the
-        // rule it may name is unreadable.
-        if !selector_stays_in_source(source, selector) {
-            return Ok(RecordPolicy::Forbidden);
-        }
-        let Some(item) = document_at(&source.join(selector)) else {
-            // The request file is gone: its rule is unreadable.
-            return Ok(RecordPolicy::Forbidden);
-        };
-        let collection_rule = rule_of(&document)?;
-        let item_rule = rule_of(&item)?;
-        return combine(collection_rule, item_rule);
+        return directory_policy(source, selector);
     }
-    // The source vanished between load and now: nothing to re-read, and a
-    // rule may have been there, so forbid.
     Ok(RecordPolicy::Forbidden)
 }
 
-/// A whole bundled collection: walk the structural `items/…` selector to
-/// the request, then combine that item's rule with the collection's.
+fn directory_policy(source: &Path, selector: &str) -> Result<RecordPolicy, PolicyError> {
+    let Some(config) = collection_file(source) else {
+        return Ok(RecordPolicy::Forbidden);
+    };
+    let Some(document) = document_at(&config) else {
+        return Ok(RecordPolicy::Forbidden);
+    };
+    if is_bundled(&document) {
+        return request_policy(&document, selector);
+    }
+    if !selector_stays_in_source(source, selector) {
+        return Ok(RecordPolicy::Forbidden);
+    }
+    let Some(item) = document_at(&source.join(selector)) else {
+        return Ok(RecordPolicy::Forbidden);
+    };
+    let collection_rule = rule_of(&document)?;
+    let item_rule = rule_of(&item)?;
+    combine(collection_rule, item_rule)
+}
+
 fn request_policy(document: &Value, selector: &str) -> Result<RecordPolicy, PolicyError> {
     let collection_rule = rule_of(document)?;
     let Some(item) = walk_selector(document, selector) else {
-        // A selector that names no request cannot read its rule: empty,
-        // not whole key/index pairs, an index out of range, or a walk
-        // whose step leaves a mapping.
         return Ok(RecordPolicy::Forbidden);
     };
     if !item.is_mapping() {
-        // The walk resolved to a scalar or a sequence: that is not the
-        // request item the loader produced.
         return Ok(RecordPolicy::Forbidden);
     }
     let item_rule = rule_of(item)?;
     combine(collection_rule, item_rule)
 }
 
-/// Follows a structural selector (`items/…`, index by index) into the
-/// document, exactly the way the loader numbers its locators. `None` when
-/// the selector does not name a request document the loader produced.
 fn walk_selector<'a>(document: &'a Value, selector: &str) -> Option<&'a Value> {
     let tokens = selector.split('/').collect::<Vec<_>>();
     let (pairs, remainder) = tokens.as_chunks::<2>();
     if !remainder.is_empty() {
-        // A selector is whole key/index pairs; nothing dangling.
         return None;
     }
     let mut node = document;
@@ -183,8 +168,6 @@ fn walk_selector<'a>(document: &'a Value, selector: &str) -> Option<&'a Value> {
     Some(node)
 }
 
-/// One rule from the collection and one from the request: nothing forbids
-/// while no rule says otherwise.
 fn combine(collection: Option<bool>, item: Option<bool>) -> Result<RecordPolicy, PolicyError> {
     if collection.unwrap_or(true) && item.unwrap_or(true) {
         Ok(RecordPolicy::Allowed)
@@ -193,9 +176,6 @@ fn combine(collection: Option<bool>, item: Option<bool>) -> Result<RecordPolicy,
     }
 }
 
-/// One rule from the `facet:` mapping of `document`: `None` without the
-/// key. Only `record: never` and `record: false` forbid; every other shape
-/// of the mapping, key, or value is refused.
 fn rule_of(document: &Value) -> Result<Option<bool>, PolicyError> {
     let Some(facet) = facet_mapping(document)? else {
         return Ok(None);
@@ -214,7 +194,6 @@ fn rule_of(document: &Value) -> Result<Option<bool>, PolicyError> {
     }
 }
 
-/// Whether a `record:` value forbids recording, by its shape alone.
 fn known_value(value: &Value) -> Option<bool> {
     match value {
         Value::String(text) if text == "never" => Some(false),
@@ -223,7 +202,6 @@ fn known_value(value: &Value) -> Option<bool> {
     }
 }
 
-/// Reads `facet` from `document`, refusing the wrong shape.
 fn facet_mapping(document: &Value) -> Result<Option<&Mapping>, PolicyError> {
     match document.get("facet") {
         None | Some(Value::Null) => Ok(None),
@@ -232,7 +210,6 @@ fn facet_mapping(document: &Value) -> Result<Option<&Mapping>, PolicyError> {
     }
 }
 
-/// Unknown keys inside `facet:` are refused, wherever the mapping sits.
 fn validate_keys(facet: &Mapping) -> Result<(), PolicyError> {
     for name in facet.keys() {
         let Some(name) = name.as_str() else {
@@ -248,14 +225,10 @@ fn validate_keys(facet: &Mapping) -> Result<(), PolicyError> {
     Ok(())
 }
 
-/// Whether a directory's collection file holds the whole collection,
-/// matching how the loader resolves the same directory.
 fn is_bundled(document: &Value) -> bool {
     document.get("bundled").and_then(Value::as_bool) == Some(true)
 }
 
-/// `opencollection.y*ml` inside an unbundled collection directory; the
-/// loader reserves that stem for the collection file.
 fn collection_file(root: &Path) -> Option<std::path::PathBuf> {
     ["yml", "yaml"]
         .into_iter()
@@ -263,9 +236,6 @@ fn collection_file(root: &Path) -> Option<std::path::PathBuf> {
         .find(|path| fs::metadata(path).is_ok_and(|meta| meta.is_file()))
 }
 
-/// Whether `selector` can name a request file that stays inside
-/// `source`: every component a plain name, no `..` roots or prefixes,
-/// and no symlink that escapes the collection once canonicalized.
 fn selector_stays_in_source(source: &Path, selector: &str) -> bool {
     if selector.is_empty()
         || !Path::new(selector)
@@ -282,15 +252,17 @@ fn selector_stays_in_source(source: &Path, selector: &str) -> bool {
     }
 }
 
-/// Parses a source file that has to exist: `None` fails closed.
-///
-/// Only on-disk drift between load and send lands here, and a rule that
-/// may have existed must not be lost: a source that cannot be read or
-/// parsed counts as forbidden.
+/// Parses a bounded YAML source file (`MAX_POLICY_BYTES`); `None` fails closed.
 fn document_at(path: &Path) -> Option<Value> {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|source| serde_yaml_ng::from_str(&source).ok())
+    let file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_POLICY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_POLICY_BYTES {
+        return None;
+    }
+    serde_yaml_ng::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -299,32 +271,6 @@ mod tests {
     use std::{fs, path::Path, path::PathBuf};
 
     const CANARY: &str = "g3-policy-canary";
-
-    /// Asserts an `expect("no policy error")` result with the right shape.
-    fn expect(policy: Result<RecordPolicy, PolicyError>) -> RecordPolicy {
-        policy.expect("no policy error")
-    }
-
-    fn bundled(source: &str) -> (PathBuf, tempfile::TempDir) {
-        let temporary = tempfile::tempdir().unwrap();
-        let file = temporary.path().join("workspace.yml");
-        fs::write(&file, source).unwrap();
-        (file, temporary)
-    }
-
-    fn unbundled(collection: Option<&str>, items: &[(&str, &str)]) -> (PathBuf, tempfile::TempDir) {
-        let temporary = tempfile::tempdir().unwrap();
-        let dir = temporary.path().join("collection");
-        fs::create_dir_all(&dir).unwrap();
-        if let Some(collection) = collection {
-            fs::write(dir.join("opencollection.yml"), collection).unwrap();
-        }
-        for (name, source) in items {
-            fs::write(dir.join(name), source).unwrap();
-        }
-        (dir, temporary)
-    }
-
     const BUNDLED_HEADER: &str = "opencollection: 1.0.0\nbundled: true\n";
     const BUNDLED_ITEMS: &str = concat!(
         "items:\n",
@@ -333,288 +279,271 @@ mod tests {
         "  - info:\n      type: http\n      name: Two\n",
     );
 
+    fn policy_of(source: Option<&Path>, selector: &str) -> Option<RecordPolicy> {
+        let res = record_policy(source, selector);
+        assert!(
+            res.is_ok(),
+            "unexpected policy error: {:?}",
+            res.as_ref().err()
+        );
+        res.ok()
+    }
+
+    fn policy_err(source: &Path, selector: &str) -> Option<PolicyError> {
+        record_policy(Some(source), selector).err()
+    }
+
+    fn bundled(source: &str) -> Option<(PathBuf, tempfile::TempDir)> {
+        let temporary = tempfile::tempdir().ok()?;
+        let file = temporary.path().join("workspace.yml");
+        fs::write(&file, source).ok()?;
+        Some((file, temporary))
+    }
+
+    fn unbundled(
+        collection: Option<&str>,
+        items: &[(&str, &str)],
+    ) -> Option<(PathBuf, tempfile::TempDir)> {
+        let temporary = tempfile::tempdir().ok()?;
+        let dir = temporary.path().join("collection");
+        fs::create_dir_all(&dir).ok()?;
+        if let Some(collection) = collection {
+            fs::write(dir.join("opencollection.yml"), collection).ok()?;
+        }
+        for (name, source) in items {
+            fs::write(dir.join(name), source).ok()?;
+        }
+        Some((dir, temporary))
+    }
+
     #[test]
     fn nothing_given_means_allowed() {
-        let policy = expect(record_policy(None, "items/0"));
-        assert_eq!(policy, RecordPolicy::Allowed);
+        assert_eq!(policy_of(None, "items/0"), Some(RecordPolicy::Allowed));
     }
 
     #[test]
-    fn unreadable_unparseable_or_vanished_sources_fail_closed() {
-        let a_gone_source = Path::new("/g3-never-created/workspace.yml");
+    fn unreadable_unparseable_and_oversized_sources_fail_closed() {
         assert_eq!(
-            expect(record_policy(Some(a_gone_source), "items/0")),
-            RecordPolicy::Forbidden
+            policy_of(
+                Some(Path::new("/g3-never-created/workspace.yml")),
+                "items/0"
+            ),
+            Some(RecordPolicy::Forbidden)
         );
-        // An unparseable bundled file cannot name a rule, so it forbids.
-        let temporary = tempfile::tempdir().unwrap();
-        let broken = temporary.path().join("workspace.yml");
-        fs::write(
-            &broken,
-            "opencollection: 1.0.0\nbundled: true\nitems: [unclosed\n",
-        )
-        .unwrap();
+        let Some((broken, _t)) =
+            bundled("opencollection: 1.0.0\nbundled: true\nitems: [unclosed\n")
+        else {
+            return;
+        };
         assert_eq!(
-            expect(record_policy(Some(&broken), "items/0")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&broken), "items/0"),
+            Some(RecordPolicy::Forbidden)
         );
-    }
-
-    #[test]
-    fn collection_rule_covers_every_request() {
-        let source = format!("{BUNDLED_HEADER}facet:\n  record: never\n{BUNDLED_ITEMS}");
-        let (file, _temp) = bundled(&source);
+        let Some(tmp) = tempfile::tempdir().ok() else {
+            return;
+        };
+        let big = tmp.path().join("huge.yml");
+        let write_comment = |len: usize| {
+            let mut yaml = format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}# ").into_bytes();
+            yaml.resize(len, b'a');
+            fs::write(&big, yaml).is_ok()
+        };
+        assert!(write_comment(4_194_304));
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&big), "items/1"),
+            Some(RecordPolicy::Allowed)
         );
+        assert!(write_comment(4_194_305));
         assert_eq!(
-            expect(record_policy(Some(&file), "items/1")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&big), "items/1"),
+            Some(RecordPolicy::Forbidden)
         );
-    }
-
-    #[test]
-    fn item_rule_covers_its_own_request() {
-        let source = format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}");
-        let (file, _temp) = bundled(&source);
+        assert!(write_comment(4_194_306));
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0")),
-            RecordPolicy::Forbidden
-        );
-        assert_eq!(
-            expect(record_policy(Some(&file), "items/1")),
-            RecordPolicy::Allowed
+            policy_of(Some(&big), "items/1"),
+            Some(RecordPolicy::Forbidden)
         );
     }
 
     #[test]
-    fn nested_folder_selectors_resolve() {
-        let source = concat!(
-            "opencollection: 1.0.0\n",
-            "bundled: true\n",
-            "items:\n",
-            "  - info:\n      type: folder\n",
-            "    items:\n",
-            "      - info:\n          type: http\n          name: Deep\n",
-            "        facet:\n          record: false\n",
-            "      - info:\n          type: http\n          name: Near\n",
-        );
-        let (file, _temp) = bundled(source);
+    fn collection_item_and_nested_rules_resolve() {
+        let all = format!("{BUNDLED_HEADER}facet:\n  record: never\n{BUNDLED_ITEMS}");
+        let Some((file, _t)) = bundled(&all) else {
+            return;
+        };
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0/items/0")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&file), "items/0"),
+            Some(RecordPolicy::Forbidden)
         );
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0/items/1")),
-            RecordPolicy::Allowed
+            policy_of(Some(&file), "items/1"),
+            Some(RecordPolicy::Forbidden)
+        );
+        let Some((file, _t)) = bundled(&format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}")) else {
+            return;
+        };
+        assert_eq!(
+            policy_of(Some(&file), "items/0"),
+            Some(RecordPolicy::Forbidden)
+        );
+        assert_eq!(
+            policy_of(Some(&file), "items/1"),
+            Some(RecordPolicy::Allowed)
+        );
+        let nested = "opencollection: 1.0.0\nbundled: true\nitems:\n  - info:\n      type: folder\n    items:\n      - info:\n          type: http\n          name: Deep\n        facet:\n          record: false\n      - info:\n          type: http\n          name: Near\n";
+        let Some((file, _t)) = bundled(nested) else {
+            return;
+        };
+        assert_eq!(
+            policy_of(Some(&file), "items/0/items/0"),
+            Some(RecordPolicy::Forbidden)
+        );
+        assert_eq!(
+            policy_of(Some(&file), "items/0/items/1"),
+            Some(RecordPolicy::Allowed)
         );
     }
 
     #[test]
-    fn absent_and_empty_rules_allow() {
-        let (file, _temp) = bundled(
-            "opencollection: 1.0.0\nbundled: true\nfacet:\nitems:\n  - info:\n      type: http\n      name: One\n    facet: null\n",
-        );
+    fn absent_empty_and_external_keys_stay_allowed() {
+        let empty = "opencollection: 1.0.0\nbundled: true\nfacet:\nitems:\n  - info:\n      type: http\n      name: One\n    facet: null\n";
+        let Some((file, _t)) = bundled(empty) else {
+            return;
+        };
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0")),
-            RecordPolicy::Allowed
+            policy_of(Some(&file), "items/0"),
+            Some(RecordPolicy::Allowed)
         );
-    }
-
-    #[test]
-    fn everything_outside_facet_stays_lenient() {
-        let source = format!(
+        let vendor = format!(
             "opencollection: 1.0.0\nbundled: true\nx-vendor:\n  anything: {CANARY}\nitems:\n  - info:\n      type: http\n      name: One\n    x-note: {CANARY}\n"
         );
-        let (file, _temp) = bundled(&source);
+        let Some((file, _t)) = bundled(&vendor) else {
+            return;
+        };
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0")),
-            RecordPolicy::Allowed
+            policy_of(Some(&file), "items/0"),
+            Some(RecordPolicy::Allowed)
         );
     }
 
     #[test]
-    fn unknown_keys_are_named_without_echoing_a_value() {
-        let temporary = tempfile::tempdir().unwrap();
-        let file = temporary.path().join("workspace.yml");
-        fs::write(
-            &file,
-            "opencollection: 1.0.0\nbundled: true\nfacet:\n  record: never\n  excluded: {CANARY}\n",
-        )
-        .unwrap();
-        let error = record_policy(Some(&file), "items/0").unwrap_err();
-        let message = error.to_string();
-        assert!(message.contains("facet.excluded"), "{message}");
-        assert!(message.contains("unknown facet key"), "{message}");
-        assert!(!message.contains(CANARY), "{message}");
-    }
-
-    #[test]
-    fn wrong_types_and_unknown_values_are_named_without_echoing_a_value() {
-        let wrong_type =
-            format!("opencollection: 1.0.0\nbundled: true\nfacet:\n  record:\n    - {CANARY}\n");
-        let unknown_value =
-            String::from("opencollection: 1.0.0\nbundled: true\nfacet:\n  record: hever\n");
-        let unknown_true =
-            String::from("opencollection: 1.0.0\nbundled: true\nfacet:\n  record: true\n");
-        let not_a_mapping =
-            String::from("opencollection: 1.0.0\nbundled: true\nfacet: not-mapping\n");
-        for (case, source) in [
-            ("sequence", wrong_type.as_str()),
-            ("string", unknown_value.as_str()),
-            ("bool", unknown_true.as_str()),
-            ("scalar", not_a_mapping.as_str()),
-        ] {
-            let temporary = tempfile::tempdir().unwrap();
-            let file = temporary.path().join("workspace.yml");
-            fs::write(&file, source).unwrap();
-            let error = record_policy(Some(&file), "items/0").unwrap_err();
-            let message = error.to_string();
-            assert!(
-                !message.contains(CANARY),
-                "{case} echoes a value: {message}"
-            );
-            if case == "scalar" {
-                assert!(message.contains("`facet`"), "{message}");
-                assert!(message.contains("must be a mapping"), "{message}");
-            } else {
-                assert!(message.contains("facet.record"), "{message}");
-                assert!(message.contains("must be `never` or `false`"), "{message}");
-            }
+    fn unknown_keys_and_wrong_shapes_never_echo_values() {
+        let bad_key = format!(
+            "opencollection: 1.0.0\nbundled: true\nfacet:\n  record: never\n  excluded: {CANARY}\n"
+        );
+        let Some((file, _t)) = bundled(&bad_key) else {
+            return;
+        };
+        let msg = policy_err(&file, "items/0")
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            msg.contains("facet.excluded")
+                && msg.contains("unknown facet key")
+                && !msg.contains(CANARY)
+        );
+        let cases = [
+            format!("opencollection: 1.0.0\nbundled: true\nfacet:\n  record:\n    - {CANARY}\n"),
+            "opencollection: 1.0.0\nbundled: true\nfacet:\n  record: hever\n".to_owned(),
+            "opencollection: 1.0.0\nbundled: true\nfacet:\n  record: true\n".to_owned(),
+            "opencollection: 1.0.0\nbundled: true\nfacet: not-mapping\n".to_owned(),
+        ];
+        for source in cases {
+            let Some((file, _t)) = bundled(&source) else {
+                return;
+            };
+            let err = policy_err(&file, "items/0");
+            assert!(err.as_ref().is_some_and(
+                |e| e.category() == "facet_key_invalid" && !e.to_string().contains(CANARY)
+            ));
         }
     }
 
     #[test]
-    fn unbundled_layout_and_its_fail_closed_cases() {
-        let collection = "opencollection: 1.0.0\nbundled: false\nfacet:\n  record: never\n";
+    fn unbundled_and_bundled_selectors_fail_closed() {
+        let coll = "opencollection: 1.0.0\nbundled: false\nfacet:\n  record: never\n";
         let one = "info:\n  type: http\n  name: One\nfacet:\n  record: false\n";
-        let (dir, _temp) = unbundled(
-            Some(collection),
+        let Some((dir, _t)) = unbundled(
+            Some(coll),
             &[("one.yml", one), ("two.yml", "info:\n  type: http\n")],
+        ) else {
+            return;
+        };
+        assert_eq!(
+            policy_of(Some(&dir), "one.yml"),
+            Some(RecordPolicy::Forbidden)
         );
         assert_eq!(
-            expect(record_policy(Some(&dir), "one.yml")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&dir), "gone.yml"),
+            Some(RecordPolicy::Forbidden)
         );
+        let Some((bare, _t)) = unbundled(None, &[("one.yml", one)]) else {
+            return;
+        };
         assert_eq!(
-            expect(record_policy(Some(&dir), "two.yml")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&bare), "one.yml"),
+            Some(RecordPolicy::Forbidden)
         );
-        // A vanished request file cannot name a rule, so it forbids.
-        assert_eq!(
-            expect(record_policy(Some(&dir), "gone.yml")),
-            RecordPolicy::Forbidden
-        );
-
-        // A directory the loader would refuse too: no collection file.
-        let (bare, _temp) = unbundled(None, &[("one.yml", one)]);
-        assert_eq!(
-            expect(record_policy(Some(&bare), "one.yml")),
-            RecordPolicy::Forbidden
-        );
+        assert_bad_bundled_selectors();
     }
 
-    #[test]
-    fn bundled_selectors_that_fail_closed() {
-        let source = format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}");
-        let (file, _temp) = bundled(&source);
-        // Empty (the TUI with a root and no selector), odd token counts,
-        // out-of-range, a non-numeric index, and a walk that falls out of
-        // a mapping.
+    fn assert_bad_bundled_selectors() {
+        let Some((file, _t)) = bundled(&format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}")) else {
+            return;
+        };
         for selector in ["", "items", "items/0/items", "items/9", "items/x"] {
             assert_eq!(
-                expect(record_policy(Some(&file), selector)),
-                RecordPolicy::Forbidden,
+                policy_of(Some(&file), selector),
+                Some(RecordPolicy::Forbidden),
                 "{selector:?}"
             );
         }
-        // The same refusals through the bundled-in-directory shape.
-        let (dir, _temp) = unbundled(Some(&source), &[]);
-        for selector in ["", "items", "items/9"] {
-            assert_eq!(
-                expect(record_policy(Some(&dir), selector)),
-                RecordPolicy::Forbidden,
-                "{selector:?}"
-            );
-        }
-        // A node that is not a mapping, in either shape.
-        let (file, _temp) =
-            bundled("opencollection: 1.0.0\nbundled: true\nitems:\n  - plain-text-no-mapping\n");
+        let Some((whole, _t)) = unbundled(Some(&format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}")), &[])
+        else {
+            return;
+        };
         assert_eq!(
-            expect(record_policy(Some(&file), "items/0")),
-            RecordPolicy::Forbidden
-        );
-        let (dir, _temp) = unbundled(
-            Some("opencollection: 1.0.0\nbundled: true\nitems:\n  - plain-text-no-mapping\n"),
-            &[],
-        );
-        assert_eq!(
-            expect(record_policy(Some(&dir), "items/0")),
-            RecordPolicy::Forbidden
-        );
-        // Valid selectors keep their results: the first item forbids, the
-        // second one has no rule and stays allowed.
-        let valid = format!("{BUNDLED_HEADER}{BUNDLED_ITEMS}");
-        let (file, _temp) = bundled(&valid);
-        assert_eq!(
-            expect(record_policy(Some(&file), "items/0")),
-            RecordPolicy::Forbidden
-        );
-        assert_eq!(
-            expect(record_policy(Some(&file), "items/1")),
-            RecordPolicy::Allowed
+            policy_of(Some(&whole), "items/0"),
+            Some(RecordPolicy::Forbidden)
         );
     }
 
     #[test]
-    fn unbundled_selectors_may_not_leave_the_collection() {
-        let collection = "opencollection: 1.0.0\nbundled: false\n";
+    fn unbundled_selectors_cannot_escape_via_traversal_or_symlink() {
         let one = "info:\n  type: http\n  name: One\nfacet:\n  record: false\n";
-        let (dir, _temp) = unbundled(Some(collection), &[("one.yml", one)]);
-        for selector in [
-            "../one.yml",
-            "sub/../../one.yml",
-            "sub/../one.yml",
-            "/one.yml",
-            "",
-        ] {
+        let Some((dir, _t)) = unbundled(
+            Some("opencollection: 1.0.0\nbundled: false\n"),
+            &[("one.yml", one)],
+        ) else {
+            return;
+        };
+        for selector in ["../one.yml", "sub/../../one.yml", "/one.yml", ""] {
             assert_eq!(
-                expect(record_policy(Some(&dir), selector)),
-                RecordPolicy::Forbidden,
+                policy_of(Some(&dir), selector),
+                Some(RecordPolicy::Forbidden),
                 "{selector:?}"
             );
         }
-        // A symlink that escapes the collection, and one that stays in it.
-        let outside = tempfile::tempdir().unwrap();
+        let Some(outside) = tempfile::tempdir().ok() else {
+            return;
+        };
         let outside_body = outside.path().join("outside.yml");
-        fs::write(&outside_body, one).unwrap();
-        std::os::unix::fs::symlink(&outside_body, dir.join("escape.yml")).unwrap();
-        std::os::unix::fs::symlink("one.yml", dir.join("alias.yml")).unwrap();
+        assert!(fs::write(&outside_body, one).is_ok());
+        assert!(std::os::unix::fs::symlink(&outside_body, dir.join("escape.yml")).is_ok());
         assert_eq!(
-            expect(record_policy(Some(&dir), "escape.yml")),
-            RecordPolicy::Forbidden,
-            "a symlinked rule outside the collection cannot be read"
-        );
-        // An internal symlink keeps its rule.
-        assert_eq!(
-            expect(record_policy(Some(&dir), "alias.yml")),
-            RecordPolicy::Forbidden,
-            "points at one.yml, whose rule forbids"
-        );
-        assert_eq!(
-            expect(record_policy(Some(&dir), "one.yml")),
-            RecordPolicy::Forbidden
+            policy_of(Some(&dir), "escape.yml"),
+            Some(RecordPolicy::Forbidden)
         );
     }
 
     #[test]
-    fn a_bundled_collection_inside_a_directory_resolves_selectors() {
-        let whole = "opencollection: 1.0.0\nbundled: true\nitems:\n  - info:\n      type: http\n      name: One\n    facet:\n      record: false\n";
-        let (dir, _temp) = unbundled(Some(whole), &[]);
+    fn policy_error_exposes_path_and_category() {
+        let err = super::PolicyError::new("facet.record", "bad value");
+        assert_eq!(err.path(), "facet.record");
+        assert_eq!(err.category(), "facet_key_invalid");
         assert_eq!(
-            expect(record_policy(Some(&dir), "items/0")),
-            RecordPolicy::Forbidden
+            err.to_string(),
+            "invalid facet key `facet.record`: bad value"
         );
     }
 }

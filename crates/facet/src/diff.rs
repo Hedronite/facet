@@ -2,7 +2,7 @@
 //! Exit 0 when equal, 1 when different (assertion family), 4 when a run is
 //! missing, 9 when there is no store.
 
-use facet_record::{compare, diff_request_bodies, diff_response_bodies};
+use facet_record::{DiffText, compare, diff_request_bodies, diff_response_bodies};
 use lattice::RunRow;
 use serde_json::{Value, json};
 
@@ -10,6 +10,14 @@ use crate::{
     ASSERTION_EXIT_CODE, CommandOutput, FacetError, args,
     workspace::{ConfigOverrides, locate_root, open_store},
 };
+
+fn diff_text_mode(parsed: &args::Parsed) -> DiffText {
+    if parsed.switch("--bodies") {
+        DiffText::Include
+    } else {
+        DiffText::Omit
+    }
+}
 
 pub(crate) fn diff(args: &[String]) -> Result<CommandOutput, FacetError> {
     let parsed = args::parse(args, &[], &["--bodies"])?;
@@ -22,7 +30,7 @@ pub(crate) fn diff(args: &[String]) -> Result<CommandOutput, FacetError> {
             ));
         }
     };
-    let with_bodies = parsed.switch("--bodies");
+    let diff_text = diff_text_mode(&parsed);
     let (start, root) = locate_root(path);
     let root = root.ok_or_else(|| FacetError::lattice_not_found(&start))?;
     let store = open_store(&root, &ConfigOverrides::default())?;
@@ -41,7 +49,7 @@ pub(crate) fn diff(args: &[String]) -> Result<CommandOutput, FacetError> {
     let meta = compare(a, b);
     let request_body = diff_request_bodies(a, b);
     let response_body =
-        diff_response_bodies(&store, a, b, with_bodies).map_err(FacetError::lattice)?;
+        diff_response_bodies(&store, a, b, diff_text).map_err(FacetError::lattice)?;
     let equal = meta.metadata_equal && request_body.equal && response_body.equal;
 
     let mut human = String::new();

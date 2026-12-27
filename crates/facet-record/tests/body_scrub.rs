@@ -1,23 +1,4 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! P1a G4 / H5a: request bodies are scrubbed of known secrets at write.
-//!
-//! A raw JSON body and a form-urlencoded body each carry a declared secret,
-//! from the store and from `--var`. The secret has a space and characters
-//! that URL-encode, so the form body carries its encoded form. After the
-//! run, `blob`, `history --bodies`, `history --sql` and every file under
-//! the sandbox hold no copy of it, at either inline threshold.
-//! The controls: the host received the secret in the body, the stored body
-//! keeps its plain text with `<redacted>` in place of the secret, and
-//! `requestHash` still hashes the raw body, so a dry run of the same
-//! request and a `--frozen` replay both match it.
-//!
-//! A store row stored with `--secret` is a known secret even when the YAML
-//! declares its variable plain (SecOps review #54): its value is scrubbed from the
-//! stored body the same way. The control is the same request over a plain
-//! store row, whose stored body keeps the value.
 //!
 //! These drive the shipped `facet` binary. Every value below is a canary,
 //! and no assertion message prints one.
@@ -36,11 +17,21 @@ use std::{
 
 use serde_json::Value;
 
-/// A space and `&`, `/`, `=`, `+`, so the form body encodes it.
+type TestResult<T = ()> = Result<T, String>;
+
+macro_rules! check {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) { return Err(format!($($arg)+)); }
+    };
+}
+macro_rules! check_eq {
+    ($a:expr, $b:expr, $($arg:tt)+) => {
+        if $a != $b { return Err(format!("{}: {:?} != {:?}", format_args!($($arg)+), $a, $b)); }
+    };
+}
+
 const TOKEN: &str = "g4-token canary&/=+1";
-/// `TOKEN` as a form-urlencoded value.
 const TOKEN_FORM: &str = "g4-token+canary%26%2F%3D%2B1";
-/// Every copy of the token, in any encoding, starts with this.
 const STEM: &str = "g4-token";
 const SECRET_KEY: &str = "g4-master-key-canary";
 const PROXY_VARS: [&str; 6] = [
@@ -51,52 +42,46 @@ const PROXY_VARS: [&str; 6] = [
     "ALL_PROXY",
     "all_proxy",
 ];
-/// The response never echoes the request: response bodies at rest are not
-/// scrubbed in this step.
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
       Content-Length: 11\r\nConnection: close\r\n\r\n{\"g4\":\"ok\"}";
 
-/// A loopback host that answers `200` and reports each request body.
 struct Host {
     url: String,
     bodies: Receiver<Vec<u8>>,
 }
 
 impl Host {
-    fn spawn() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
-        let url = format!("http://{}", listener.local_addr().unwrap());
+    fn spawn() -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let url = format!("http://{addr}");
         let (sender, bodies) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
                 if sender.send(read_body(&mut stream)).is_err() {
                     return;
                 }
-                let _ = stream.write_all(OK);
+                stream.write_all(OK).ok();
             }
         });
-        Self { url, bodies }
+        Ok(Self { url, bodies })
     }
 
-    /// The body of the one request this host received. Never printed.
-    fn body(&self, what: &str) -> Vec<u8> {
+    fn body(&self, what: &str) -> TestResult<Vec<u8>> {
         let body = self
             .bodies
             .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| panic!("{what}: expected a request at this host"));
-        assert!(
+            .map_err(|e| format!("{what}: expected a request at this host ({e})"))?;
+        check!(
             self.bodies.try_recv().is_err(),
             "{what}: more than one request at this host"
         );
-        body
+        Ok(body)
     }
 }
 
-/// The `Content-Length` body after the request head.
 fn read_body(stream: &mut impl Read) -> Vec<u8> {
     let mut request = Vec::new();
     let mut buffer = [0_u8; 4096];
@@ -106,10 +91,15 @@ fn read_body(stream: &mut impl Read) -> Vec<u8> {
         }
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => return Vec::new(),
-            Ok(read) => request.extend_from_slice(&buffer[..read]),
+            Ok(read) => {
+                if let Some(chunk) = buffer.get(..read) {
+                    request.extend_from_slice(chunk);
+                }
+            }
         }
     };
-    let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
+    let head =
+        String::from_utf8_lossy(request.get(..head_end).unwrap_or_default()).to_ascii_lowercase();
     let length = head
         .lines()
         .find_map(|line| line.strip_prefix("content-length:"))
@@ -118,7 +108,11 @@ fn read_body(stream: &mut impl Read) -> Vec<u8> {
     while request.len() < head_end + length {
         match stream.read(&mut buffer) {
             Ok(0) | Err(_) => break,
-            Ok(read) => request.extend_from_slice(&buffer[..read]),
+            Ok(read) => {
+                if let Some(chunk) = buffer.get(..read) {
+                    request.extend_from_slice(chunk);
+                }
+            }
         }
     }
     request.split_off(head_end)
@@ -129,56 +123,54 @@ struct Run {
     stdout: String,
 }
 
-/// The collection, its `.facet/` store, and a private machine store and
-/// config, all under one temporary directory.
 struct Sandbox {
     dir: tempfile::TempDir,
     workspace: PathBuf,
 }
 
 impl Sandbox {
-    fn new(collection_url: &str) -> Self {
+    fn new(collection_url: &str) -> TestResult<Self> {
         Self::with_fixture(collection_url, "body_scrub.yml")
     }
 
-    fn with_fixture(collection_url: &str, fixture: &str) -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+    fn with_fixture(collection_url: &str, fixture: &str) -> TestResult<Self> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures")
             .join(fixture);
-        let source = std::fs::read_to_string(fixture).expect("fixture");
+        let source = std::fs::read_to_string(fixture).map_err(|e| format!("fixture: {e}"))?;
         let workspace = dir.path().join("workspace.yml");
         std::fs::write(
             &workspace,
             source.replace("__COLLECTION_URL__", collection_url),
         )
-        .unwrap();
-        Self { dir, workspace }
+        .map_err(|e| format!("write workspace: {e}"))?;
+        Ok(Self { dir, workspace })
     }
 
-    fn ws(&self) -> &str {
-        self.workspace.to_str().unwrap()
+    fn ws(&self) -> TestResult<&str> {
+        self.workspace
+            .to_str()
+            .ok_or_else(|| "non-utf8 workspace path".to_owned())
     }
 
-    fn run(&self, arguments: &[&str]) -> Run {
-        let output = self.output(arguments);
+    fn run(&self, arguments: &[&str]) -> TestResult<Run> {
+        let output = self.output(arguments)?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        assert_clean(&format!("facet {}", arguments[0]), "stderr", &output.stderr);
-        Run {
+        let label = arguments.first().copied().unwrap_or_default();
+        assert_clean(&format!("facet {label}"), "stderr", &output.stderr);
+        Ok(Run {
             code: output.status.code(),
             stdout,
-        }
+        })
     }
 
-    /// `facet <arguments>`, unchecked: the plain-row control expects the
-    /// token in what it reads back.
-    fn output(&self, arguments: &[&str]) -> std::process::Output {
+    fn output(&self, arguments: &[&str]) -> TestResult<std::process::Output> {
         let root = self.dir.path();
         let mut command = Command::new(common::bins::shipped("facet"));
         command
             .env("FACET_DATA_DIR", root.join("machine"))
             .env("FACET_CONFIG_DIR", root.join("config"))
-            // Encrypted secrets backend: deterministic, no OS keyring prompts.
             .env("FACET_SECRET_KEY", SECRET_KEY)
             .env_remove("FACET_ACTOR")
             .env_remove("FACET_SESSION")
@@ -200,33 +192,32 @@ impl Sandbox {
             .args(arguments)
             .stdin(Stdio::null())
             .output()
-            .expect("facet should run")
+            .map_err(|e| format!("facet run: {e}"))
     }
 
-    fn json(&self, what: &str, arguments: &[&str]) -> Value {
-        let run = self.run(arguments);
-        assert_eq!(run.code, Some(0), "{what}: exit");
+    fn json(&self, what: &str, arguments: &[&str]) -> TestResult<Value> {
+        let run = self.run(arguments)?;
+        check_eq!(run.code, Some(0), "{what}: exit");
         assert_clean(what, "stdout", run.stdout.as_bytes());
         serde_json::from_str(&run.stdout)
-            .unwrap_or_else(|error| panic!("{what}: stdout should be JSON ({error})"))
+            .map_err(|error| format!("{what}: stdout should be JSON ({error})"))
     }
 
-    /// Every file under the sandbox except the collection itself: the
-    /// workspace store, its blobs, and the machine store.
-    fn assert_store_clean(&self, what: &str) {
-        let files = self.store_files();
+    fn assert_store_clean(&self, what: &str) -> TestResult {
+        let files = self.store_files()?;
         for (name, bytes) in &files {
             assert_clean(what, name, bytes);
         }
-        assert!(!files.is_empty(), "{what}: the store was written");
+        check!(!files.is_empty(), "{what}: the store was written");
+        Ok(())
     }
 
-    /// Each file under the sandbox except the collection, by relative name.
-    fn store_files(&self) -> Vec<(String, Vec<u8>)> {
+    fn store_files(&self) -> TestResult<Vec<(String, Vec<u8>)>> {
         let mut pending = vec![self.dir.path().to_owned()];
         let mut files = Vec::new();
         while let Some(dir) = pending.pop() {
-            for entry in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok) {
+            let entries = std::fs::read_dir(&dir).map_err(|e| format!("read_dir: {e}"))?;
+            for entry in entries.filter_map(Result::ok) {
                 let path = entry.path();
                 if path.is_dir() {
                     pending.push(path);
@@ -241,15 +232,15 @@ impl Sandbox {
                 }
             }
         }
-        files
+        Ok(files)
     }
 }
 
-/// No copy of the token, in any encoding. Reports where, not what.
 fn assert_clean(what: &str, place: &str, bytes: &[u8]) {
-    if let Some(offset) = find(bytes, STEM) {
-        panic!("{what}: the token is in {place} at byte {offset}");
-    }
+    assert!(
+        find(bytes, STEM).is_none(),
+        "{what}: the token is in {place}"
+    );
 }
 
 fn find(bytes: &[u8], needle: &str) -> Option<usize> {
@@ -258,15 +249,25 @@ fn find(bytes: &[u8], needle: &str) -> Option<usize> {
         .position(|window| window == needle.as_bytes())
 }
 
-/// Where the declared secret comes from.
+fn json_str<'a>(value: &'a Value, path: &[&str], what: &str) -> TestResult<&'a str> {
+    path.iter()
+        .try_fold(value, |acc, key| acc.get(key))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{what}: missing string field"))
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Source {
     Store,
     Var,
 }
 
-/// One body case: the item, what the host must have received, and the
-/// plain text the stored body must keep.
+#[derive(Clone, Copy)]
+enum RowKind {
+    Secret,
+    Plain,
+}
+
 struct Body {
     item: &'static str,
     sent: &'static str,
@@ -286,288 +287,359 @@ const BODIES: [Body; 2] = [
     },
 ];
 
-#[test]
-fn request_bodies_are_scrubbed_at_write_and_still_hash_raw() {
-    let var = format!("token={TOKEN}");
-    for body in BODIES {
-        for source in [Source::Store, Source::Var] {
-            // Both thresholds: `0` blobs every body, the default inlines
-            // the small response. Request bodies go by the reader rule.
-            for inline_max in ["0", "64KiB"] {
-                let what = format!("{} from {source:?}, inline max {inline_max}", body.item);
-                let host = Host::spawn();
-                let sandbox = Sandbox::new(&host.url);
-                let mut extra = vec!["--environment", "local"];
-                match source {
-                    Source::Store => {
-                        let set = sandbox.run(&[
-                            "env",
-                            "set",
-                            sandbox.ws(),
-                            "--environment",
-                            "local",
-                            "--name",
-                            "token",
-                            "--value",
-                            TOKEN,
-                            "--secret",
-                            "--json",
-                        ]);
-                        assert_eq!(set.code, Some(0), "{what}: env set");
-                    }
-                    Source::Var => extra.extend(["--var", var.as_str()]),
-                }
-
-                let mut arguments = vec!["request", "run", sandbox.ws(), body.item];
-                arguments.extend_from_slice(&extra);
-                arguments.extend(["--inline-body-max", inline_max, "--json"]);
-                let run = sandbox.json(&what, &arguments);
-                // Control: the raw body on the wire carried the token.
-                let sent = host.body(&what);
-                assert!(
-                    sent.windows(body.sent.len())
-                        .any(|window| window == body.sent.as_bytes()),
-                    "{what}: the token was sent in the body"
-                );
-                let run_id = run["lattice"]["runId"]
-                    .as_str()
-                    .expect("recorded")
-                    .to_owned();
-                let request_hash = run["lattice"]["requestHash"]
-                    .as_str()
-                    .expect("request hash")
-                    .to_owned();
-
-                // `requestHash` still hashes the raw body: a dry run of the
-                // same request, which records nothing, agrees with it.
-                let mut dry = vec!["request", "run", sandbox.ws(), body.item];
-                dry.extend_from_slice(&extra);
-                dry.extend(["--dry-run", "--json"]);
-                let preview = sandbox.json(&format!("{what}, dry run"), &dry);
-                assert_eq!(
-                    preview["lattice"]["requestHash"], request_hash,
-                    "{what}: requestHash is the raw request's"
-                );
-
-                // The stored body: plain text kept, the token replaced.
-                let row = sandbox.json(
-                    &what,
-                    &[
-                        "history",
-                        sandbox.ws(),
-                        "--id",
-                        &run_id,
-                        "--bodies",
-                        "--json",
-                    ],
-                );
-                let stored = &row["run"]["request"]["body"];
-                // A non-NULL hash means a blob file (the reader rule).
-                let content = if let Some(hash) = stored["hash"].as_str() {
-                    let hash = hash.to_owned();
-                    let target = sandbox.dir.path().join("request-body.out");
-                    sandbox.json(
-                        &what,
-                        &[
-                            "blob",
-                            &hash,
-                            sandbox.ws(),
-                            "--output",
-                            target.to_str().unwrap(),
-                            "--json",
-                        ],
-                    );
-                    let bytes = std::fs::read(&target).unwrap();
-                    std::fs::remove_file(&target).unwrap();
-                    assert_eq!(
-                        lattice::sha256_hex(&bytes),
-                        hash,
-                        "{what}: the blob hash is the hash of the stored bytes"
-                    );
-                    let blob = sandbox.json(&what, &["blob", &hash, sandbox.ws(), "--json"]);
-                    blob["blob"]["body"]["content"]
-                        .as_str()
-                        .expect("utf8 blob")
-                        .to_owned()
-                } else {
-                    stored["content"]
-                        .as_str()
-                        .expect("an inline body")
-                        .to_owned()
-                };
-                assert!(content.contains(body.plain), "{what}: plain text kept");
-                assert!(content.contains("<redacted>"), "{what}: the token replaced");
-
-                let sql = sandbox.json(
-                    &what,
-                    &[
-                        "history",
-                        sandbox.ws(),
-                        "--sql",
-                        "SELECT * FROM runs",
-                        "--json",
-                    ],
-                );
-                assert!(sql["rows"].as_array().is_some_and(|rows| !rows.is_empty()));
-                sandbox.json(
-                    &what,
-                    &[
-                        "history",
-                        sandbox.ws(),
-                        "--sql",
-                        "SELECT * FROM blobs",
-                        "--json",
-                    ],
-                );
-                sandbox.assert_store_clean(&what);
-
-                // `--frozen` replays the same request: the raw hash matches.
-                let mut replay = vec!["replay", run_id.as_str(), sandbox.ws(), "--frozen"];
-                if let Source::Var = source {
-                    replay.extend(["--var", var.as_str()]);
-                }
-                replay.extend(["--inline-body-max", inline_max, "--json"]);
-                let replayed = sandbox.json(&format!("{what}, frozen replay"), &replay);
-                host.body(&what);
-                assert_eq!(replayed["lattice"]["hashChanged"], false, "{what}: frozen");
-                assert_eq!(
-                    replayed["lattice"]["requestHash"], request_hash,
-                    "{what}: the replay hashes the same raw request"
-                );
-                sandbox.assert_store_clean(&format!("{what}, after replay"));
-            }
-        }
+fn read_stored_body(sandbox: &Sandbox, what: &str, stored: &Value) -> TestResult<String> {
+    let ws = sandbox.ws()?;
+    if let Some(hash) = stored.get("hash").and_then(Value::as_str) {
+        let target = sandbox.dir.path().join("request-body.out");
+        let target_str = target
+            .to_str()
+            .ok_or_else(|| "non-utf8 target path".to_owned())?;
+        sandbox.json(what, &["blob", hash, ws, "--output", target_str, "--json"])?;
+        let bytes = std::fs::read(&target).map_err(|e| format!("read blob: {e}"))?;
+        std::fs::remove_file(&target).map_err(|e| format!("rm blob: {e}"))?;
+        check_eq!(
+            lattice::sha256_hex(&bytes),
+            hash,
+            "{what}: the blob hash is the hash of the stored bytes"
+        );
+        let blob = sandbox.json(what, &["blob", hash, ws, "--json"])?;
+        return Ok(json_str(&blob, &["blob", "body", "content"], what)?.to_owned());
     }
+    Ok(json_str(stored, &["content"], what)?.to_owned())
 }
 
-#[test]
-fn a_secret_store_row_over_a_plain_yaml_variable_is_scrubbed_from_the_body() {
-    for body in BODIES {
-        for secret in [true, false] {
-            let row = if secret { "secret" } else { "plain" };
-            let what = format!("{} over a {row} store row", body.item);
-            let host = Host::spawn();
-            let sandbox = Sandbox::with_fixture(&host.url, "body_scrub_plain.yml");
-            let mut set = vec![
+struct ScrubContext<'a> {
+    what: &'a str,
+    body: &'a Body,
+    source: Source,
+    inline_max: &'a str,
+    run_id: &'a str,
+    request_hash: &'a str,
+    var: &'a str,
+}
+
+fn prepare_scrub_args<'a>(
+    sandbox: &Sandbox,
+    what: &str,
+    source: Source,
+    var: &'a str,
+) -> TestResult<Vec<&'a str>> {
+    let ws = sandbox.ws()?;
+    let mut extra = vec!["--environment", "local"];
+    match source {
+        Source::Store => {
+            let set = sandbox.run(&[
                 "env",
                 "set",
-                sandbox.ws(),
+                ws,
                 "--environment",
                 "local",
                 "--name",
                 "token",
                 "--value",
                 TOKEN,
+                "--secret",
                 "--json",
-            ];
-            if secret {
-                set.push("--secret");
-            }
-            let set = sandbox.output(&set);
-            assert_eq!(set.status.code(), Some(0), "{what}: env set");
+            ])?;
+            check_eq!(set.code, Some(0), "{what}: env set");
+        }
+        Source::Var => extra.extend(["--var", var]),
+    }
+    Ok(extra)
+}
 
-            let run = sandbox.output(&[
-                "request",
-                "run",
-                sandbox.ws(),
-                body.item,
-                "--environment",
-                "local",
-                "--json",
-            ]);
-            assert_eq!(run.status.code(), Some(0), "{what}: run exit");
-            // The store row was hydrated and sent either way.
-            let sent = host.body(&what);
-            assert!(
-                find(&sent, body.sent).is_some(),
-                "{what}: the token was sent"
-            );
-            let document: Value = serde_json::from_slice(&run.stdout)
-                .unwrap_or_else(|error| panic!("{what}: run stdout should be JSON ({error})"));
-            let run_id = document["lattice"]["runId"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{what}: the run is recorded"))
-                .to_owned();
+fn check_scrubbed_case(body: &Body, source: Source, inline_max: &str) -> TestResult {
+    let var = format!("token={TOKEN}");
+    let what = format!("{} from {source:?}, inline max {inline_max}", body.item);
+    let host = Host::spawn()?;
+    let sandbox = Sandbox::new(&host.url)?;
+    let ws = sandbox.ws()?;
+    let extra = prepare_scrub_args(&sandbox, &what, source, &var)?;
+    let mut args = vec!["request", "run", ws, body.item];
+    args.extend_from_slice(&extra);
+    args.extend(["--inline-body-max", inline_max, "--json"]);
+    let run = sandbox.json(&what, &args)?;
+    check!(
+        find(&host.body(&what)?, body.sent).is_some(),
+        "{what}: token sent"
+    );
+    let run_id = json_str(&run, &["lattice", "runId"], &what)?.to_owned();
+    let request_hash = json_str(&run, &["lattice", "requestHash"], &what)?.to_owned();
+    let mut dry = vec!["request", "run", ws, body.item];
+    dry.extend_from_slice(&extra);
+    dry.extend(["--dry-run", "--json"]);
+    let preview = sandbox.json(&format!("{what}, dry run"), &dry)?;
+    check_eq!(
+        json_str(&preview, &["lattice", "requestHash"], &what)?,
+        request_hash,
+        "{what}: raw hash"
+    );
+    let ctx = ScrubContext {
+        what: &what,
+        body,
+        source,
+        inline_max,
+        run_id: &run_id,
+        request_hash: &request_hash,
+        var: &var,
+    };
+    verify_scrubbed_storage(&sandbox, &host, &ctx)
+}
 
-            let history = sandbox.output(&[
-                "history",
-                sandbox.ws(),
-                "--id",
-                &run_id,
-                "--bodies",
-                "--json",
-            ]);
-            assert_eq!(history.status.code(), Some(0), "{what}: history exit");
-            let row_json: Value = serde_json::from_slice(&history.stdout).unwrap();
-            let hash = row_json["run"]["request"]["body"]["hash"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{what}: the request body is a blob"))
-                .to_owned();
-            let target = sandbox.dir.path().join("request-body.out");
-            let blob = sandbox.output(&[
-                "blob",
-                &hash,
-                sandbox.ws(),
-                "--output",
-                target.to_str().unwrap(),
-                "--json",
-            ]);
-            assert_eq!(blob.status.code(), Some(0), "{what}: blob exit");
-            let stored = std::fs::read(&target).unwrap();
-            std::fs::remove_file(&target).unwrap();
-            let blob_json = sandbox.output(&["blob", &hash, sandbox.ws(), "--json"]);
-            assert_eq!(blob_json.status.code(), Some(0), "{what}: blob --json exit");
-            let sql: Vec<_> = ["SELECT * FROM runs", "SELECT * FROM blobs"]
-                .into_iter()
-                .map(|query| {
-                    let sql = sandbox.output(&["history", sandbox.ws(), "--sql", query, "--json"]);
-                    assert_eq!(sql.status.code(), Some(0), "{what}: {query}");
-                    sql
-                })
-                .collect();
+fn verify_scrubbed_storage(sandbox: &Sandbox, host: &Host, ctx: &ScrubContext<'_>) -> TestResult {
+    let ws = sandbox.ws()?;
+    let what = ctx.what;
+    let row = sandbox.json(
+        what,
+        &["history", ws, "--id", ctx.run_id, "--bodies", "--json"],
+    )?;
+    let stored = row
+        .get("run")
+        .and_then(|r| r.get("request"))
+        .and_then(|r| r.get("body"))
+        .ok_or_else(|| format!("{what}: missing stored body"))?;
+    let content = read_stored_body(sandbox, what, stored)?;
+    check!(content.contains(ctx.body.plain), "{what}: plain text kept");
+    check!(content.contains("<redacted>"), "{what}: the token replaced");
+    let sql = sandbox.json(
+        what,
+        &["history", ws, "--sql", "SELECT * FROM runs", "--json"],
+    )?;
+    check!(
+        sql.get("rows")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty()),
+        "{what}: runs rows present"
+    );
+    sandbox.json(
+        what,
+        &["history", ws, "--sql", "SELECT * FROM blobs", "--json"],
+    )?;
+    sandbox.assert_store_clean(what)?;
+    verify_frozen_replay(sandbox, host, ctx)
+}
 
-            if secret {
-                // Zero hits: what the commands print, the blob, and every
-                // file under the store.
-                for (place, output) in [
-                    ("run", &run),
-                    ("history --bodies", &history),
-                    ("blob", &blob_json),
-                    ("history --sql runs", &sql[0]),
-                    ("history --sql blobs", &sql[1]),
-                ] {
-                    assert_clean(&what, &format!("{place} stdout"), &output.stdout);
-                    assert_clean(&what, &format!("{place} stderr"), &output.stderr);
+fn verify_frozen_replay(sandbox: &Sandbox, host: &Host, ctx: &ScrubContext<'_>) -> TestResult {
+    let ws = sandbox.ws()?;
+    let mut replay = vec!["replay", ctx.run_id, ws, "--frozen"];
+    if matches!(ctx.source, Source::Var) {
+        replay.extend(["--var", ctx.var]);
+    }
+    replay.extend(["--inline-body-max", ctx.inline_max, "--json"]);
+    let replayed = sandbox.json(&format!("{}, frozen replay", ctx.what), &replay)?;
+    host.body(ctx.what)?;
+    let changed = replayed
+        .get("lattice")
+        .and_then(|l| l.get("hashChanged"))
+        .and_then(Value::as_bool);
+    check_eq!(changed, Some(false), "{}: frozen", ctx.what);
+    check_eq!(
+        json_str(&replayed, &["lattice", "requestHash"], ctx.what)?,
+        ctx.request_hash,
+        "{}: replay hash",
+        ctx.what
+    );
+    sandbox.assert_store_clean(&format!("{}, after replay", ctx.what))
+}
+
+struct CapturedOutputs<'a> {
+    run: &'a std::process::Output,
+    history: &'a std::process::Output,
+    stored: &'a [u8],
+}
+
+fn fetch_blob_bytes(sandbox: &Sandbox, what: &str, hash: &str) -> TestResult<Vec<u8>> {
+    let ws = sandbox.ws()?;
+    let target = sandbox.dir.path().join("request-body.out");
+    let target_str = target
+        .to_str()
+        .ok_or_else(|| "non-utf8 target".to_owned())?;
+    let blob = sandbox.output(&["blob", hash, ws, "--output", target_str, "--json"])?;
+    check_eq!(blob.status.code(), Some(0), "{what}: blob exit");
+    let stored = std::fs::read(&target).map_err(|e| format!("read blob: {e}"))?;
+    std::fs::remove_file(&target).map_err(|e| format!("rm blob: {e}"))?;
+    Ok(stored)
+}
+
+fn seed_store_token(sandbox: &Sandbox, what: &str, kind: RowKind) -> TestResult {
+    let mut set = vec![
+        "env",
+        "set",
+        sandbox.ws()?,
+        "--environment",
+        "local",
+        "--name",
+        "token",
+        "--value",
+        TOKEN,
+        "--json",
+    ];
+    if matches!(kind, RowKind::Secret) {
+        set.push("--secret");
+    }
+    check_eq!(
+        sandbox.output(&set)?.status.code(),
+        Some(0),
+        "{what}: env set"
+    );
+    Ok(())
+}
+
+fn run_and_fetch_history(
+    sandbox: &Sandbox,
+    host: &Host,
+    what: &str,
+    body: &Body,
+    kind: RowKind,
+) -> TestResult<(std::process::Output, std::process::Output, String)> {
+    let ws = sandbox.ws()?;
+    seed_store_token(sandbox, what, kind)?;
+    let run = sandbox.output(&[
+        "request",
+        "run",
+        ws,
+        body.item,
+        "--environment",
+        "local",
+        "--json",
+    ])?;
+    check_eq!(run.status.code(), Some(0), "{what}: run exit");
+    check!(
+        find(&host.body(what)?, body.sent).is_some(),
+        "{what}: token sent"
+    );
+    let doc: Value =
+        serde_json::from_slice(&run.stdout).map_err(|e| format!("{what}: run JSON ({e})"))?;
+    let run_id = json_str(&doc, &["lattice", "runId"], what)?.to_owned();
+    let history = sandbox.output(&["history", ws, "--id", &run_id, "--bodies", "--json"])?;
+    check_eq!(history.status.code(), Some(0), "{what}: history exit");
+    let row_json: Value = serde_json::from_slice(&history.stdout)
+        .map_err(|e| format!("{what}: history JSON ({e})"))?;
+    let hash = json_str(&row_json, &["run", "request", "body", "hash"], what)?.to_owned();
+    Ok((run, history, hash))
+}
+
+fn check_store_row_case(body: &Body, kind: RowKind) -> TestResult {
+    let label = if matches!(kind, RowKind::Secret) {
+        "secret"
+    } else {
+        "plain"
+    };
+    let what = format!("{} over a {label} store row", body.item);
+    let host = Host::spawn()?;
+    let sandbox = Sandbox::with_fixture(&host.url, "body_scrub_plain.yml")?;
+    let (run, history, hash) = run_and_fetch_history(&sandbox, &host, &what, body, kind)?;
+    let stored = fetch_blob_bytes(&sandbox, &what, &hash)?;
+    verify_store_row_outputs(
+        &sandbox,
+        &what,
+        kind,
+        body,
+        &hash,
+        &CapturedOutputs {
+            run: &run,
+            history: &history,
+            stored: &stored,
+        },
+    )
+}
+
+fn assert_secret_outputs_clean(
+    sandbox: &Sandbox,
+    what: &str,
+    body: &Body,
+    captured: &CapturedOutputs<'_>,
+    extras: &[(&str, &std::process::Output)],
+) -> TestResult {
+    for (place, out) in [("run", captured.run), ("history", captured.history)]
+        .into_iter()
+        .chain(extras.iter().copied())
+    {
+        assert_clean(what, &format!("{place} stdout"), &out.stdout);
+        assert_clean(what, &format!("{place} stderr"), &out.stderr);
+    }
+    assert_clean(what, "the blob", captured.stored);
+    check!(
+        find(captured.stored, body.plain).is_some(),
+        "{what}: plain text kept"
+    );
+    check!(
+        find(captured.stored, "<redacted>").is_some(),
+        "{what}: token replaced"
+    );
+    sandbox.assert_store_clean(what)
+}
+
+fn verify_store_row_outputs(
+    sandbox: &Sandbox,
+    what: &str,
+    kind: RowKind,
+    body: &Body,
+    hash: &str,
+    captured: &CapturedOutputs<'_>,
+) -> TestResult {
+    let ws = sandbox.ws()?;
+    let blob_json = sandbox.output(&["blob", hash, ws, "--json"])?;
+    check_eq!(blob_json.status.code(), Some(0), "{what}: blob --json exit");
+    let sql_runs = sandbox.output(&["history", ws, "--sql", "SELECT * FROM runs", "--json"])?;
+    let sql_blobs = sandbox.output(&["history", ws, "--sql", "SELECT * FROM blobs", "--json"])?;
+    check_eq!(sql_runs.status.code(), Some(0), "{what}: SELECT runs");
+    check_eq!(sql_blobs.status.code(), Some(0), "{what}: SELECT blobs");
+    if matches!(kind, RowKind::Secret) {
+        return assert_secret_outputs_clean(
+            sandbox,
+            what,
+            body,
+            captured,
+            &[
+                ("blob", &blob_json),
+                ("sql runs", &sql_runs),
+                ("sql blobs", &sql_blobs),
+            ],
+        );
+    }
+    check!(
+        find(captured.stored, body.sent).is_some(),
+        "{what}: plain value in blob"
+    );
+    check!(
+        find(captured.stored, "<redacted>").is_none(),
+        "{what}: nothing redacted"
+    );
+    check!(
+        sandbox
+            .store_files()?
+            .iter()
+            .any(|(_, b)| find(b, STEM).is_some()),
+        "{what}: plain in store"
+    );
+    Ok(())
+}
+
+#[test]
+fn request_bodies_are_scrubbed_at_write_and_still_hash_raw() {
+    let res = (|| -> TestResult {
+        for body in &BODIES {
+            for source in [Source::Store, Source::Var] {
+                for inline_max in ["0", "64KiB"] {
+                    check_scrubbed_case(body, source, inline_max)?;
                 }
-                assert_clean(&what, "the blob", &stored);
-                assert!(
-                    find(&stored, body.plain).is_some(),
-                    "{what}: plain text kept"
-                );
-                assert!(
-                    find(&stored, "<redacted>").is_some(),
-                    "{what}: the token replaced"
-                );
-                sandbox.assert_store_clean(&what);
-            } else {
-                // Control: a plain row is not a known secret, so the stored
-                // body keeps it, and so does the store on disk.
-                assert!(
-                    find(&stored, body.sent).is_some(),
-                    "{what}: the plain value is stored in the blob"
-                );
-                assert!(
-                    find(&stored, "<redacted>").is_none(),
-                    "{what}: nothing redacted"
-                );
-                assert!(
-                    sandbox
-                        .store_files()
-                        .iter()
-                        .any(|(_, bytes)| find(bytes, STEM).is_some()),
-                    "{what}: the plain value is in a store file"
-                );
             }
         }
-    }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
+}
+
+#[test]
+fn a_secret_store_row_over_a_plain_yaml_variable_is_scrubbed_from_the_body() {
+    let res = (|| -> TestResult {
+        for body in &BODIES {
+            for kind in [RowKind::Secret, RowKind::Plain] {
+                check_store_row_case(body, kind)?;
+            }
+        }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }

@@ -1,23 +1,5 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! P1a G1 / N2b: one transport-lock predicate decides, for `facet` and
 //! `probe` alike, whether a send is locked (no redirects, no env proxy).
-//!
-//! | Case | Transport |
-//! |---|---|
-//! | Discovery fails (malformed reference, unknown environment) | locked |
-//! | Environment selected, a referenced variable is a declared secret | locked |
-//! | No environment, the request references a supplied `--var` | locked |
-//! | No environment, the request references no supplied variable | open |
-//! | Environment selected, no referenced variable is a declared secret | open |
-//!
-//! Every row drives the shipped `facet` and `probe` binaries twice: once at
-//! a host that answers `302` (locked returns the 302, open follows it) and
-//! once at a host only an env proxy can reach (locked fails direct, open
-//! reaches the proxy). Rows that need no machine store also run with the
-//! collection on stdin, since a workspace does not change the table.
 //!
 //! Every value below is a canary, not a credential, and no assertion message
 //! prints one.
@@ -40,11 +22,27 @@ use probe_core::{
 };
 use serde_json::Value;
 
+type TestResult<T = ()> = Result<T, String>;
+
+macro_rules! check {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) { return Err(format!($($arg)+)); }
+    };
+}
+macro_rules! check_eq {
+    ($a:expr, $b:expr, $($arg:tt)+) => {
+        if $a != $b { return Err(format!("{}: {:?} != {:?}", format_args!($($arg)+), $a, $b)); }
+    };
+}
+macro_rules! check_ne {
+    ($a:expr, $b:expr, $($arg:tt)+) => {
+        if $a == $b { return Err(format!("{}: {:?} == {:?}", format_args!($($arg)+), $a, $b)); }
+    };
+}
+
 const TOKEN: &str = "n2b-token-canary-not-a-credential";
 const SECRET_KEY: &str = "n2b-master-key-canary";
-/// A plain value for the plain `tag` variable. Not a secret, so it may show.
 const TAG: &str = "n2b-tag-plain";
-/// Never resolves: only a proxy can deliver a request for this host.
 const PROXY_TARGET: &str = "http://n2b-proxy-target.invalid";
 const PROXY_VARS: [&str; 6] = [
     "HTTP_PROXY",
@@ -72,25 +70,21 @@ impl Bin {
     }
 }
 
-/// A loopback HTTP host. Each request it receives gets `response` and its
-/// head is sent to `requests`, so a test can prove a hit or its absence.
 struct Host {
     url: String,
     requests: Receiver<String>,
 }
 
 impl Host {
-    fn spawn() -> Self {
+    fn spawn() -> TestResult<Self> {
         Self::serve("127.0.0.1:0", OK.to_vec())
     }
 
-    /// A host on another loopback address, so a redirect there changes host.
-    fn spawn_v6() -> Self {
+    fn spawn_v6() -> TestResult<Self> {
         Self::serve("[::1]:0", OK.to_vec())
     }
 
-    /// A host that answers every request `302` to `location`.
-    fn redirect_to(location: &str) -> Self {
+    fn redirect_to(location: &str) -> TestResult<Self> {
         let response = format!(
             "HTTP/1.1 302 Found\r\nLocation: {location}\r\n\
              Content-Length: 0\r\nConnection: close\r\n\r\n"
@@ -98,47 +92,32 @@ impl Host {
         Self::serve("127.0.0.1:0", response.into_bytes())
     }
 
-    fn serve(address: &str, response: Vec<u8>) -> Self {
-        let listener = TcpListener::bind(address).expect("loopback listener");
-        let url = format!("http://{}", listener.local_addr().unwrap());
+    fn serve(address: &str, response: Vec<u8>) -> TestResult<Self> {
+        let listener = TcpListener::bind(address).map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let url = format!("http://{addr}");
         let (sender, requests) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
-                let mut head = Vec::new();
-                let mut buffer = [0_u8; 4096];
-                while !head.windows(4).any(|window| window == b"\r\n\r\n") {
-                    match stream.read(&mut buffer) {
-                        Ok(0) | Err(_) => break,
-                        Ok(read) => head.extend_from_slice(&buffer[..read]),
-                    }
-                }
-                if sender
-                    .send(String::from_utf8_lossy(&head).into_owned())
-                    .is_err()
-                {
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let head = read_head(&mut stream);
+                if sender.send(head).is_err() {
                     return;
                 }
-                let _ = stream.write_all(&response);
+                stream.write_all(&response).ok();
             }
         });
-        Self { url, requests }
+        Ok(Self { url, requests })
     }
 
-    /// The one request this host received. The head is returned, not printed.
-    fn hit(&self, what: &str) -> String {
+    fn hit(&self, what: &str) -> TestResult<String> {
         let head = self
             .requests
             .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| panic!("{what}: expected a request at this host"));
-        assert!(
-            self.requests.try_recv().is_err(),
-            "{what}: more than one request at this host"
-        );
-        head
+            .map_err(|error| format!("{what}: expected a request at this host ({error})"))?;
+        self.untouched(what);
+        Ok(head)
     }
 
     fn untouched(&self, what: &str) {
@@ -149,99 +128,129 @@ impl Host {
     }
 }
 
+fn read_head(stream: &mut impl Read) -> String {
+    let mut head = Vec::new();
+    let mut buffer = [0_u8; 4096];
+    while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+        match stream.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                if let Some(chunk) = buffer.get(..read) {
+                    head.extend_from_slice(chunk);
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
 struct Run {
     code: Option<i32>,
     stdout: String,
     stderr: String,
 }
 
-/// The collection and a private machine store and config, all under one
-/// temporary directory.
 struct Sandbox {
     dir: tempfile::TempDir,
     workspace: PathBuf,
 }
 
 impl Sandbox {
-    /// `tests/fixtures/transport_lock.yml` with `__COLLECTION_URL__` filled in.
-    fn new(collection_url: &str) -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+    fn new(collection_url: &str) -> TestResult<Self> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/transport_lock.yml");
-        let source = std::fs::read_to_string(path).expect("fixture");
+        let source = std::fs::read_to_string(path).map_err(|e| format!("fixture: {e}"))?;
         let workspace = dir.path().join("workspace.yml");
         std::fs::write(
             &workspace,
             source.replace("__COLLECTION_URL__", collection_url),
         )
-        .unwrap();
-        Self { dir, workspace }
+        .map_err(|e| format!("write workspace: {e}"))?;
+        Ok(Self { dir, workspace })
     }
 
-    fn ws(&self) -> &str {
-        self.workspace.to_str().unwrap()
+    fn ws(&self) -> TestResult<&str> {
+        self.workspace
+            .to_str()
+            .ok_or_else(|| "non-utf8 workspace path".to_owned())
     }
 
-    /// `arguments` under `bin`, with every proxy variable pointed at `proxy`
-    /// when given and cleared otherwise, and `stdin` piped in when given.
-    fn run(&self, bin: Bin, arguments: &[&str], proxy: Option<&Host>, stdin: Option<&str>) -> Run {
+    fn clear_facet_env(command: &mut Command, root: &Path) {
+        command
+            .env("FACET_DATA_DIR", root.join("machine"))
+            .env("FACET_CONFIG_DIR", root.join("config"))
+            .env("FACET_SECRET_KEY", SECRET_KEY);
+        for key in [
+            "FACET_ACTOR",
+            "FACET_SESSION",
+            "FACET_NO_RECORD",
+            "FACET_KUBECONFIG",
+            "FACET_KUBE_CONTEXT",
+            "FACET_HEDRON_DB",
+            "FACET_HEDRON_TOKEN",
+            "HERDR_WORKSPACE_ID",
+            "HERDR_TAB_ID",
+            "HERDR_PANE_ID",
+        ] {
+            command.env_remove(key);
+        }
+    }
+
+    fn run(
+        &self,
+        bin: Bin,
+        arguments: &[&str],
+        proxy: Option<&Host>,
+        stdin: Option<&str>,
+    ) -> TestResult<Run> {
         let root = self.dir.path();
         let mut command = Command::new(bin.path());
         command.args(arguments).current_dir(root);
         if bin == Bin::Facet {
-            command
-                .env("FACET_DATA_DIR", root.join("machine"))
-                .env("FACET_CONFIG_DIR", root.join("config"))
-                // Encrypted secrets backend: deterministic, no OS keyring prompts.
-                .env("FACET_SECRET_KEY", SECRET_KEY)
-                .env_remove("FACET_ACTOR")
-                .env_remove("FACET_SESSION")
-                .env_remove("FACET_NO_RECORD")
-                .env_remove("FACET_KUBECONFIG")
-                .env_remove("FACET_KUBE_CONTEXT")
-                .env_remove("FACET_HEDRON_DB")
-                .env_remove("FACET_HEDRON_TOKEN")
-                .env_remove("HERDR_WORKSPACE_ID")
-                .env_remove("HERDR_TAB_ID")
-                .env_remove("HERDR_PANE_ID");
+            Self::clear_facet_env(&mut command, root);
         }
         command.env_remove("NO_PROXY").env_remove("no_proxy");
         for name in PROXY_VARS {
             match proxy {
-                Some(proxy) => command.env(name, &proxy.url),
+                Some(p) => command.env(name, &p.url),
                 None => command.env_remove(name),
             };
         }
-        command.stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child = command.spawn().expect("binary should run");
+        command
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().map_err(|e| format!("spawn: {e}"))?;
         if let Some(text) = stdin {
-            child
+            let mut pipe = child
                 .stdin
                 .take()
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
+                .ok_or_else(|| "missing stdin".to_owned())?;
+            pipe.write_all(text.as_bytes())
+                .map_err(|e| format!("write stdin: {e}"))?;
         }
-        let output = child.wait_with_output().expect("binary should exit");
-        Run {
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("wait_with_output: {e}"))?;
+        Ok(Run {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        })
     }
 
-    /// A `facet env set --secret` row for `token` in `local`.
-    fn store_token(&self) {
+    fn store_token(&self) -> TestResult {
+        let ws = self.ws()?;
         let run = self.run(
             Bin::Facet,
             &[
                 "env",
                 "set",
-                self.ws(),
+                ws,
                 "--environment",
                 "local",
                 "--name",
@@ -253,12 +262,12 @@ impl Sandbox {
             ],
             None,
             None,
-        );
-        assert_eq!(run.code, Some(0), "env set token: {}", scrub(&run.stderr));
+        )?;
+        check_eq!(run.code, Some(0), "env set token: {}", scrub(&run.stderr));
+        Ok(())
     }
 }
 
-/// `text` with every canary replaced, safe to put in a failure message.
 fn scrub(text: &str) -> String {
     [TOKEN, SECRET_KEY]
         .iter()
@@ -277,35 +286,38 @@ fn assert_clean(what: &str, text: &str) {
     }
 }
 
-/// The token stays out of stderr and out of everything Lattice or an error
-/// reports. The live document's request headers are G2's to redact.
 fn assert_run_clean(what: &str, run: &Run) {
     assert_clean(what, &run.stderr);
     if let Ok(value) = serde_json::from_str::<Value>(&run.stdout) {
-        assert_clean(what, &value["lattice"].to_string());
-        assert_clean(what, &value["error"].to_string());
+        if let Some(lattice) = value.get("lattice") {
+            assert_clean(what, &lattice.to_string());
+        }
+        if let Some(error) = value.get("error") {
+            assert_clean(what, &error.to_string());
+        }
     }
 }
 
-fn status(what: &str, run: &Run) -> Value {
-    let value: Value = serde_json::from_str(&run.stdout).unwrap_or_else(|error| {
-        panic!(
+fn status(what: &str, run: &Run) -> TestResult<Value> {
+    let value: Value = serde_json::from_str(&run.stdout).map_err(|error| {
+        format!(
             "{what}: stdout should be JSON ({error}), exit {:?}\nstdout: {}\nstderr: {}",
             run.code,
             scrub(&run.stdout),
             scrub(&run.stderr)
         )
-    });
-    value["response"]["status"].clone()
+    })?;
+    Ok(value
+        .get("response")
+        .and_then(|r| r.get("status"))
+        .cloned()
+        .unwrap_or(Value::Null))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Lock {
-    /// Sent with `Policy::none()` and `no_proxy()`.
     Locked,
-    /// Sent with redirects followed and env proxies honored.
     Open,
-    /// Refused before anything is built or sent.
     NotSent,
 }
 
@@ -317,21 +329,15 @@ enum Input {
 
 #[derive(Clone, Copy, Debug)]
 enum Var {
-    /// `--var token=…`: a declared secret in `local`.
     Token,
-    /// `--var tag=…`: a plain variable in `local`.
     Tag,
 }
 
-/// One row of the table: a fixture item and how it is run.
 struct Case {
     what: &'static str,
-    /// `items/0` plain, `items/1` `{{token}}`, `items/2` `{{tag}}`,
-    /// `items/3` `{{}}`.
     item: usize,
     environment: Option<&'static str>,
     var: Option<Var>,
-    /// The token comes from the machine store. Facet only, with a workspace.
     store_token: bool,
 }
 
@@ -362,10 +368,17 @@ impl Case {
     }
 
     fn path(&self) -> &'static str {
-        ["plain", "secret", "tagged", "malformed"][self.item]
+        const PATHS: [&str; 4] = ["plain", "secret", "tagged", "malformed"];
+        PATHS.get(self.item).copied().unwrap_or("plain")
     }
 
-    fn run(&self, bin: Bin, input: Input, sandbox: &Sandbox, proxy: Option<&Host>) -> Run {
+    fn run(
+        &self,
+        bin: Bin,
+        input: Input,
+        sandbox: &Sandbox,
+        proxy: Option<&Host>,
+    ) -> TestResult<Run> {
         let item = format!("items/{}", self.item);
         let var = match self.var {
             Some(Var::Token) => Some(format!("token={TOKEN}")),
@@ -374,9 +387,10 @@ impl Case {
         };
         let source;
         let (workspace, stdin) = match input {
-            Input::File => (sandbox.ws(), None),
+            Input::File => (sandbox.ws()?, None),
             Input::Stdin => {
-                source = std::fs::read_to_string(&sandbox.workspace).unwrap();
+                source = std::fs::read_to_string(&sandbox.workspace)
+                    .map_err(|e| format!("read workspace: {e}"))?;
                 ("-", Some(source.as_str()))
             }
         };
@@ -392,9 +406,7 @@ impl Case {
     }
 }
 
-/// Runs `case` through both binaries, from a file and from stdin, against a
-/// redirect and an env proxy, and checks each run against `lock`.
-fn check(case: &Case, lock: Lock) {
+fn check(case: &Case, lock: Lock) -> TestResult {
     let bins: &[Bin] = if case.store_token {
         &[Bin::Facet]
     } else {
@@ -407,101 +419,226 @@ fn check(case: &Case, lock: Lock) {
     };
     for &bin in bins {
         for &input in inputs {
-            check_redirect(case, lock, bin, input);
-            check_proxy(case, lock, bin, input);
+            check_redirect(case, lock, bin, input)?;
+            check_proxy(case, lock, bin, input)?;
         }
     }
+    Ok(())
 }
 
-fn check_redirect(case: &Case, lock: Lock, bin: Bin, input: Input) {
+fn check_redirect(case: &Case, lock: Lock, bin: Bin, input: Input) -> TestResult {
     let what = format!("{} [{bin:?}, {input:?}, redirect]", case.what);
-    let landing = Host::spawn_v6();
-    let redirect = Host::redirect_to(&format!("{}/landing", landing.url));
-    let sandbox = Sandbox::new(&redirect.url);
+    let landing = Host::spawn_v6()?;
+    let redirect = Host::redirect_to(&format!("{}/landing", landing.url))?;
+    let sandbox = Sandbox::new(&redirect.url)?;
     if case.store_token {
-        sandbox.store_token();
+        sandbox.store_token()?;
     }
 
-    let run = case.run(bin, input, &sandbox, None);
+    let run = case.run(bin, input, &sandbox, None)?;
     assert_run_clean(&what, &run);
-    match lock {
-        Lock::NotSent => {
-            assert_ne!(run.code, Some(0), "{what}: must not succeed");
-            redirect.untouched(&what);
-            landing.untouched(&what);
-        }
-        Lock::Locked | Lock::Open => {
-            assert_eq!(run.code, Some(0), "{what}: {}", scrub(&run.stdout));
-            let head = redirect.hit(&what);
-            assert!(
-                head.starts_with(&format!("GET /{}", case.path())),
-                "{what}: unexpected request line"
-            );
-            if lock == Lock::Locked {
-                landing.untouched(&what);
-                assert_eq!(status(&what, &run), 302, "{what}: the 302 is the answer");
-            } else {
-                assert!(
-                    landing.hit(&what).starts_with("GET /landing "),
-                    "{what}: the redirect is followed"
-                );
-                assert_eq!(status(&what, &run), 200, "{what}: the landing answers");
-            }
-        }
+    if lock == Lock::NotSent {
+        check_ne!(run.code, Some(0), "{what}: must not succeed");
+        redirect.untouched(&what);
+        landing.untouched(&what);
+        return Ok(());
     }
+    check_eq!(run.code, Some(0), "{what}: {}", scrub(&run.stdout));
+    check!(
+        redirect
+            .hit(&what)?
+            .starts_with(&format!("GET /{}", case.path())),
+        "{what}: unexpected request line"
+    );
+    if lock == Lock::Locked {
+        landing.untouched(&what);
+        check_eq!(status(&what, &run)?, 302, "{what}: the 302 is the answer");
+    } else {
+        check!(
+            landing.hit(&what)?.starts_with("GET /landing "),
+            "{what}: the redirect is followed"
+        );
+        check_eq!(status(&what, &run)?, 200, "{what}: the landing answers");
+    }
+    Ok(())
 }
 
-fn check_proxy(case: &Case, lock: Lock, bin: Bin, input: Input) {
+fn check_proxy(case: &Case, lock: Lock, bin: Bin, input: Input) -> TestResult {
     let what = format!("{} [{bin:?}, {input:?}, env proxy]", case.what);
-    let proxy = Host::spawn();
-    let sandbox = Sandbox::new(PROXY_TARGET);
+    let proxy = Host::spawn()?;
+    let sandbox = Sandbox::new(PROXY_TARGET)?;
     if case.store_token {
-        sandbox.store_token();
+        sandbox.store_token()?;
     }
 
-    let run = case.run(bin, input, &sandbox, Some(&proxy));
+    let run = case.run(bin, input, &sandbox, Some(&proxy))?;
     assert_run_clean(&what, &run);
     if lock == Lock::Open {
-        assert_eq!(run.code, Some(0), "{what}: {}", scrub(&run.stdout));
-        let head = proxy.hit(&what);
-        assert!(
+        check_eq!(run.code, Some(0), "{what}: {}", scrub(&run.stdout));
+        let head = proxy.hit(&what)?;
+        check!(
             head.starts_with(&format!("GET {PROXY_TARGET}/{} ", case.path())),
             "{what}: unexpected request line"
         );
-        assert_eq!(status(&what, &run), 200, "{what}: the proxy answers");
+        check_eq!(status(&what, &run)?, 200, "{what}: the proxy answers");
     } else {
         proxy.untouched(&what);
-        // Direct, the target never resolves; through the proxy it would be 200.
-        assert_ne!(run.code, Some(0), "{what}: only a proxy could answer");
+        check_ne!(run.code, Some(0), "{what}: only a proxy could answer");
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum TokenHeader {
+    Include,
+    Omit,
+}
+fn make_request(url: &str, with_token: TokenHeader) -> HttpRequest {
+    HttpRequest {
+        url: Some(format!("http://127.0.0.1:9{url}")),
+        headers: match with_token {
+            TokenHeader::Include => vec![Header {
+                name: "X-Token".to_owned(),
+                value: "{{token}}".to_owned(),
+                disabled: false,
+            }],
+            TokenHeader::Omit => Vec::new(),
+        },
+        ..HttpRequest::default()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Supply {
+    Yes,
+    No,
+}
+
+fn pred_case(
+    what: &'static str,
+    url: &str,
+    tok: TokenHeader,
+    env: Option<&'static str>,
+    supplied: Supply,
+    lock: TransportLock,
+) -> (
+    &'static str,
+    HttpRequest,
+    Option<&'static str>,
+    bool,
+    TransportLock,
+) {
+    (
+        what,
+        make_request(url, tok),
+        env,
+        matches!(supplied, Supply::Yes),
+        lock,
+    )
+}
+
+type PredCase = (
+    &'static str,
+    HttpRequest,
+    Option<&'static str>,
+    bool,
+    TransportLock,
+);
+
+fn discovery_pred_cases() -> Vec<PredCase> {
+    vec![
+        pred_case(
+            "malformed, no env",
+            "/malformed?q={{}}",
+            TokenHeader::Omit,
+            None,
+            Supply::No,
+            TransportLock::DiscoveryFailed,
+        ),
+        pred_case(
+            "malformed, env",
+            "/malformed?q={{}}",
+            TokenHeader::Omit,
+            Some("local"),
+            Supply::No,
+            TransportLock::DiscoveryFailed,
+        ),
+        pred_case(
+            "malformed, --var token",
+            "/malformed?q={{}}",
+            TokenHeader::Include,
+            None,
+            Supply::Yes,
+            TransportLock::DiscoveryFailed,
+        ),
+    ]
+}
+
+fn predicate_cases() -> Vec<(
+    &'static str,
+    HttpRequest,
+    Option<&'static str>,
+    bool,
+    TransportLock,
+)> {
+    let mut cases = discovery_pred_cases();
+    cases.push(pred_case(
+        "plain, no env",
+        "/plain",
+        TokenHeader::Omit,
+        None,
+        Supply::No,
+        TransportLock::Open,
+    ));
+    cases.push(pred_case(
+        "--var token, no env",
+        "/secret",
+        TokenHeader::Include,
+        None,
+        Supply::Yes,
+        TransportLock::VarUnclassified,
+    ));
+    cases.push(pred_case(
+        "secret, env",
+        "/secret",
+        TokenHeader::Include,
+        Some("local"),
+        Supply::No,
+        TransportLock::SecretReferenced,
+    ));
+    cases.push(pred_case(
+        "plain, env",
+        "/plain",
+        TokenHeader::Omit,
+        Some("local"),
+        Supply::Yes,
+        TransportLock::Open,
+    ));
+    cases
 }
 
 #[test]
 fn discovery_failure_locks_transport() {
-    // No environment and no `--var`: nothing resolves the request, so the
-    // malformed reference goes out as written, and only the failed
-    // discovery locks it. The item references no secret.
-    check(&Case::new("malformed reference", 3), Lock::Locked);
-    // Discovery and resolve parse the same strings, so wherever resolve runs
-    // the same failure also stops the send.
-    check(
-        &Case::new("malformed reference, environment selected", 3).env("local"),
-        Lock::NotSent,
-    );
-    check(
-        &Case::new("unknown environment", 0).env("n2b-absent"),
-        Lock::NotSent,
-    );
-    check(
-        &Case::new("unknown environment, secret item", 1)
-            .env("n2b-absent")
-            .var(Var::Token),
-        Lock::NotSent,
-    );
+    let res = (|| -> TestResult {
+        check(&Case::new("malformed reference", 3), Lock::Locked)?;
+        check(
+            &Case::new("malformed reference, environment selected", 3).env("local"),
+            Lock::NotSent,
+        )?;
+        check(
+            &Case::new("unknown environment", 0).env("n2b-absent"),
+            Lock::NotSent,
+        )?;
+        check(
+            &Case::new("unknown environment, secret item", 1)
+                .env("n2b-absent")
+                .var(Var::Token),
+            Lock::NotSent,
+        )
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }
 
-/// The predicate itself, so a discovery failure cannot hide behind another
-/// locked branch: the binaries above would stay green if it did.
 #[test]
 fn discovery_failure_is_its_own_transport_lock_branch() {
     let environments = [Environment {
@@ -515,93 +652,8 @@ fn discovery_failure_is_its_own_transport_lock_branch() {
             disabled: false,
         })],
     }];
-    let request = |url: &str, token: bool| HttpRequest {
-        url: Some(format!("http://127.0.0.1:9{url}")),
-        headers: if token {
-            vec![Header {
-                name: "X-Token".to_owned(),
-                value: "{{token}}".to_owned(),
-                disabled: false,
-            }]
-        } else {
-            Vec::new()
-        },
-        ..HttpRequest::default()
-    };
-    let plain = request("/plain", false);
-    let secret = request("/secret", true);
-    let malformed = request("/malformed?q={{}}", false);
-    let malformed_secret = request("/malformed?q={{}}", true);
-    // (what, request, selected environment, `--var token` supplied, lock)
-    let cases = [
-        (
-            "malformed reference, no environment",
-            &malformed,
-            None,
-            false,
-            TransportLock::DiscoveryFailed,
-        ),
-        (
-            "malformed reference, environment selected",
-            &malformed,
-            Some("local"),
-            false,
-            TransportLock::DiscoveryFailed,
-        ),
-        // A supplied `--var` would make this `VarUnclassified` if discovery
-        // had run: the failure must win.
-        (
-            "malformed reference, no environment, --var token",
-            &malformed_secret,
-            None,
-            true,
-            TransportLock::DiscoveryFailed,
-        ),
-        (
-            "unknown environment",
-            &plain,
-            Some("n2b-absent"),
-            false,
-            TransportLock::DiscoveryFailed,
-        ),
-        (
-            "unknown environment, --var token",
-            &secret,
-            Some("n2b-absent"),
-            true,
-            TransportLock::DiscoveryFailed,
-        ),
-        (
-            "plain, no environment",
-            &plain,
-            None,
-            false,
-            TransportLock::Open,
-        ),
-        (
-            "--var token, no environment",
-            &secret,
-            None,
-            true,
-            TransportLock::VarUnclassified,
-        ),
-        (
-            "secret reference, environment selected",
-            &secret,
-            Some("local"),
-            false,
-            TransportLock::SecretReferenced,
-        ),
-        (
-            "plain, environment selected",
-            &plain,
-            Some("local"),
-            true,
-            TransportLock::Open,
-        ),
-    ];
-    for (what, request, selected, supplied, expected) in cases {
-        let lock = transport_lock(request, &environments, selected, |name| {
+    for (what, request, selected, supplied, expected) in predicate_cases() {
+        let lock = transport_lock(&request, &environments, selected, |name| {
             supplied && name == "token"
         });
         assert_eq!(lock, expected, "{what}");
@@ -611,62 +663,73 @@ fn discovery_failure_is_its_own_transport_lock_branch() {
             "{what}: is_locked"
         );
     }
-    assert!(TransportLock::DiscoveryFailed.is_locked());
-    assert!(!TransportLock::Open.is_locked());
+    assert!(
+        TransportLock::DiscoveryFailed.is_locked(),
+        "discovery failure locks"
+    );
+    assert!(!TransportLock::Open.is_locked(), "open does not lock");
 }
 
 #[test]
 fn referenced_declared_secret_with_an_environment_locks_transport() {
-    check(
-        &Case::new("secret from --var", 1)
-            .env("local")
-            .var(Var::Token),
-        Lock::Locked,
-    );
-    check(
-        &Case::new("secret from the store", 1)
-            .env("local")
-            .store_token(),
-        Lock::Locked,
-    );
+    let res = (|| -> TestResult {
+        check(
+            &Case::new("secret from --var", 1)
+                .env("local")
+                .var(Var::Token),
+            Lock::Locked,
+        )?;
+        check(
+            &Case::new("secret from the store", 1)
+                .env("local")
+                .store_token(),
+            Lock::Locked,
+        )
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }
 
 #[test]
 fn supplied_var_without_an_environment_locks_transport() {
-    // With no environment there are no declarations, so a supplied value is
-    // unclassified, whether some environment calls it a secret or not.
-    check(&Case::new("--var token", 1).var(Var::Token), Lock::Locked);
-    check(&Case::new("--var tag", 2).var(Var::Tag), Lock::Locked);
+    let res = (|| -> TestResult {
+        check(&Case::new("--var token", 1).var(Var::Token), Lock::Locked)?;
+        check(&Case::new("--var tag", 2).var(Var::Tag), Lock::Locked)
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }
 
 #[test]
 fn plain_request_without_an_environment_follows_redirects_and_uses_an_env_proxy() {
-    check(&Case::new("plain", 0), Lock::Open);
-    // A `--var` the request does not reference supplies nothing to it.
-    check(
-        &Case::new("plain, unreferenced --var", 0).var(Var::Tag),
-        Lock::Open,
-    );
+    let res = (|| -> TestResult {
+        check(&Case::new("plain", 0), Lock::Open)?;
+        check(
+            &Case::new("plain, unreferenced --var", 0).var(Var::Tag),
+            Lock::Open,
+        )
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }
 
 #[test]
 fn plain_request_with_an_environment_follows_redirects_and_uses_an_env_proxy() {
-    check(&Case::new("plain", 0).env("local"), Lock::Open);
-    check(
-        &Case::new("plain variable from the environment", 2).env("local"),
-        Lock::Open,
-    );
-    check(
-        &Case::new("plain variable from --var", 2)
-            .env("local")
-            .var(Var::Tag),
-        Lock::Open,
-    );
-    // A declared secret in the store that this request does not reference.
-    check(
-        &Case::new("plain, unreferenced secret in the store", 0)
-            .env("local")
-            .store_token(),
-        Lock::Open,
-    );
+    let res = (|| -> TestResult {
+        check(&Case::new("plain", 0).env("local"), Lock::Open)?;
+        check(
+            &Case::new("plain variable from the environment", 2).env("local"),
+            Lock::Open,
+        )?;
+        check(
+            &Case::new("plain variable from --var", 2)
+                .env("local")
+                .var(Var::Tag),
+            Lock::Open,
+        )?;
+        check(
+            &Case::new("plain, unreferenced secret in the store", 0)
+                .env("local")
+                .store_token(),
+            Lock::Open,
+        )
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }

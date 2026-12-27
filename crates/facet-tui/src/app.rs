@@ -536,6 +536,10 @@ impl RecordSummary {
                 run_id: None,
                 note: format!("unrecorded: {message}"),
             },
+            _ => Self {
+                run_id: None,
+                note: "unrecorded".to_string(),
+            },
         }
     }
 }
@@ -5851,5 +5855,15 @@ mod tests {
             )))),
             BodyKind::File
         );
+    }
+
+    #[test]
+    fn record_summary_formats_skipped_and_failed() {
+        let skipped = RecordSummary::from_recording(&Recording::Skipped("policy"));
+        assert_eq!(skipped.run_id, None);
+        assert_eq!(skipped.note, "policy");
+        let failed = RecordSummary::from_recording(&Recording::Failed("disk".to_owned()));
+        assert_eq!(failed.run_id, None);
+        assert_eq!(failed.note, "unrecorded: disk");
     }
 }

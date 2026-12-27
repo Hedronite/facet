@@ -19,44 +19,64 @@ const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 /// Builds the shared transport from an explicitly selected project kubeconfig.
 /// Without `FACET_KUBECONFIG`, ordinary Facet HTTP behavior is unchanged.
 /// `FACET_KUBE_CONTEXT` optionally selects a context within that one file.
+///
+/// # Errors
+///
+/// Returns [`HttpError::ClientConfiguration`] when environment selection or
+/// kubeconfig validation fails.
 pub fn http_engine_from_env() -> Result<HttpEngine, HttpError> {
-    let Some(path) = std::env::var_os("FACET_KUBECONFIG") else {
+    let Some((path, context)) = kube_selection_from_env()? else {
         return HttpEngine::new();
     };
-    if path.is_empty() {
-        return Err(config("FACET_KUBECONFIG is empty"));
-    }
-    let context = match std::env::var("FACET_KUBE_CONTEXT") {
-        Ok(value) if !value.is_empty() => Some(value),
-        Ok(_) => return Err(config("FACET_KUBE_CONTEXT is empty")),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(_) => return Err(config("FACET_KUBE_CONTEXT is not valid UTF-8")),
-    };
-    http_engine_from_kubeconfig(Path::new(&path), context.as_deref())
+    http_engine_from_kubeconfig(&path, context.as_deref())
 }
 
 /// Returns the Kubernetes API server URL from `FACET_KUBECONFIG` when set.
+///
+/// # Errors
+///
+/// Returns [`HttpError::ClientConfiguration`] when environment selection or
+/// kubeconfig validation fails.
 pub fn kube_api_base_from_env() -> Result<Option<String>, HttpError> {
+    let Some((path, context)) = kube_selection_from_env()? else {
+        return Ok(None);
+    };
+    let resolved = resolve_kubeconfig(&path, context.as_deref())?;
+    Ok(Some(
+        resolved.cluster.server.trim_end_matches('/').to_owned(),
+    ))
+}
+
+fn kube_selection_from_env() -> Result<Option<(PathBuf, Option<String>)>, HttpError> {
     let Some(path) = std::env::var_os("FACET_KUBECONFIG") else {
         return Ok(None);
     };
     if path.is_empty() {
         return Err(config("FACET_KUBECONFIG is empty"));
     }
-    let context = match std::env::var("FACET_KUBE_CONTEXT") {
-        Ok(value) if !value.is_empty() => Some(value),
-        Ok(_) => return Err(config("FACET_KUBE_CONTEXT is empty")),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(_) => return Err(config("FACET_KUBE_CONTEXT is not valid UTF-8")),
-    };
-    let resolved = resolve_kubeconfig(Path::new(&path), context.as_deref())?;
-    Ok(Some(
-        resolved.cluster.server.trim_end_matches('/').to_owned(),
-    ))
+    let context = parse_kube_context(std::env::var("FACET_KUBE_CONTEXT"))?;
+    Ok(Some((PathBuf::from(path), context)))
+}
+
+fn parse_kube_context(
+    value: Result<String, std::env::VarError>,
+) -> Result<Option<String>, HttpError> {
+    match value {
+        Ok(value) if !value.is_empty() => Ok(Some(value)),
+        Ok(_) => Err(config("FACET_KUBE_CONTEXT is empty")),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(config("FACET_KUBE_CONTEXT is not valid UTF-8")),
+    }
 }
 
 /// Loads a single kubeconfig and creates a verified client-certificate engine.
 /// This synchronous filesystem work belongs off the UI event thread.
+///
+/// # Errors
+///
+/// Returns [`HttpError::ClientConfiguration`] when the kubeconfig or any
+/// referenced credential file is missing, oversized, invalid, or uses an
+/// unsupported authentication mode.
 pub fn http_engine_from_kubeconfig(
     path: &Path,
     selected: Option<&str>,
@@ -98,12 +118,17 @@ fn resolve_kubeconfig(path: &Path, selected: Option<&str>) -> Result<ResolvedKub
     let user = unique(&kube.users, &context.context.user, |entry| &entry.name)?
         .user
         .clone();
+    validate_kube_profile(&cluster, &user)?;
+    Ok(ResolvedKube { cluster, user })
+}
+
+fn validate_kube_profile(cluster: &Cluster, user: &User) -> Result<(), HttpError> {
     if cluster.insecure_skip_tls_verify || !cluster.extra.is_empty() || !user.extra.is_empty() {
         return Err(config(
             "unsupported kubeconfig transport/authentication: use verified CA and client certificate/key; exec, auth-provider, bearer tokens, proxies, TLS-name overrides and impersonation are not supported by this profile",
         ));
     }
-    Ok(ResolvedKube { cluster, user })
+    Ok(())
 }
 
 fn unique<'a, T>(
@@ -215,4 +240,117 @@ struct User {
     key_file: Option<PathBuf>,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_and_material_enforce_required_invariants() {
+        let items = vec!["a", "b", "b"];
+        assert!(unique(&items, "", |s| s).is_err());
+        assert_eq!(unique(&items, "a", |s| s).ok().copied(), Some("a"));
+        assert!(unique(&items, "missing", |s| s).is_err());
+        assert!(unique(&items, "b", |s| s).is_err());
+        assert!(material(Path::new("."), &Some("!!!".to_owned()), &None).is_err());
+        assert!(material(Path::new("."), &None, &None).is_err());
+        assert_eq!(
+            material(Path::new("."), &Some("b2s=".to_owned()), &None).ok(),
+            Some(b"ok".to_vec())
+        );
+    }
+
+    #[test]
+    fn resolve_kubeconfig_rejects_bad_docs_and_unsupported_fields() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let bad = tmp.path().join("bad.yml");
+        assert!(
+            std::fs::write(
+                &bad,
+                "apiVersion: v2\nkind: Config\nclusters: []\nusers: []\ncontexts: []\n"
+            )
+            .is_ok()
+        );
+        assert!(resolve_kubeconfig(&bad, None).is_err());
+        assert!(std::fs::write(&bad, "not: [valid").is_ok());
+        assert!(resolve_kubeconfig(&bad, None).is_err());
+        let missing = tmp.path().join("missing.yml");
+        assert!(read_bounded(&missing).is_err());
+        assert!(kube_selection_from_env().is_ok());
+    }
+
+    #[test]
+    fn parse_kube_context_handles_all_env_states() {
+        assert_eq!(
+            super::parse_kube_context(Ok("m1".to_owned())).ok(),
+            Some(Some("m1".to_owned()))
+        );
+        assert!(super::parse_kube_context(Ok(String::new())).is_err());
+        assert_eq!(
+            super::parse_kube_context(Err(std::env::VarError::NotPresent)).ok(),
+            Some(None)
+        );
+        let bad = std::ffi::OsString::from(String::new());
+        assert!(super::parse_kube_context(Err(std::env::VarError::NotUnicode(bad))).is_err());
+    }
+
+    #[test]
+    fn kube_api_base_from_env_returns_configured_server() {
+        if std::env::var_os("FACET_KUBE_SUBPROC").is_some() {
+            assert_eq!(
+                kube_api_base_from_env().ok().flatten().as_deref(),
+                Some("https://127.0.0.1:6443")
+            );
+            return;
+        }
+        run_kube_subproc();
+    }
+
+    fn run_kube_subproc() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Some(cfg) = write_test_kubeconfig(tmp.path()) else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "transport::tests::kube_api_base_from_env_returns_configured_server",
+                "--nocapture",
+            ])
+            .env("FACET_KUBE_SUBPROC", "1")
+            .env("FACET_KUBECONFIG", &cfg)
+            .env_remove("FACET_KUBE_CONTEXT")
+            .output();
+        assert!(out.is_ok_and(|o| o.status.success()), "kube subproc failed");
+    }
+
+    fn write_test_kubeconfig(dir: &std::path::Path) -> Option<PathBuf> {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, "ca");
+        params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        let key = KeyPair::generate().ok()?;
+        let cert = params.self_signed(&key).ok()?;
+        let ca = BASE64_STANDARD.encode(cert.pem());
+        let ck = BASE64_STANDARD.encode(key.serialize_pem());
+        let doc = serde_json::json!({
+            "apiVersion": "v1", "kind": "Config", "current-context": "m1",
+            "clusters": [{"name": "c", "cluster": {"server": "https://127.0.0.1:6443/", "certificate-authority-data": ca}}],
+            "users": [{"name": "u", "user": {"client-certificate-data": ca, "client-key-data": ck}}],
+            "contexts": [{"name": "m1", "context": {"cluster": "c", "user": "u"}}]
+        });
+        let path = dir.join("config");
+        std::fs::write(&path, serde_json::to_vec(&doc).ok()?).ok()?;
+        Some(path)
+    }
 }

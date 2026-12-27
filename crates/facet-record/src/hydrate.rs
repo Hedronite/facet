@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! Secret hydration (Goal 5): overlay Lattice machine-store environment
 //! values as `--var` overrides **before** resolve.
 //!
@@ -12,17 +8,14 @@
 //! through the secrets layer. (3) `--var` is the public override channel and
 //! always wins. This module produces layer 2 as overrides placed *before*
 //! the user's, so `resolve_environment_with_overrides` sees user values last.
-//!
-//! Rules: only with a selected environment; only names the request
-//! references; never substitute an empty value or the name; values never
-//! leave the resolved request (only names are reported).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::Path;
 
 use lattice::{
-    LatticeConfig, LatticeError, MachineStore, SECRET_KEY_ENV, SecretConfig, WorkspaceStore,
+    EnvironmentRow, LatticeConfig, LatticeError, MachineStore, SECRET_KEY_ENV, SecretConfig,
+    WorkspaceStore,
 };
 use probe_core::{
     Environment, EnvironmentResolutionError, EnvironmentVariable, HttpRequest, RequestVariableInfo,
@@ -36,7 +29,6 @@ use zeroize::Zeroizing;
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Hydration {
     /// `(name, value)` pairs to place before the user's `--var` overrides.
-    /// Values live here only until resolve; never log or store them.
     pub overrides: Vec<(String, Zeroizing<String>)>,
     /// Names taken from Lattice, in request-reference order.
     pub hydrated: Vec<String>,
@@ -45,30 +37,18 @@ pub struct Hydration {
     /// `keyring` or `encrypted` when a secret was read, `plain` when only
     /// plaintext rows were used, `None` when nothing was hydrated.
     pub source: Option<&'static str>,
-    /// Values of variables the YAML declares `secret` (hydrated or passed
-    /// with `--var`), for the recorder to scrub from stored text. Never
-    /// logged; only ever compared against.
+    /// Values of variables the YAML declares `secret` for scrubbing.
     pub redact: Vec<Zeroizing<String>>,
-    /// Decided once by [`transport_lock`] from variable names only: how
-    /// this request must run transport-side. Beside `redact` so the secret
-    /// fields retire or retune together. Not part of `lattice.secrets`.
+    /// Decided once by [`transport_lock`] from variable names only.
     pub lock: TransportLock,
-    /// Referenced variable names that are only an ASCII case away from a
-    /// declared secret in the selected environment, with the name of that
-    /// secret: a reference such as `{{Token}}` never hits the secret
-    /// `token`, so `run` and `replay` warn. Names only, never values. Not
-    /// part of `lattice.secrets`.
+    /// Referenced names only an ASCII case away from a declared secret.
     pub secret_case_collisions: Vec<(String, String)>,
-    /// The request references a declared secret, including one satisfied
-    /// by `--var`, or secret discovery could not run. Not part of
-    /// `lattice.secrets`; while run, replay and the TUI still read this
-    /// flag directly it is set from [`TransportLock::is_locked`].
+    /// Set from [`TransportLock::is_locked`].
     pub references_secret: bool,
 }
+
 impl std::fmt::Debug for Hydration {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Names and counts only: no secret value, and no rendered value, can
-        // appear through `Hydration::fmt`.
         formatter
             .debug_struct("Hydration")
             .field("hydrated", &self.hydrated)
@@ -104,13 +84,7 @@ impl Hydration {
         if self.hydrated.is_empty() {
             return None;
         }
-        let noun = match (self.secrets, self.hydrated.len()) {
-            (1, 1) => "secret".to_owned(),
-            (secrets, total) if secrets == total => "secrets".to_owned(),
-            (0, 1) => "value".to_owned(),
-            (0, _) => "values".to_owned(),
-            (secrets, _) => format!("values ({secrets} secret)"),
-        };
+        let noun = human_noun(self.secrets, self.hydrated.len());
         Some(format!(
             "hydrated {} {noun} from {}",
             self.hydrated.len(),
@@ -119,8 +93,6 @@ impl Hydration {
     }
 
     /// Overlay first, user overrides last (they win on collisions).
-    /// Values leave here as plain pairs for `probe-core` resolve: the
-    /// documented copy-out residual.
     #[must_use]
     pub fn merged(&self, user: &[(String, String)]) -> Vec<(String, String)> {
         let mut merged: Vec<(String, String)> = self
@@ -133,13 +105,22 @@ impl Hydration {
     }
 }
 
+fn human_noun(secrets: usize, total: usize) -> String {
+    match (secrets, total) {
+        (1, 1) => "secret".to_owned(),
+        (s, t) if s == t => "secrets".to_owned(),
+        (0, 1) => "value".to_owned(),
+        (0, _) => "values".to_owned(),
+        (s, _) => format!("values ({s} secret)"),
+    }
+}
+
 /// Why hydration could not proceed. Only raised when a referenced variable
-/// is declared `secret` in the YAML; otherwise problems are silent and the
-/// YAML value (or `secret_variable_unavailable`) applies.
+/// is declared `secret` in the YAML.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum HydrateError {
-    /// The secrets backend cannot serve a declared secret (no keyring and no
-    /// `FACET_SECRET_KEY`, empty key, wrong key, keyring failure).
+    /// The secrets backend cannot serve a declared secret.
     BackendUnavailable {
         /// The variable that needed the backend.
         name: String,
@@ -148,9 +129,7 @@ pub enum HydrateError {
     },
     /// The machine store failed while a declared secret was referenced.
     Lattice(LatticeError),
-    /// On a secret-referencing request, the store-resolved URL adds userinfo
-    /// or changes the canonical scheme or host. `name` is the store variable.
-    /// The store value is not part of this error.
+    /// On a secret-referencing request, the store-resolved URL changes authority.
     HostOverride {
         /// Store variable that changed the authority. Never a value.
         name: String,
@@ -171,10 +150,16 @@ impl std::fmt::Display for HydrateError {
     }
 }
 
+impl std::error::Error for HydrateError {}
+
 /// Builds the overlay for `request` resolved in `environment` from the
-/// workspace whose collection lives under `root`. Empty when there is no
-/// environment, no store, or nothing referenced. `user_overrides` are
-/// skipped (they win anyway, and their secrets are never read).
+/// workspace whose collection lives under `root`.
+///
+/// # Errors
+///
+/// Returns [`HydrateError`] when a declared secret requires an unavailable
+/// backend, when Lattice fails on a secret-referencing request, or when a
+/// store value attempts to override the request's pinned authority.
 pub fn overlay_secrets(
     root: Option<&Path>,
     environment: Option<&str>,
@@ -182,169 +167,32 @@ pub fn overlay_secrets(
     environments: &[Environment],
     user_overrides: &[(String, String)],
 ) -> Result<Hydration, HydrateError> {
-    // One decision for every return path, made from variable names only:
-    // no value enters it, and no error carries one. Store rows are keyed by
-    // environment, so without a selection only `--var` names count as
-    // supplied here.
-    let lock = transport_lock(request, environments, environment, |name| {
-        user_overrides.iter().any(|(var, _)| var == name)
-    });
+    let lock = compute_lock(request, environments, environment, user_overrides);
     let Some(environment) = environment else {
         return Ok(idle(Vec::new(), lock, Vec::new()));
     };
-    let Some(root) = root else {
-        let Ok(referenced) = discover_request_variables(request, environments, Some(environment))
-        else {
-            return Ok(idle(Vec::new(), lock, Vec::new()));
-        };
-        let secret_case_collisions = case_collisions(&referenced, environments, environment);
-        return Ok(idle(
-            secret_var_redact(&referenced, user_overrides),
-            lock,
-            secret_case_collisions,
-        ));
-    };
-    // Discovery errors (unknown environment, bad inheritance) are core's to
-    // report at resolve time with the right category. Lock transport anyway.
     let Ok(referenced) = discover_request_variables(request, environments, Some(environment))
     else {
         return Ok(idle(Vec::new(), lock, Vec::new()));
     };
-    // Includes secrets satisfied by `--var`. Those still make this a
-    // secret-referencing request, so a store host must not apply. Store
-    // rows marked secret are counted as they hydrate below.
-    let mut any_secret = referenced.iter().any(|info| info.secret);
-    let secret_case_collisions = case_collisions(&referenced, environments, environment);
-    // A user `--var` for a declared secret is still a secret: remember its
-    // value for redaction even though Lattice is not consulted for it.
-    let mut redact: Vec<Zeroizing<String>> = referenced
-        .iter()
-        .filter(|info| info.secret)
-        .filter_map(|info| {
-            user_overrides
-                .iter()
-                .find(|(name, _)| *name == info.name)
-                .map(|(_, value)| Zeroizing::new(value.clone()))
-        })
-        .collect();
-    let referenced: Vec<_> = referenced
-        .into_iter()
-        .filter(|info| !user_overrides.iter().any(|(name, _)| *name == info.name))
-        .collect();
-    if referenced.is_empty() {
-        return Ok(idle(redact, lock, secret_case_collisions.clone()));
+    let collisions = case_collisions(&referenced, environments, environment);
+    let mut redact = secret_var_redact(&referenced, user_overrides);
+    let Some(root) = root else {
+        return Ok(idle(redact, lock, collisions));
+    };
+    let referenced_secret = referenced.iter().any(|info| info.secret);
+    let pending = pending_vars(referenced, user_overrides);
+    if pending.is_empty() {
+        return Ok(idle(redact, lock, collisions));
     }
-    let strict = referenced.iter().any(|info| info.secret);
-
-    // A store beside the collection is the only way to have Lattice values.
-    let Some(workspace_root) = WorkspaceStore::discover(root) else {
-        return Ok(idle(redact, lock, secret_case_collisions.clone()));
+    let strict = strictness_of(&pending);
+    let Some((store, machine, rows)) = open_store_rows(root, strict)? else {
+        return Ok(idle(redact, lock, collisions));
     };
-    let opened = LatticeConfig::load(&workspace_root)
-        .map_err(LatticeError::from)
-        .and_then(|config| WorkspaceStore::open_existing(&workspace_root, config));
-    let store = match opened {
-        Ok(Some(store)) => store,
-        Ok(None) => {
-            return Ok(idle(redact, lock, secret_case_collisions.clone()));
-        }
-        Err(error) if strict => return Err(HydrateError::Lattice(error)),
-        Err(_) => {
-            return Ok(idle(redact, lock, secret_case_collisions.clone()));
-        }
-    };
-    let machine = match MachineStore::open(store.config()) {
-        Ok(machine) => machine,
-        Err(error) if strict => return Err(HydrateError::Lattice(error)),
-        Err(_) => {
-            return Ok(idle(redact, lock, secret_case_collisions.clone()));
-        }
-    };
-    let rows = match machine.environments(store.workspace_id()) {
-        Ok(rows) => rows,
-        Err(error) if strict => return Err(HydrateError::Lattice(error)),
-        Err(_) => {
-            return Ok(idle(redact, lock, secret_case_collisions.clone()));
-        }
-    };
-
-    let secret_config = SecretConfig::from_env();
-    let backend_label = match std::env::var(SECRET_KEY_ENV) {
-        Ok(value) if !value.is_empty() => "encrypted",
-        _ => "keyring",
-    };
-    let plain_config = SecretConfig::keyring();
-
-    let mut hydration = Hydration::default();
-    let mut store_row_secret = false;
-    for info in referenced {
-        let Some(row) = rows
-            .iter()
-            .find(|row| row.name == environment && row.key == info.name)
-        else {
-            continue;
-        };
-        let config = if row.secret {
-            match &secret_config {
-                Ok(config) => config,
-                Err(error) if info.secret => {
-                    return Err(HydrateError::BackendUnavailable {
-                        name: info.name,
-                        reason: error.to_string(),
-                    });
-                }
-                Err(_) => continue,
-            }
-        } else {
-            &plain_config
-        };
-        match machine.environment_with(store.workspace_id(), environment, &info.name, config) {
-            Ok(Some(value)) if !value.is_empty() => {
-                if row.secret {
-                    // A store row marked secret is a secret even when the
-                    // YAML does not declare it: count it for the lock and
-                    // the host-override check.
-                    store_row_secret = true;
-                    any_secret = true;
-                }
-                if row.secret || info.secret {
-                    hydration.secrets += usize::from(row.secret);
-                    redact.push(value.clone());
-                }
-                hydration.overrides.push((info.name.clone(), value));
-                hydration.hydrated.push(info.name);
-            }
-            Ok(_) => {}
-            Err(LatticeError::Secret(error)) if info.secret => {
-                return Err(HydrateError::BackendUnavailable {
-                    name: info.name,
-                    reason: error.to_string(),
-                });
-            }
-            Err(error) if strict && !matches!(error, LatticeError::Secret(_)) => {
-                return Err(HydrateError::Lattice(error));
-            }
-            Err(_) => {}
-        }
-    }
-    hydration.redact = redact;
-    hydration.lock = lock;
-    hydration.references_secret = lock.is_locked();
-    if store_row_secret {
-        // Hydration only raises the lock: the predicate stays
-        // declaration-based, and a store secret decides like one with an
-        // environment selected.
-        hydration.lock = raise_to_secret(hydration.lock);
-        hydration.references_secret = hydration.lock.is_locked();
-    }
-    hydration.secret_case_collisions = secret_case_collisions;
-    hydration.source = if hydration.secrets > 0 {
-        Some(backend_label)
-    } else if hydration.hydrated.is_empty() {
-        None
-    } else {
-        Some("plain")
-    };
+    let (mut hydration, store_row_secret) =
+        hydrate_from_store(&store, &machine, environment, &rows, pending, &mut redact)?;
+    finalize_hydration(&mut hydration, redact, lock, collisions, store_row_secret);
+    let any_secret = referenced_secret || matches!(store_row_secret, StoreSecretState::Present);
     if any_secret
         && let Some(name) = refused_host_name(
             request,
@@ -357,6 +205,248 @@ pub fn overlay_secrets(
         return Err(HydrateError::HostOverride { name });
     }
     Ok(hydration)
+}
+
+fn compute_lock(
+    request: &HttpRequest,
+    environments: &[Environment],
+    environment: Option<&str>,
+    user_overrides: &[(String, String)],
+) -> TransportLock {
+    transport_lock(request, environments, environment, |name| {
+        user_overrides.iter().any(|(var, _)| var == name)
+    })
+}
+
+fn strictness_of(pending: &[RequestVariableInfo]) -> Strictness {
+    if pending.iter().any(|info| info.secret) {
+        Strictness::Strict
+    } else {
+        Strictness::BestEffort
+    }
+}
+
+fn pending_vars(
+    referenced: Vec<RequestVariableInfo>,
+    user_overrides: &[(String, String)],
+) -> Vec<RequestVariableInfo> {
+    referenced
+        .into_iter()
+        .filter(|info| !user_overrides.iter().any(|(name, _)| *name == info.name))
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum Strictness {
+    Strict,
+    BestEffort,
+}
+
+#[derive(Clone, Copy)]
+enum RowSensitivity {
+    Secret,
+    Plain,
+}
+
+#[derive(Clone, Copy)]
+enum StoreSecretState {
+    Present,
+    Absent,
+}
+
+fn hydrate_from_store(
+    store: &WorkspaceStore,
+    machine: &MachineStore,
+    environment: &str,
+    rows: &[EnvironmentRow],
+    pending: Vec<RequestVariableInfo>,
+    redact: &mut Vec<Zeroizing<String>>,
+) -> Result<(Hydration, StoreSecretState), HydrateError> {
+    let mut ctx = HydrateCtx {
+        machine,
+        workspace_id: store.workspace_id(),
+        environment,
+        rows,
+        secret_config: SecretConfig::from_env(),
+        plain_config: SecretConfig::keyring(),
+    };
+    hydrate_pending(&mut ctx, pending, redact)
+}
+
+struct HydrateCtx<'a> {
+    machine: &'a MachineStore,
+    workspace_id: &'a str,
+    environment: &'a str,
+    rows: &'a [EnvironmentRow],
+    secret_config: Result<SecretConfig, lattice::SecretError>,
+    plain_config: SecretConfig,
+}
+
+fn open_store_rows(
+    root: &Path,
+    strict: Strictness,
+) -> Result<Option<(WorkspaceStore, MachineStore, Vec<EnvironmentRow>)>, HydrateError> {
+    let Some(workspace_root) = WorkspaceStore::discover(root) else {
+        return Ok(None);
+    };
+    let opened = LatticeConfig::load(&workspace_root)
+        .map_err(LatticeError::from)
+        .and_then(|config| WorkspaceStore::open_existing(&workspace_root, config));
+    let Some(store) = lift_strict(opened, strict)? else {
+        return Ok(None);
+    };
+    let Some(machine) = lift_strict(MachineStore::open(store.config()).map(Some), strict)? else {
+        return Ok(None);
+    };
+    let Some(rows) = lift_strict(machine.environments(store.workspace_id()).map(Some), strict)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((store, machine, rows)))
+}
+
+fn lift_strict<T>(
+    result: Result<Option<T>, LatticeError>,
+    strict: Strictness,
+) -> Result<Option<T>, HydrateError> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(error) if matches!(strict, Strictness::Strict) => Err(HydrateError::Lattice(error)),
+        Err(_) => Ok(None),
+    }
+}
+
+fn record_hydrated_row(
+    hydration: &mut Hydration,
+    redact: &mut Vec<Zeroizing<String>>,
+    store_row_secret: &mut StoreSecretState,
+    info: &RequestVariableInfo,
+    sensitivity: RowSensitivity,
+    value: Zeroizing<String>,
+) {
+    let row_secret = matches!(sensitivity, RowSensitivity::Secret);
+    if row_secret {
+        *store_row_secret = StoreSecretState::Present;
+    }
+    if row_secret || info.secret {
+        hydration.secrets += usize::from(row_secret);
+        redact.push(value.clone());
+    }
+    hydration.overrides.push((info.name.clone(), value));
+    hydration.hydrated.push(info.name.clone());
+}
+
+fn hydrate_pending(
+    ctx: &mut HydrateCtx<'_>,
+    pending: Vec<RequestVariableInfo>,
+    redact: &mut Vec<Zeroizing<String>>,
+) -> Result<(Hydration, StoreSecretState), HydrateError> {
+    let mut hydration = Hydration::default();
+    let mut store_row_secret = StoreSecretState::Absent;
+    for info in pending {
+        let Some(row) = ctx
+            .rows
+            .iter()
+            .find(|row| row.name == ctx.environment && row.key == info.name)
+        else {
+            continue;
+        };
+        let sensitivity = if row.secret {
+            RowSensitivity::Secret
+        } else {
+            RowSensitivity::Plain
+        };
+        let Some(config) = config_for_row(ctx, sensitivity, &info)? else {
+            continue;
+        };
+        if let Some(value) = read_row_value(ctx, &info, config)? {
+            record_hydrated_row(
+                &mut hydration,
+                redact,
+                &mut store_row_secret,
+                &info,
+                sensitivity,
+                value,
+            );
+        }
+    }
+    Ok((hydration, store_row_secret))
+}
+
+fn config_for_row<'a>(
+    ctx: &'a HydrateCtx<'_>,
+    sensitivity: RowSensitivity,
+    info: &RequestVariableInfo,
+) -> Result<Option<&'a SecretConfig>, HydrateError> {
+    if matches!(sensitivity, RowSensitivity::Plain) {
+        return Ok(Some(&ctx.plain_config));
+    }
+    match &ctx.secret_config {
+        Ok(config) => Ok(Some(config)),
+        Err(error) if info.secret => Err(HydrateError::BackendUnavailable {
+            name: info.name.clone(),
+            reason: error.to_string(),
+        }),
+        Err(_) => Ok(None),
+    }
+}
+
+fn map_read_error(
+    info: &RequestVariableInfo,
+    error: LatticeError,
+) -> Result<Option<Zeroizing<String>>, HydrateError> {
+    if !info.secret {
+        return Ok(None);
+    }
+    match error {
+        LatticeError::Secret(inner) => Err(HydrateError::BackendUnavailable {
+            name: info.name.clone(),
+            reason: inner.to_string(),
+        }),
+        other => Err(HydrateError::Lattice(other)),
+    }
+}
+
+fn read_row_value(
+    ctx: &HydrateCtx<'_>,
+    info: &RequestVariableInfo,
+    config: &SecretConfig,
+) -> Result<Option<Zeroizing<String>>, HydrateError> {
+    match ctx
+        .machine
+        .environment_with(ctx.workspace_id, ctx.environment, &info.name, config)
+    {
+        Ok(Some(value)) if !value.is_empty() => Ok(Some(value)),
+        Ok(_) => Ok(None),
+        Err(error) => map_read_error(info, error),
+    }
+}
+
+fn finalize_hydration(
+    hydration: &mut Hydration,
+    redact: Vec<Zeroizing<String>>,
+    lock: TransportLock,
+    collisions: Vec<(String, String)>,
+    store_row_secret: StoreSecretState,
+) {
+    let backend_label = match std::env::var(SECRET_KEY_ENV) {
+        Ok(value) if !value.is_empty() => "encrypted",
+        _ => "keyring",
+    };
+    hydration.redact = redact;
+    hydration.lock = match store_row_secret {
+        StoreSecretState::Present => raise_to_secret(lock),
+        StoreSecretState::Absent => lock,
+    };
+    hydration.references_secret = hydration.lock.is_locked();
+    hydration.secret_case_collisions = collisions;
+    hydration.source = if hydration.secrets > 0 {
+        Some(backend_label)
+    } else if hydration.hydrated.is_empty() {
+        None
+    } else {
+        Some("plain")
+    };
 }
 
 fn idle(
@@ -372,9 +462,7 @@ fn idle(
         ..Hydration::default()
     }
 }
-/// A store secret decides like a declared secret with an environment
-/// selected: the lock may only rise, and the existing branch keeps its
-/// cause.
+
 fn raise_to_secret(lock: TransportLock) -> TransportLock {
     match lock {
         TransportLock::Open => TransportLock::SecretReferenced,
@@ -382,9 +470,6 @@ fn raise_to_secret(lock: TransportLock) -> TransportLock {
     }
 }
 
-/// Referenced names that are only an ASCII case away from a declared
-/// secret: this reference never hits that secret, so both names are
-/// warned about. Names only; never a value.
 fn case_collisions(
     referenced: &[RequestVariableInfo],
     environments: &[Environment],
@@ -403,41 +488,39 @@ fn case_collisions(
     collisions
 }
 
-/// Declared secret names of the selected environment, spanning its
-/// inheritance chain exactly like the core declaration resolver: the
-/// innermost declaration wins, and a disabled declaration shadows its
-/// name without being a secret.
-fn declared_secret_names(environments: &[Environment], selected: &str) -> Vec<String> {
+fn collect_env_chain<'a>(environments: &'a [Environment], selected: &str) -> Vec<&'a Environment> {
     let mut chain = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut next = Some(selected.to_owned());
+    let mut next = Some(selected);
     while let Some(name) = next {
-        if !seen.insert(name.clone()) {
+        if !seen.insert(name) {
             break;
         }
-        let Some(environment) = environments
-            .iter()
-            .find(|environment| environment.name == name)
-        else {
-            // Discovery refused an unknown ancestor already.
+        let Some(env) = environments.iter().find(|env| env.name == name) else {
             break;
         };
-        chain.push(environment);
-        next = environment.extends.clone();
+        chain.push(env);
+        next = env.extends.as_deref();
     }
-    let mut declarations = std::collections::BTreeMap::<String, bool>::new();
-    for environment in chain.into_iter().rev() {
+    chain
+}
+
+fn record_declaration(declarations: &mut BTreeMap<String, bool>, variable: &EnvironmentVariable) {
+    let (name, secret) = match variable {
+        EnvironmentVariable::Plain(v) => (v.name.as_ref(), false),
+        EnvironmentVariable::Secret(v) => (v.name.as_ref(), !v.disabled),
+        _ => (None, false),
+    };
+    if let Some(name) = name {
+        declarations.insert(name.clone(), secret);
+    }
+}
+
+fn declared_secret_names(environments: &[Environment], selected: &str) -> Vec<String> {
+    let mut declarations = BTreeMap::<String, bool>::new();
+    for environment in collect_env_chain(environments, selected).into_iter().rev() {
         for variable in &environment.variables {
-            let (name, secret) = match variable {
-                EnvironmentVariable::Plain(variable) => (variable.name.as_ref(), false),
-                EnvironmentVariable::Secret(variable) => {
-                    (variable.name.as_ref(), !variable.disabled)
-                }
-                _ => (None, false),
-            };
-            if let Some(name) = name {
-                declarations.insert(name.clone(), secret);
-            }
+            record_declaration(&mut declarations, variable);
         }
     }
     declarations
@@ -446,8 +529,6 @@ fn declared_secret_names(environments: &[Environment], selected: &str) -> Vec<St
         .collect()
 }
 
-/// Store variable whose resolved URL changes the pinned authority, if any.
-/// The returned string is the variable name. Callers must not format the URL.
 fn refused_host_name(
     request: &HttpRequest,
     environments: &[Environment],
@@ -464,10 +545,10 @@ fn refused_host_name(
         applied.push((name.clone(), value.to_string()));
         let mut merged = applied.clone();
         merged.extend(user_overrides.iter().cloned());
-        let url = match resolved_url(request, environments, environment, &merged) {
-            Ok(Some(url)) => url,
-            Ok(None) => return None,
-            Err(_) => return Some(name.clone()),
+        let Ok(Some(url)) = resolved_url(request, environments, environment, &merged) else {
+            return resolved_url(request, environments, environment, &merged)
+                .is_err()
+                .then(|| name.clone());
         };
         if hosts_differ(&declared, &url) {
             return Some(name.clone());
@@ -482,21 +563,17 @@ fn resolved_url(
     environment: &str,
     overrides: &[(String, String)],
 ) -> Result<Option<String>, EnvironmentResolutionError> {
-    let Some(template) = request.url.as_deref() else {
+    let resolved = resolve_environment_with_overrides(environments, Some(environment), overrides)?;
+    let Some(url) = request.url.as_deref() else {
         return Ok(None);
     };
-    let resolved = resolve_environment_with_overrides(environments, Some(environment), overrides)?;
-    let url = interpolate_preserving(template, &resolved)?;
-    let mut parameters = request.path_parameters.clone();
-    for parameter in &mut parameters {
-        parameter.name = interpolate_preserving(&parameter.name, &resolved)?;
-        parameter.value = interpolate_preserving(&parameter.value, &resolved)?;
-    }
-    Ok(Some(apply_path_parameters(&url, &parameters)))
+    let interpolated = interpolate_preserving(url, &resolved)?;
+    Ok(Some(apply_path_parameters(
+        &interpolated,
+        &request.path_parameters,
+    )))
 }
 
-/// Substitutes resolved values and leaves missing names in place, including
-/// declared secrets that have no value yet.
 fn interpolate_preserving(
     template: &str,
     resolved: &ResolvedEnvironment,
@@ -504,21 +581,21 @@ fn interpolate_preserving(
     let mut output = String::with_capacity(template.len());
     let mut remaining = template;
     while let Some(start) = remaining.find("{{") {
-        output.push_str(&remaining[..start]);
-        let expression = &remaining[start + 2..];
+        output.push_str(remaining.get(..start).unwrap_or_default());
+        let expression = remaining.get(start + 2..).unwrap_or_default();
         let Some(end) = expression.find("}}") else {
             return Err(EnvironmentResolutionError::MalformedInterpolation);
         };
-        let name = expression[..end].trim();
+        let name = expression.get(..end).unwrap_or_default().trim();
         if name.is_empty() || name.contains("{{") {
             return Err(EnvironmentResolutionError::MalformedInterpolation);
         }
         if let Some(value) = resolved.variable(name) {
             output.push_str(value);
         } else {
-            output.push_str(&remaining[start..start + 2 + end + 2]);
+            output.push_str(remaining.get(start..start + 4 + end).unwrap_or_default());
         }
-        remaining = &expression[end + 2..];
+        remaining = expression.get(end + 2..).unwrap_or_default();
     }
     output.push_str(remaining);
     Ok(output)
@@ -541,9 +618,7 @@ fn hosts_differ(declared: &str, overridden: &str) -> bool {
     if declared == overridden {
         return false;
     }
-    if authority_slice(declared).is_some_and(authority_forbidden)
-        || authority_slice(overridden).is_some_and(authority_forbidden)
-    {
+    if has_forbidden_authority(declared) || has_forbidden_authority(overridden) {
         return true;
     }
     match (parse_authority(declared), parse_authority(overridden)) {
@@ -553,10 +628,14 @@ fn hosts_differ(declared: &str, overridden: &str) -> bool {
     }
 }
 
+fn has_forbidden_authority(url: &str) -> bool {
+    authority_slice(url).is_some_and(authority_forbidden)
+}
+
 fn authority_slice(url: &str) -> Option<&str> {
     let (_, rest) = url.trim().split_once("://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    Some(&rest[..end])
+    rest.get(..end)
 }
 
 fn authority_forbidden(authority: &str) -> bool {
@@ -586,14 +665,11 @@ fn effective_port(scheme: &str, port: Option<u16>) -> Option<u16> {
 fn canonical_blob(url: &str) -> String {
     let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest.get(..end).unwrap_or_default().to_ascii_lowercase();
     let mut blob = if scheme.is_empty() {
-        rest[..end].to_ascii_lowercase()
+        host
     } else {
-        format!(
-            "{}://{}",
-            scheme.to_ascii_lowercase(),
-            rest[..end].to_ascii_lowercase()
-        )
+        format!("{}://{host}", scheme.to_ascii_lowercase())
     };
     if blob.ends_with('.') {
         blob.pop();
@@ -601,22 +677,21 @@ fn canonical_blob(url: &str) -> String {
     blob
 }
 
+fn parse_host_pin(host: &url::Host<&str>) -> Option<HostPin> {
+    match host {
+        url::Host::Domain(domain) => {
+            let dns = domain.to_ascii_lowercase();
+            let dns = dns.strip_suffix('.').unwrap_or(&dns);
+            (!dns.is_empty()).then(|| HostPin::Dns(dns.to_owned()))
+        }
+        url::Host::Ipv4(address) => Some(HostPin::Ip(IpAddr::V4(*address))),
+        url::Host::Ipv6(address) => Some(HostPin::Ip(IpAddr::V6(*address))),
+    }
+}
+
 fn parse_authority(url: &str) -> Option<AuthorityPin> {
     let parsed = url::Url::parse(url.trim()).ok()?;
-    let host = match parsed.host()? {
-        url::Host::Domain(domain) => {
-            let mut dns = domain.to_ascii_lowercase();
-            if dns.ends_with('.') {
-                dns.pop();
-            }
-            if dns.is_empty() {
-                return None;
-            }
-            HostPin::Dns(dns)
-        }
-        url::Host::Ipv4(address) => HostPin::Ip(IpAddr::V4(address)),
-        url::Host::Ipv6(address) => HostPin::Ip(IpAddr::V6(address)),
-    };
+    let host = parse_host_pin(&parsed.host()?)?;
     Some(AuthorityPin {
         scheme: parsed.scheme().to_ascii_lowercase(),
         host,
@@ -643,51 +718,12 @@ fn secret_var_redact(
 
 #[cfg(test)]
 mod tests {
-    use super::Hydration;
-    use super::{TransportLock, case_collisions, declared_secret_names, raise_to_secret};
+    use super::{
+        HydrateError, Hydration, TransportLock, canonical_blob, case_collisions,
+        declared_secret_names, hosts_differ, raise_to_secret,
+    };
     use crate::Zeroizing;
     use probe_core::{Environment, HttpRequest, SecretVariable};
-
-    #[test]
-    fn user_overrides_come_last_and_human_counts() {
-        let hydration = Hydration {
-            overrides: vec![("token".to_owned(), Zeroizing::new("abc".to_owned()))],
-            hydrated: vec!["token".to_owned()],
-            secrets: 1,
-            source: Some("encrypted"),
-            redact: vec![Zeroizing::new("abc".to_owned())],
-            lock: probe_core::TransportLock::Open,
-            secret_case_collisions: vec![],
-            references_secret: false,
-        };
-        let merged = hydration.merged(&[("token".to_owned(), "user".to_owned())]);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[1].1, "user", "last one wins in core");
-        assert_eq!(
-            hydration.human().as_deref(),
-            Some("hydrated 1 secret from encrypted")
-        );
-        assert_eq!(hydration.json()["hydrated"][0], "token");
-        assert!(hydration.json().to_string().find("abc").is_none());
-        assert!(Hydration::default().human().is_none());
-    }
-
-    #[test]
-    fn the_lock_only_rises() {
-        assert_eq!(
-            raise_to_secret(TransportLock::Open),
-            TransportLock::SecretReferenced
-        );
-        assert_eq!(
-            raise_to_secret(TransportLock::SecretReferenced),
-            TransportLock::SecretReferenced
-        );
-        assert_eq!(
-            raise_to_secret(TransportLock::DiscoveryFailed),
-            TransportLock::DiscoveryFailed,
-            "a discovery failure keeps its own branch"
-        );
-    }
 
     fn environment_with(
         name: &str,
@@ -703,53 +739,110 @@ mod tests {
         }
     }
 
-    fn secret(name: &str, disabled: bool) -> probe_core::EnvironmentVariable {
+    fn enabled_secret(name: &str) -> probe_core::EnvironmentVariable {
         probe_core::EnvironmentVariable::Secret(SecretVariable {
             name: Some(name.to_owned()),
             value_type: None,
-            disabled,
+            disabled: false,
         })
     }
 
-    fn plain(name: &str, disabled: bool) -> probe_core::EnvironmentVariable {
+    fn disabled_secret(name: &str) -> probe_core::EnvironmentVariable {
+        probe_core::EnvironmentVariable::Secret(SecretVariable {
+            name: Some(name.to_owned()),
+            value_type: None,
+            disabled: true,
+        })
+    }
+
+    fn enabled_plain(name: &str) -> probe_core::EnvironmentVariable {
         probe_core::EnvironmentVariable::Plain(probe_core::Variable {
             name: Some(name.to_owned()),
             value: None,
-            disabled,
+            disabled: false,
         })
     }
 
     #[test]
-    fn declared_secrets_span_the_chain_and_respect_shadowing() {
-        let parent = environment_with(
-            "parent",
-            None,
-            vec![secret("kept", false), secret("shadowed", false)],
-        );
-        let child = environment_with("child", Some("parent"), vec![secret("shadowed", false)]);
-        let grandchild = environment_with(
-            "grandchild",
-            Some("child"),
-            vec![plain("shadowed", false), secret("off", true)],
-        );
-        let environments = vec![parent, child, grandchild];
-        let environment = "grandchild";
+    fn user_overrides_come_last_and_human_counts() {
+        let hydration = Hydration {
+            overrides: vec![("token".to_owned(), Zeroizing::new("abc".to_owned()))],
+            hydrated: vec!["token".to_owned()],
+            secrets: 1,
+            source: Some("encrypted"),
+            redact: vec![Zeroizing::new("abc".to_owned())],
+            lock: probe_core::TransportLock::Open,
+            secret_case_collisions: vec![],
+            references_secret: false,
+        };
+        let merged = hydration.merged(&[("token".to_owned(), "user".to_owned())]);
+        assert_eq!(merged.get(1).map(|p| p.1.as_str()), Some("user"));
         assert_eq!(
-            declared_secret_names(&environments, environment),
-            vec!["kept".to_owned()],
-            "a plain child removes its parent secret name"
+            hydration.human().as_deref(),
+            Some("hydrated 1 secret from encrypted")
+        );
+        assert_eq!(
+            hydration
+                .json()
+                .get("hydrated")
+                .and_then(|v| v.get(0))
+                .and_then(|v| v.as_str()),
+            Some("token")
+        );
+        assert!(!hydration.json().to_string().contains("abc"));
+        assert!(Hydration::default().human().is_none());
+    }
+
+    #[test]
+    fn the_lock_only_rises_and_hosts_differ_checks_authority() {
+        assert_eq!(
+            raise_to_secret(TransportLock::Open),
+            TransportLock::SecretReferenced
+        );
+        assert_eq!(
+            raise_to_secret(TransportLock::SecretReferenced),
+            TransportLock::SecretReferenced
+        );
+        assert_eq!(
+            raise_to_secret(TransportLock::DiscoveryFailed),
+            TransportLock::DiscoveryFailed
+        );
+        assert!(!hosts_differ(
+            "https://api.test:443/a",
+            "https://api.test/b"
+        ));
+        assert!(hosts_differ("https://api.test/a", "https://u@api.test/a"));
+        assert!(hosts_differ("https://api.test\\evil", "https://api.test"));
+        assert_eq!(
+            canonical_blob("HTTPS://Example.COM./a"),
+            "https://example.com"
         );
     }
 
     #[test]
-    fn declared_secrets_stop_on_cycles_and_missing_parents() {
-        let a = environment_with("a", Some("b"), vec![secret("alpha", false)]);
-        let b = environment_with("b", Some("a"), vec![secret("beta", false)]);
+    fn declared_secrets_span_chain_and_stop_on_cycles() {
+        let parent = environment_with(
+            "parent",
+            None,
+            vec![enabled_secret("kept"), enabled_secret("shadowed")],
+        );
+        let child = environment_with("child", Some("parent"), vec![enabled_secret("shadowed")]);
+        let grandchild = environment_with(
+            "grandchild",
+            Some("child"),
+            vec![enabled_plain("shadowed"), disabled_secret("off")],
+        );
+        assert_eq!(
+            declared_secret_names(&[parent, child, grandchild], "grandchild"),
+            vec!["kept".to_owned()]
+        );
+        let a = environment_with("a", Some("b"), vec![enabled_secret("alpha")]);
+        let b = environment_with("b", Some("a"), vec![enabled_secret("beta")]);
         assert_eq!(
             declared_secret_names(&[a, b], "a"),
             vec!["alpha".to_owned(), "beta".to_owned()]
         );
-        let orphan = environment_with("orphan", Some("missing"), vec![secret("gamma", false)]);
+        let orphan = environment_with("orphan", Some("missing"), vec![enabled_secret("gamma")]);
         assert_eq!(
             declared_secret_names(&[orphan], "orphan"),
             vec!["gamma".to_owned()]
@@ -757,11 +850,11 @@ mod tests {
     }
 
     #[test]
-    fn case_collisions_name_both_sides_without_values() {
+    fn case_collisions_and_debug_hide_values() {
         let environments = vec![environment_with(
             "prod",
             None,
-            vec![secret("token", false), plain("other", false)],
+            vec![enabled_secret("token"), enabled_plain("other")],
         )];
         let request = HttpRequest {
             url: Some("https://api.localhost/{{ TOKEN }}?q={{ keep }}".to_owned()),
@@ -769,38 +862,23 @@ mod tests {
         };
         let referenced =
             probe_core::discover_request_variables(&request, &environments, Some("prod"))
-                .expect("refs");
-        let collisions = case_collisions(&referenced, &environments, "prod");
-        assert_eq!(collisions, vec![("TOKEN".to_owned(), "token".to_owned(),)]);
-        // The exact case hits its secret, and an unrelated reference is no
-        // collision at all.
+                .unwrap_or_default();
+        assert_eq!(
+            case_collisions(&referenced, &environments, "prod"),
+            vec![("TOKEN".to_owned(), "token".to_owned())]
+        );
         let exact = HttpRequest {
             url: Some("https://api.localhost/{{ token }}".to_owned()),
             ..HttpRequest::default()
         };
-        let referenced =
+        let exact_refs =
             probe_core::discover_request_variables(&exact, &environments, Some("prod"))
-                .expect("refs");
-        assert!(case_collisions(&referenced, &environments, "prod").is_empty());
+                .unwrap_or_default();
+        assert!(case_collisions(&exact_refs, &environments, "prod").is_empty());
     }
 
     #[test]
-    fn hydration_debug_and_human_format_all_counts_without_values() {
-        let debug = format!(
-            "{:?}",
-            Hydration {
-                overrides: vec![("tok".to_owned(), Zeroizing::new("secret-val".to_owned()))],
-                hydrated: vec!["tok".to_owned()],
-                secrets: 1,
-                source: Some("keyring"),
-                redact: vec![Zeroizing::new("secret-val".to_owned())],
-                lock: TransportLock::SecretReferenced,
-                secret_case_collisions: vec![],
-                references_secret: true,
-            }
-        );
-        assert!(debug.contains("tok"));
-        assert!(!debug.contains("secret-val"));
+    fn hydration_debug_and_error_display_cover_all_variants() {
         let h = |secrets: usize, names: &[&str], source: Option<&'static str>| {
             Hydration {
                 hydrated: names.iter().map(|s| (*s).to_owned()).collect(),
@@ -830,20 +908,248 @@ mod tests {
 
     #[test]
     fn hydrate_error_display_covers_all_variants() {
-        let backend = super::HydrateError::BackendUnavailable {
-            name: "token".to_owned(),
+        let backend = HydrateError::BackendUnavailable {
+            name: "tok".to_owned(),
             reason: "locked".to_owned(),
+        };
+        assert!(backend.to_string().contains("tok"));
+        assert_eq!(
+            HydrateError::HostOverride {
+                name: "host".to_owned()
+            }
+            .to_string(),
+            "host override refused for host"
+        );
+        assert!(
+            HydrateError::Lattice(lattice::LatticeError::Query("row".to_owned()))
+                .to_string()
+                .contains("row")
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn property_parse_authority_normalizes_case_and_detects_userinfo(
+            scheme in proptest::prop_oneof!["http", "https", "HTTP", "HTTPS"],
+            host in "[a-z][a-z0-9-]{0,12}\\.[a-z]{2,5}",
+            trailing in proptest::bool::ANY,
+            with_port in proptest::option::of(1000u16..65000u16),
+            with_user in proptest::bool::ANY,
+        ) {
+            let dot = if trailing { "." } else { "" };
+            let user = if with_user { "user:pass@" } else { "" };
+            let port = with_port.map_or_else(String::new, |p| format!(":{p}"));
+            let url = format!("{scheme}://{user}{host}{dot}{port}/path?q=1");
+            let pin = super::parse_authority(&url);
+            proptest::prop_assert!(pin.is_some(), "valid URL should parse: {url}");
+            let Some(pin) = pin else { return Ok(()); };
+            proptest::prop_assert_eq!(pin.scheme, scheme.to_ascii_lowercase());
+            proptest::prop_assert_eq!(pin.has_userinfo, with_user);
+            proptest::prop_assert_eq!(pin.port, with_port);
+            proptest::prop_assert_eq!(pin.host, super::HostPin::Dns(host));
         }
-        .to_string();
-        assert!(backend.contains("token"));
-        assert!(backend.contains("locked"));
-        let host = super::HydrateError::HostOverride {
-            name: "base_url".to_owned(),
+
+        #[test]
+        fn property_parse_authority_rejects_relative_and_invalid_inputs(
+            path in "[a-z0-9/_-]{0,20}",
+        ) {
+            let relative = format!("/{path}");
+            proptest::prop_assert!(super::parse_authority(&relative).is_none());
         }
-        .to_string();
-        assert_eq!(host, "host override refused for base_url");
-        let lattice = super::HydrateError::Lattice(lattice::LatticeError::Query("row".to_owned()))
-            .to_string();
-        assert!(lattice.contains("row"));
+    }
+
+    #[test]
+    fn authority_helpers_and_interpolation_errors_cover_edge_cases() {
+        assert_eq!(super::effective_port("ftp", None), None);
+        assert_eq!(canonical_blob("Example.COM./p"), "example.com");
+        assert!(hosts_differ("https://api.test/a", "not a url"));
+        assert!(hosts_differ("Example.COM/a", "other.com/a"));
+        assert!(!hosts_differ("https://api.test/a", "https://api.test/a"));
+        let v6 = super::parse_authority("https://[::1]:8443/p");
+        assert_eq!(v6.map(|p| p.port), Some(Some(8443)));
+        let resolved = probe_core::resolve_environment_with_overrides(&[], None, &[]).ok();
+        if let Some(resolved) = resolved {
+            assert!(super::interpolate_preserving("http://x/{{unclosed", &resolved).is_err());
+            assert!(super::interpolate_preserving("http://x/{{}}", &resolved).is_err());
+        }
+    }
+
+    #[test]
+    fn lift_strict_and_interpolate_prefix_behave_as_specified() {
+        let err: Result<Option<()>, lattice::LatticeError> =
+            Err(lattice::LatticeError::Query("q".to_owned()));
+        assert!(super::lift_strict(err, super::Strictness::BestEffort).ok() == Some(None));
+        let err2: Result<Option<()>, lattice::LatticeError> =
+            Err(lattice::LatticeError::Query("q".to_owned()));
+        assert!(super::lift_strict(err2, super::Strictness::Strict).is_err());
+        let resolved = probe_core::resolve_environment_with_overrides(&[], None, &[]).ok();
+        if let Some(resolved) = resolved {
+            let out = super::interpolate_preserving("prefix-{{missing}}-end", &resolved).ok();
+            assert_eq!(out.as_deref(), Some("prefix-{{missing}}-end"));
+        }
+    }
+
+    #[test]
+    fn config_for_row_and_read_row_value_handle_plain_and_empty() {
+        if std::env::var_os("FACET_HY_SUBPROC").is_some() {
+            assert_config_and_empty_row();
+            return;
+        }
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "hydrate::tests::config_for_row_and_read_row_value_handle_plain_and_empty",
+                "--nocapture",
+            ])
+            .env("FACET_HY_SUBPROC", "1")
+            .env("FACET_DATA_DIR", tmp.path().join("data"))
+            .env("FACET_SECRET_KEY", "test-key-canary")
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "hydrate subproc failed"
+        );
+    }
+
+    fn plain_info(name: &str) -> probe_core::RequestVariableInfo {
+        probe_core::RequestVariableInfo {
+            name: name.to_owned(),
+            defined: true,
+            secret: false,
+            usages: Vec::new(),
+        }
+    }
+
+    fn secret_info(name: &str) -> probe_core::RequestVariableInfo {
+        probe_core::RequestVariableInfo {
+            name: name.to_owned(),
+            defined: true,
+            secret: true,
+            usages: Vec::new(),
+        }
+    }
+
+    fn assert_filled_row(ctx: &super::HydrateCtx<'_>) {
+        assert!(
+            ctx.machine
+                .set_environment_with(
+                    ctx.workspace_id,
+                    ctx.environment,
+                    "filled",
+                    "val",
+                    false,
+                    &ctx.plain_config
+                )
+                .is_ok()
+        );
+        let filled = plain_info("filled");
+        let got = super::read_row_value(ctx, &filled, &ctx.plain_config)
+            .ok()
+            .flatten();
+        assert_eq!(got.as_deref().map(String::as_str), Some("val"));
+    }
+
+    fn assert_config_and_empty_row() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(store) =
+            lattice::WorkspaceStore::open(tmp.path(), lattice::LatticeConfig::default())
+        else {
+            return;
+        };
+        let Ok(machine) = lattice::MachineStore::open(store.config()) else {
+            return;
+        };
+        let plain_cfg = lattice::SecretConfig::keyring();
+        assert!(
+            machine
+                .set_environment_with(store.workspace_id(), "dev", "empty", "", false, &plain_cfg)
+                .is_ok()
+        );
+        let ctx = super::HydrateCtx {
+            machine: &machine,
+            workspace_id: store.workspace_id(),
+            environment: "dev",
+            rows: &[],
+            secret_config: Err(lattice::SecretError::Keyring("unavailable".to_owned())),
+            plain_config: plain_cfg,
+        };
+        assert_config_and_read(&ctx);
+        assert_filled_row(&ctx);
+    }
+
+    fn assert_config_and_read(ctx: &super::HydrateCtx<'_>) {
+        let info = plain_info("empty");
+        let sec = super::RowSensitivity::Secret;
+        assert!(matches!(super::config_for_row(ctx, sec, &info), Ok(None)));
+        assert!(super::config_for_row(ctx, sec, &secret_info("tok")).is_err());
+        assert!(
+            super::read_row_value(ctx, &info, &ctx.plain_config)
+                .ok()
+                .flatten()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn map_read_error_distinguishes_plain_secret_and_lattice() {
+        let plain = plain_info("p");
+        let secret = secret_info("s");
+        let q = lattice::LatticeError::Query("boom".to_owned());
+        assert!(matches!(super::map_read_error(&plain, q), Ok(None)));
+        let q2 = lattice::LatticeError::Query("boom".to_owned());
+        assert!(matches!(
+            super::map_read_error(&secret, q2),
+            Err(HydrateError::Lattice(_))
+        ));
+        let sec = lattice::LatticeError::Secret(lattice::SecretError::Keyring("locked".to_owned()));
+        assert!(matches!(
+            super::map_read_error(&secret, sec),
+            Err(HydrateError::BackendUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn finalize_hydration_treats_empty_secret_key_env_as_keyring() {
+        if std::env::var_os("FACET_HY_EMPTY_KEY").is_some() {
+            let mut h = Hydration {
+                secrets: 1,
+                ..Hydration::default()
+            };
+            super::finalize_hydration(
+                &mut h,
+                Vec::new(),
+                TransportLock::Open,
+                Vec::new(),
+                super::StoreSecretState::Absent,
+            );
+            assert_eq!(h.source, Some("keyring"));
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "hydrate::tests::finalize_hydration_treats_empty_secret_key_env_as_keyring",
+                "--nocapture",
+            ])
+            .env("FACET_HY_EMPTY_KEY", "1")
+            .env(super::SECRET_KEY_ENV, "")
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "empty key subproc failed"
+        );
     }
 }

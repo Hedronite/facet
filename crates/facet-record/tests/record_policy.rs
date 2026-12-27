@@ -1,21 +1,7 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! P1a G3 / H4: the Facet-owned `facet:` key.
 //!
-//! - `facet: { record: never }` on the collection, or `facet: { record:
-//!   false }` on an item, writes no run row and no blob, whatever the
-//!   flags, `FACET_NO_RECORD` or MCP `noRecord`. The request is still sent.
-//! - Inside `facet:`, an unknown key, a wrong type or an unknown value is
-//!   `facet_key_invalid`: a non-zero exit, nothing sent, and no value
-//!   echoed.
-//! - Outside `facet:`, unknown YAML is still accepted, and a command that
-//!   rewrites the YAML keeps the `facet:` key.
-//!
 //! Each case runs through the shipped `facet` binary for `request run`,
-//! `replay` and MCP, in the bundled and the unbundled layout. Every value
-//! below is a canary, and no assertion message prints one.
+//! `replay` and MCP, in the bundled and the unbundled layout.
 
 mod common;
 
@@ -31,7 +17,24 @@ use std::{
 
 use serde_json::{Value, json};
 
-/// A value inside a bad `facet:` key. It must never be echoed.
+type TestResult<T = ()> = Result<T, String>;
+
+macro_rules! check {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) { return Err(format!($($arg)+)); }
+    };
+}
+macro_rules! check_eq {
+    ($a:expr, $b:expr, $($arg:tt)+) => {
+        if $a != $b { return Err(format!("{}: {:?} != {:?}", format_args!($($arg)+), $a, $b)); }
+    };
+}
+macro_rules! check_ne {
+    ($a:expr, $b:expr, $($arg:tt)+) => {
+        if $a == $b { return Err(format!("{}: {:?} == {:?}", format_args!($($arg)+), $a, $b)); }
+    };
+}
+
 const VALUE_CANARY: &str = "g3-value-canary";
 const SECRET_KEY: &str = "g3-master-key-canary";
 const PROXY_VARS: [&str; 6] = [
@@ -45,30 +48,31 @@ const PROXY_VARS: [&str; 6] = [
 const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
       Content-Length: 17\r\nConnection: close\r\n\r\n{\"g3\":\"response\"}";
 
-/// A loopback host that answers every request `200` with a small body and
-/// reports each request line.
 struct Host {
     url: String,
     requests: Receiver<String>,
 }
 
 impl Host {
-    fn spawn() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
-        let url = format!("http://{}", listener.local_addr().unwrap());
+    fn spawn() -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
+        let addr = listener.local_addr().map_err(|e| format!("addr: {e}"))?;
+        let url = format!("http://{addr}");
         let (sender, requests) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { return };
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
                 let mut head = Vec::new();
                 let mut buffer = [0_u8; 4096];
                 while !head.windows(4).any(|window| window == b"\r\n\r\n") {
                     match stream.read(&mut buffer) {
                         Ok(0) | Err(_) => break,
-                        Ok(read) => head.extend_from_slice(&buffer[..read]),
+                        Ok(read) => {
+                            if let Some(chunk) = buffer.get(..read) {
+                                head.extend_from_slice(chunk);
+                            }
+                        }
                     }
                 }
                 let line = String::from_utf8_lossy(&head)
@@ -79,20 +83,18 @@ impl Host {
                 if sender.send(line).is_err() {
                     return;
                 }
-                let _ = stream.write_all(OK);
+                stream.write_all(OK).ok();
             }
         });
-        Self { url, requests }
+        Ok(Self { url, requests })
     }
 
-    fn hit(&self, what: &str) {
+    fn hit(&self, what: &str) -> TestResult {
         self.requests
             .recv_timeout(Duration::from_secs(5))
-            .unwrap_or_else(|_| panic!("{what}: expected a request at this host"));
-        assert!(
-            self.requests.try_recv().is_err(),
-            "{what}: more than one request at this host"
-        );
+            .map_err(|e| format!("{what}: expected a request at this host ({e})"))?;
+        self.untouched(what);
+        Ok(())
     }
 
     fn untouched(&self, what: &str) {
@@ -105,28 +107,20 @@ impl Host {
 
 #[derive(Clone, Copy, Debug)]
 enum Layout {
-    /// One `workspace.yml` with `bundled: true`.
     Bundled,
-    /// A directory: `opencollection.yml` plus one file per request.
     Unbundled,
 }
 
-/// Where a `facet:` value goes.
 #[derive(Clone, Copy, Debug)]
 enum Level {
     Collection,
-    /// On the first request (`One`) only.
     Item,
 }
 
-/// What the collection carries.
 #[derive(Clone, Copy, Debug, Default)]
 struct Shape<'a> {
-    /// The YAML value of the collection's `facet:` key.
     collection: Option<&'a str>,
-    /// The YAML value of `One`'s `facet:` key.
     item: Option<&'a str>,
-    /// Unknown keys outside `facet:`, at both levels.
     extras: bool,
 }
 
@@ -151,19 +145,16 @@ struct Run {
     stderr: String,
 }
 
-/// A collection, its `.facet/` store, and a private machine store and
-/// config, all under one temporary directory.
 struct Sandbox {
     dir: tempfile::TempDir,
     layout: Layout,
     url: String,
-    /// The `<path>` argument: the file, or the collection directory.
     workspace: PathBuf,
 }
 
 impl Sandbox {
-    fn new(layout: Layout, url: &str, shape: Shape<'_>) -> Self {
-        let dir = tempfile::tempdir().expect("temporary directory");
+    fn new(layout: Layout, url: &str, shape: Shape<'_>) -> TestResult<Self> {
+        let dir = tempfile::tempdir().map_err(|e| format!("tempdir: {e}"))?;
         let workspace = match layout {
             Layout::Bundled => dir.path().join("workspace.yml"),
             Layout::Unbundled => dir.path().join("collection"),
@@ -174,34 +165,13 @@ impl Sandbox {
             url: url.to_owned(),
             workspace,
         };
-        sandbox.write(shape);
-        sandbox
+        sandbox.write(shape)?;
+        Ok(sandbox)
     }
 
-    /// (Re)writes the collection with `shape`, keeping the store.
-    fn write(&self, shape: Shape<'_>) {
-        let mut header = "opencollection: 1.0.0\ninfo:\n  name: Record policy fixture\n".to_owned();
-        header.push_str(match self.layout {
-            Layout::Bundled => "bundled: true\n",
-            Layout::Unbundled => "bundled: false\n",
-        });
-        if let Some(value) = shape.collection {
-            header.push_str(&format!("facet: {value}\n"));
-        }
-        if shape.extras {
-            header.push_str("x-vendor:\n  anything: g3-plain\n");
-        }
-        let mut one = format!(
-            "info:\n  name: One\n  type: http\n  seq: 1\nhttp:\n  method: POST\n  \
-             url: \"{}/one\"\n  body:\n    type: json\n    data: '{{\"g3\":\"request\"}}'\n",
-            self.url
-        );
-        if let Some(value) = shape.item {
-            one.push_str(&format!("facet: {value}\n"));
-        }
-        if shape.extras {
-            one.push_str("x-note: keep me\n");
-        }
+    fn write(&self, shape: Shape<'_>) -> TestResult {
+        let header = build_header(self.layout, shape);
+        let one = build_one(&self.url, shape);
         let two = format!(
             "info:\n  name: Two\n  type: http\n  seq: 2\nhttp:\n  method: GET\n  url: \"{}/two\"\n",
             self.url
@@ -217,22 +187,28 @@ impl Sandbox {
                         format!("  - {first}\n{rest}")
                     })
                     .collect::<String>();
-                std::fs::write(&self.workspace, format!("{header}items:\n{items}")).unwrap();
+                std::fs::write(&self.workspace, format!("{header}items:\n{items}"))
+                    .map_err(|e| format!("write bundled: {e}"))?;
             }
             Layout::Unbundled => {
-                std::fs::create_dir_all(&self.workspace).unwrap();
-                std::fs::write(self.workspace.join("opencollection.yml"), header).unwrap();
-                std::fs::write(self.workspace.join("one.yml"), one).unwrap();
-                std::fs::write(self.workspace.join("two.yml"), two).unwrap();
+                std::fs::create_dir_all(&self.workspace).map_err(|e| format!("mkdir: {e}"))?;
+                std::fs::write(self.workspace.join("opencollection.yml"), header)
+                    .map_err(|e| format!("write collection: {e}"))?;
+                std::fs::write(self.workspace.join("one.yml"), one)
+                    .map_err(|e| format!("write one: {e}"))?;
+                std::fs::write(self.workspace.join("two.yml"), two)
+                    .map_err(|e| format!("write two: {e}"))?;
             }
         }
+        Ok(())
     }
 
-    fn ws(&self) -> &str {
-        self.workspace.to_str().unwrap()
+    fn ws(&self) -> TestResult<&str> {
+        self.workspace
+            .to_str()
+            .ok_or_else(|| "non-utf8 workspace path".to_owned())
     }
 
-    /// The directory that holds `.facet/`.
     fn root(&self) -> &Path {
         match self.layout {
             Layout::Bundled => self.dir.path(),
@@ -246,7 +222,6 @@ impl Sandbox {
         command
             .env("FACET_DATA_DIR", root.join("machine"))
             .env("FACET_CONFIG_DIR", root.join("config"))
-            // Encrypted secrets backend: deterministic, no OS keyring prompts.
             .env("FACET_SECRET_KEY", SECRET_KEY)
             .env_remove("FACET_ACTOR")
             .env_remove("FACET_SESSION")
@@ -267,7 +242,7 @@ impl Sandbox {
         command
     }
 
-    fn run_with(&self, arguments: &[&str], env: &[(&str, &str)]) -> Run {
+    fn run_with(&self, arguments: &[&str], env: &[(&str, &str)]) -> TestResult<Run> {
         let mut command = self.facet();
         for (name, value) in env {
             command.env(name, value);
@@ -276,42 +251,41 @@ impl Sandbox {
             .args(arguments)
             .stdin(Stdio::null())
             .output()
-            .expect("facet should run");
-        Run {
+            .map_err(|e| format!("facet run: {e}"))?;
+        Ok(Run {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }
+        })
     }
 
-    fn run(&self, arguments: &[&str]) -> Run {
+    fn run(&self, arguments: &[&str]) -> TestResult<Run> {
         self.run_with(arguments, &[])
     }
 
-    /// The selector of the request named `name`.
-    fn selector(&self, name: &str) -> String {
-        let run = self.run(&["request", "list", self.ws(), "--json"]);
-        assert_eq!(run.code, Some(0), "request list");
-        let list: Value = serde_json::from_str(&run.stdout).expect("request list JSON");
-        list["requests"]
-            .as_array()
+    fn selector(&self, name: &str) -> TestResult<String> {
+        let run = self.run(&["request", "list", self.ws()?, "--json"])?;
+        check_eq!(run.code, Some(0), "request list");
+        let list: Value =
+            serde_json::from_str(&run.stdout).map_err(|e| format!("list JSON: {e}"))?;
+        list.get("requests")
+            .and_then(Value::as_array)
             .and_then(|requests| {
                 requests
                     .iter()
-                    .find(|request| request["name"] == name)
-                    .and_then(|request| request["selector"].as_str())
+                    .find(|request| request.get("name").and_then(Value::as_str) == Some(name))
+                    .and_then(|request| request.get("selector").and_then(Value::as_str))
             })
-            .unwrap_or_else(|| panic!("no request named {name}"))
-            .to_owned()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("no request named {name}"))
     }
 
-    /// Runs `name` with blobs forced (`--inline-body-max 0`), plus `extra`.
-    fn request(&self, name: &str, extra: &[&str], env: &[(&str, &str)]) -> Run {
-        let selector = self.selector(name);
+    fn request(&self, name: &str, extra: &[&str], env: &[(&str, &str)]) -> TestResult<Run> {
+        let selector = self.selector(name)?;
         let mut arguments = vec![
             "request",
             "run",
-            self.ws(),
+            self.ws()?,
             selector.as_str(),
             "--inline-body-max",
             "0",
@@ -321,15 +295,17 @@ impl Sandbox {
         self.run_with(&arguments, env)
     }
 
-    /// Recorded runs in the workspace store (none when there is no store).
-    fn rows(&self) -> usize {
-        let run = self.run(&["history", self.ws(), "--json"]);
-        assert_eq!(run.code, Some(0), "history");
-        let history: Value = serde_json::from_str(&run.stdout).expect("history JSON");
-        history["runs"].as_array().map_or(0, Vec::len)
+    fn rows(&self) -> TestResult<usize> {
+        let run = self.run(&["history", self.ws()?, "--json"])?;
+        check_eq!(run.code, Some(0), "history");
+        let history: Value =
+            serde_json::from_str(&run.stdout).map_err(|e| format!("history JSON: {e}"))?;
+        Ok(history
+            .get("runs")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len))
     }
 
-    /// Body blob files in the workspace store.
     fn blobs(&self) -> usize {
         std::fs::read_dir(self.root().join(".facet/blobs")).map_or(0, |entries| {
             entries
@@ -339,23 +315,59 @@ impl Sandbox {
         })
     }
 
-    fn counts(&self) -> (usize, usize) {
-        (self.rows(), self.blobs())
+    fn counts(&self) -> TestResult<(usize, usize)> {
+        Ok((self.rows()?, self.blobs()))
     }
 }
 
-fn json(what: &str, run: &Run) -> Value {
+fn build_header(layout: Layout, shape: Shape<'_>) -> String {
+    let mut header = "opencollection: 1.0.0\ninfo:\n  name: Record policy fixture\n".to_owned();
+    header.push_str(match layout {
+        Layout::Bundled => "bundled: true\n",
+        Layout::Unbundled => "bundled: false\n",
+    });
+    if let Some(value) = shape.collection {
+        header.push_str(&format!("facet: {value}\n"));
+    }
+    if shape.extras {
+        header.push_str("x-vendor:\n  anything: g3-plain\n");
+    }
+    header
+}
+
+fn build_one(url: &str, shape: Shape<'_>) -> String {
+    let mut one = format!(
+        "info:\n  name: One\n  type: http\n  seq: 1\nhttp:\n  method: POST\n  \
+         url: \"{url}/one\"\n  body:\n    type: json\n    data: '{{\"g3\":\"request\"}}'\n"
+    );
+    if let Some(value) = shape.item {
+        one.push_str(&format!("facet: {value}\n"));
+    }
+    if shape.extras {
+        one.push_str("x-note: keep me\n");
+    }
+    one
+}
+
+fn parse_json(what: &str, run: &Run) -> TestResult<Value> {
     serde_json::from_str(&run.stdout)
-        .unwrap_or_else(|error| panic!("{what}: stdout should be JSON ({error})"))
+        .map_err(|error| format!("{what}: stdout should be JSON ({error})"))
+}
+
+fn json_str<'a>(value: &'a Value, path: &[&str], what: &str) -> TestResult<&'a str> {
+    path.iter()
+        .try_fold(value, |acc, key| acc.get(key))
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{what}: missing string field"))
 }
 
 fn assert_no_canary(what: &str, stream: &str, text: &str) {
-    if let Some(offset) = text.find(VALUE_CANARY) {
-        panic!("{what}: the facet value is echoed in {stream} at byte {offset}");
-    }
+    assert!(
+        !text.contains(VALUE_CANARY),
+        "{what}: the facet value is echoed in {stream}"
+    );
 }
 
-/// A `facet mcp` session over stdio.
 struct Mcp {
     child: Child,
     stdin: ChildStdin,
@@ -364,30 +376,34 @@ struct Mcp {
 }
 
 impl Mcp {
-    fn start(sandbox: &Sandbox, env: &[(&str, &str)]) -> Self {
-        let mut command = sandbox.facet();
-        for (name, value) in env {
-            command.env(name, value);
-        }
-        let mut child = command
+    fn start(sandbox: &Sandbox) -> TestResult<Self> {
+        let mut child = sandbox
+            .facet()
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .expect("facet mcp should start");
-        let stdin = child.stdin.take().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        Self {
+            .map_err(|e| format!("spawn mcp: {e}"))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "missing stdin".to_owned())?;
+        let stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| "missing stdout".to_owned())?,
+        );
+        Ok(Self {
             child,
             stdin,
             stdout,
             next_id: 1,
-        }
+        })
     }
 
-    /// Calls `name`; returns the raw response line and its result.
-    fn call(&mut self, name: &str, arguments: Value) -> (String, Value) {
+    fn call(&mut self, name: &str, arguments: &Value) -> TestResult<(String, Value)> {
         let id = self.next_id;
         self.next_id += 1;
         let mut message = json!({
@@ -396,363 +412,493 @@ impl Mcp {
         })
         .to_string();
         message.push('\n');
-        self.stdin.write_all(message.as_bytes()).unwrap();
-        self.stdin.flush().unwrap();
+        self.stdin
+            .write_all(message.as_bytes())
+            .map_err(|e| format!("{name}: write: {e}"))?;
+        self.stdin
+            .flush()
+            .map_err(|e| format!("{name}: flush: {e}"))?;
         let mut line = String::new();
-        assert!(
-            self.stdout.read_line(&mut line).unwrap() > 0,
-            "{name}: server closed stdout"
-        );
+        let read = self
+            .stdout
+            .read_line(&mut line)
+            .map_err(|e| format!("{name}: read: {e}"))?;
+        check!(read > 0, "{name}: server closed stdout");
         let response: Value =
-            serde_json::from_str(&line).unwrap_or_else(|_| panic!("{name}: response not JSON"));
-        assert_eq!(response["id"], id, "{name}: response id");
-        (line, response["result"].clone())
+            serde_json::from_str(&line).map_err(|e| format!("{name}: response not JSON ({e})"))?;
+        check_eq!(
+            response.get("id").and_then(Value::as_u64),
+            Some(id),
+            "{name}: id"
+        );
+        Ok((line, response.get("result").cloned().unwrap_or(Value::Null)))
     }
 
-    fn finish(mut self) {
+    fn finish(mut self) -> TestResult {
         drop(self.stdin);
-        assert!(self.child.wait().unwrap().success(), "clean EOF exits 0");
+        let status = self.child.wait().map_err(|e| format!("wait mcp: {e}"))?;
+        check!(status.success(), "clean EOF exits 0");
+        Ok(())
     }
 }
 
-/// A way to ask for no recording: its name, extra arguments, environment.
 type Flag<'a> = (&'a str, &'a [&'a str], &'a [(&'a str, &'a str)]);
 
 const LAYOUTS: [Layout; 2] = [Layout::Bundled, Layout::Unbundled];
-/// The two policies that turn recording off, and the request each covers.
 const POLICIES: [(Level, &str); 2] = [
     (Level::Collection, "{ record: never }"),
     (Level::Item, "{ record: false }"),
 ];
 
-#[test]
-fn recording_still_happens_without_the_key() {
-    // The control for every count below: the same collection records a row
-    // and places blobs when it carries no `facet:` key.
-    for layout in LAYOUTS {
-        let what = format!("no key, {layout:?}");
-        let host = Host::spawn();
-        let sandbox = Sandbox::new(layout, &host.url, Shape::default());
-        let run = sandbox.request("One", &[], &[]);
-        assert_eq!(run.code, Some(0), "{what}: run");
-        host.hit(&what);
-        let (rows, blobs) = sandbox.counts();
-        assert_eq!(rows, 1, "{what}: one row");
-        assert!(blobs > 0, "{what}: bodies placed as blobs");
-        assert_eq!(json(&what, &run)["lattice"]["recorded"], true, "{what}");
-    }
+#[derive(Clone, Copy)]
+enum KeyKind {
+    Unknown,
+    Other,
 }
 
-#[test]
-fn record_policy_writes_no_row_and_no_blob_whatever_the_flags() {
-    for layout in LAYOUTS {
-        for (level, value) in POLICIES {
-            let host = Host::spawn();
-            let sandbox = Sandbox::new(layout, &host.url, Shape::at(level, value));
-            let flags: [Flag<'_>; 3] = [
-                ("no flag", &[], &[]),
-                ("--no-record", &["--no-record"], &[]),
-                ("FACET_NO_RECORD", &[], &[("FACET_NO_RECORD", "1")]),
-            ];
-            for (flag, extra, env) in flags {
-                let what = format!("{level:?} policy, {layout:?}, {flag}");
-                let run = sandbox.request("One", extra, env);
-                assert_eq!(run.code, Some(0), "{what}: the run itself succeeds");
-                host.hit(&what);
-                assert_eq!(json(&what, &run)["lattice"]["recorded"], false, "{what}");
-                assert_eq!(sandbox.counts(), (0, 0), "{what}: no row, no blob");
-            }
-
-            let ws = sandbox.ws().to_owned();
-            let selector = sandbox.selector("One");
-            let mut mcp = Mcp::start(&sandbox, &[]);
-            for no_record in [false, true] {
-                let what = format!("{level:?} policy, {layout:?}, MCP noRecord {no_record}");
-                let (_, result) = mcp.call(
-                    "request_run",
-                    json!({ "path": ws, "selector": selector, "noRecord": no_record }),
-                );
-                assert_eq!(result["isError"], false, "{what}");
-                host.hit(&what);
-                assert_eq!(
-                    result["structuredContent"]["lattice"]["recorded"], false,
-                    "{what}"
-                );
-                assert_eq!(sandbox.counts(), (0, 0), "{what}: no row, no blob");
-            }
-            mcp.finish();
-
-            if let Level::Item = level {
-                // The item key covers that item only: `Two` still records.
-                let what = format!("item policy, {layout:?}, the other item");
-                let run = sandbox.request("Two", &[], &[]);
-                assert_eq!(run.code, Some(0), "{what}");
-                host.hit(&what);
-                assert_eq!(sandbox.rows(), 1, "{what}: one row");
-            }
-        }
-    }
-}
-
-#[test]
-fn record_policy_also_stops_replay_recording() {
-    for layout in LAYOUTS {
-        for (level, value) in POLICIES {
-            let what = format!("replay under {level:?} policy, {layout:?}");
-            let host = Host::spawn();
-            // Recorded before the key was added.
-            let sandbox = Sandbox::new(layout, &host.url, Shape::default());
-            let run = sandbox.request("One", &[], &[]);
-            assert_eq!(run.code, Some(0), "{what}: first run");
-            host.hit(&what);
-            let run_id = json(&what, &run)["lattice"]["runId"]
-                .as_str()
-                .expect("recorded")
-                .to_owned();
-            let before = sandbox.counts();
-            sandbox.write(Shape::at(level, value));
-
-            let replay = sandbox.run(&["replay", &run_id, sandbox.ws(), "--json"]);
-            assert_eq!(replay.code, Some(0), "{what}: replay succeeds");
-            host.hit(&what);
-            assert_eq!(json(&what, &replay)["lattice"]["recorded"], false, "{what}");
-            assert_eq!(sandbox.counts(), before, "{what}: nothing new");
-
-            let mut mcp = Mcp::start(&sandbox, &[]);
-            let (_, result) = mcp.call("run_replay", json!({ "id": run_id, "path": sandbox.ws() }));
-            assert_eq!(result["isError"], false, "{what}: MCP");
-            host.hit(&what);
-            assert_eq!(sandbox.counts(), before, "{what}: nothing new from MCP");
-            mcp.finish();
-        }
-    }
-}
-
-/// Bad `facet:` values. The canary sits where a value would be echoed.
-fn invalid_cases() -> Vec<(&'static str, Level, String)> {
+fn invalid_cases() -> Vec<(&'static str, Level, KeyKind, String)> {
+    let unk = format!("{{ record: never, g3-unknown: {VALUE_CANARY} }}");
+    let item_unk = format!("{{ record: false, g3-unknown: {VALUE_CANARY} }}");
+    let arr = format!("{{ record: [{VALUE_CANARY}] }}");
+    let val = format!("{{ record: {VALUE_CANARY} }}");
+    let raw = VALUE_CANARY.to_owned();
     vec![
         (
             "collection unknown key",
             Level::Collection,
-            format!("{{ record: never, g3-unknown: {VALUE_CANARY} }}"),
+            KeyKind::Unknown,
+            unk,
         ),
         (
             "collection wrong type",
             Level::Collection,
-            format!("{{ record: [{VALUE_CANARY}] }}"),
+            KeyKind::Other,
+            arr,
         ),
         (
             "collection unknown value",
             Level::Collection,
-            format!("{{ record: {VALUE_CANARY} }}"),
+            KeyKind::Other,
+            val.clone(),
         ),
         (
             "collection key not a mapping",
             Level::Collection,
-            VALUE_CANARY.to_owned(),
+            KeyKind::Other,
+            raw.clone(),
         ),
-        (
-            "item unknown key",
-            Level::Item,
-            format!("{{ record: false, g3-unknown: {VALUE_CANARY} }}"),
-        ),
-        (
-            "item wrong type",
-            Level::Item,
-            format!("{{ record: {VALUE_CANARY} }}"),
-        ),
-        (
-            "item key not a mapping",
-            Level::Item,
-            VALUE_CANARY.to_owned(),
-        ),
+        ("item unknown key", Level::Item, KeyKind::Unknown, item_unk),
+        ("item wrong type", Level::Item, KeyKind::Other, val),
+        ("item key not a mapping", Level::Item, KeyKind::Other, raw),
     ]
 }
 
-/// The refusal: `facet_key_invalid`, its exit code, details that name the
-/// key path, and no value.
-fn assert_invalid(what: &str, unknown_key: bool, error: &Value, line: &str) {
+fn assert_invalid(what: &str, kind: KeyKind, error: &Value, line: &str) {
     assert_no_canary(what, "output", line);
-    assert_eq!(error["category"], "facet_key_invalid", "{what}");
-    assert_ne!(error["exitCode"], 0, "{what}: non-zero");
-    let path = error["details"]["path"].as_str().unwrap_or_default();
+    assert_eq!(
+        error.get("category").and_then(Value::as_str),
+        Some("facet_key_invalid"),
+        "{what}"
+    );
+    assert_ne!(
+        error.get("exitCode").and_then(Value::as_i64),
+        Some(0),
+        "{what}: non-zero"
+    );
+    let path = error
+        .get("details")
+        .and_then(|d| d.get("path"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
     assert!(path.contains("facet"), "{what}: details name the key path");
-    if unknown_key {
-        assert!(
-            path.contains("g3-unknown"),
-            "{what}: the unknown key is named"
-        );
+    if matches!(kind, KeyKind::Unknown) {
+        assert!(path.contains("g3-unknown"), "{what}: unknown key named");
     }
+}
+
+fn check_policy_combo(layout: Layout, level: Level, value: &str) -> TestResult {
+    let host = Host::spawn()?;
+    let sandbox = Sandbox::new(layout, &host.url, Shape::at(level, value))?;
+    let flags: [Flag<'_>; 3] = [
+        ("no flag", &[], &[]),
+        ("--no-record", &["--no-record"], &[]),
+        ("FACET_NO_RECORD", &[], &[("FACET_NO_RECORD", "1")]),
+    ];
+    for (flag, extra, env) in flags {
+        let what = format!("{level:?} policy, {layout:?}, {flag}");
+        let run = sandbox.request("One", extra, env)?;
+        check_eq!(run.code, Some(0), "{what}: run succeeds");
+        host.hit(&what)?;
+        check_eq!(
+            parse_json(&what, &run)?
+                .get("lattice")
+                .and_then(|l| l.get("recorded"))
+                .and_then(Value::as_bool),
+            Some(false),
+            "{what}"
+        );
+        check_eq!(sandbox.counts()?, (0, 0), "{what}: no row, no blob");
+    }
+    check_policy_mcp(&sandbox, &host, layout, level)
+}
+
+fn check_policy_mcp(sandbox: &Sandbox, host: &Host, layout: Layout, level: Level) -> TestResult {
+    let ws = sandbox.ws()?.to_owned();
+    let selector = sandbox.selector("One")?;
+    let mut mcp = Mcp::start(sandbox)?;
+    for no_record in [false, true] {
+        let what = format!("{level:?} policy, {layout:?}, MCP noRecord {no_record}");
+        let (_, result) = mcp.call(
+            "request_run",
+            &json!({ "path": ws, "selector": selector, "noRecord": no_record }),
+        )?;
+        check_eq!(
+            result.get("isError").and_then(Value::as_bool),
+            Some(false),
+            "{what}"
+        );
+        host.hit(&what)?;
+        check_eq!(
+            result
+                .get("structuredContent")
+                .and_then(|s| s.get("lattice"))
+                .and_then(|l| l.get("recorded"))
+                .and_then(Value::as_bool),
+            Some(false),
+            "{what}"
+        );
+        check_eq!(sandbox.counts()?, (0, 0), "{what}: no row, no blob");
+    }
+    mcp.finish()?;
+    if matches!(level, Level::Item) {
+        let what = format!("item policy, {layout:?}, the other item");
+        let run = sandbox.request("Two", &[], &[])?;
+        check_eq!(run.code, Some(0), "{what}");
+        host.hit(&what)?;
+        check_eq!(sandbox.rows()?, 1, "{what}: one row");
+    }
+    Ok(())
+}
+
+fn assert_invalid_run_modes(
+    sandbox: &Sandbox,
+    host: &Host,
+    what: &str,
+    kind: KeyKind,
+    selector: &str,
+) -> TestResult {
+    let ws = sandbox.ws()?;
+    for args in [
+        vec!["request", "run", ws, selector, "--json"],
+        vec!["request", "run", ws, selector],
+    ] {
+        let run = sandbox.run(&args)?;
+        assert_no_canary(what, "stderr", &run.stderr);
+        assert_no_canary(what, "stdout", &run.stdout);
+        let code = run.code.ok_or_else(|| format!("{what}: signalled"))?;
+        check_ne!(code, 0, "{what}: non-zero");
+        if args.contains(&"--json") {
+            let env = parse_json(what, &run)?;
+            let err = env.get("error").unwrap_or(&Value::Null);
+            assert_invalid(what, kind, err, &run.stdout);
+            check_eq!(
+                err.get("exitCode").and_then(Value::as_i64),
+                Some(i64::from(code)),
+                "{what}"
+            );
+        } else {
+            check!(
+                run.stderr.contains("error[facet_key_invalid]"),
+                "{what}: error line"
+            );
+        }
+        host.untouched(what);
+    }
+    Ok(())
+}
+
+fn check_invalid_combo(
+    layout: Layout,
+    case: &str,
+    level: Level,
+    kind: KeyKind,
+    value: &str,
+) -> TestResult {
+    let what = format!("{case}, {layout:?}");
+    let host = Host::spawn()?;
+    let sandbox = Sandbox::new(layout, &host.url, Shape::default())?;
+    let first = sandbox.request("One", &[], &[])?;
+    check_eq!(first.code, Some(0), "{what}: first run");
+    host.hit(&what)?;
+    let run_id = json_str(&parse_json(&what, &first)?, &["lattice", "runId"], &what)?.to_owned();
+    let selector = sandbox.selector("One")?;
+    let before = sandbox.counts()?;
+    sandbox.write(Shape::at(level, value))?;
+    assert_invalid_run_modes(&sandbox, &host, &what, kind, &selector)?;
+    check_invalid_replay_and_mcp(
+        &sandbox,
+        &host,
+        &InvalidCtx {
+            what: &what,
+            kind,
+            run_id: &run_id,
+            selector: &selector,
+            before,
+        },
+    )
+}
+
+struct InvalidCtx<'a> {
+    what: &'a str,
+    kind: KeyKind,
+    run_id: &'a str,
+    selector: &'a str,
+    before: (usize, usize),
+}
+
+fn check_invalid_replay_and_mcp(
+    sandbox: &Sandbox,
+    host: &Host,
+    ctx: &InvalidCtx<'_>,
+) -> TestResult {
+    let ws = sandbox.ws()?;
+    let what = ctx.what;
+    let replay = sandbox.run(&["replay", ctx.run_id, ws, "--json"])?;
+    assert_no_canary(what, "stderr", &replay.stderr);
+    check_ne!(replay.code, Some(0), "{what}: replay non-zero");
+    let err = parse_json(what, &replay)?
+        .get("error")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert_invalid(what, ctx.kind, &err, &replay.stdout);
+    host.untouched(what);
+    let mut mcp = Mcp::start(sandbox)?;
+    for (tool, arguments) in [
+        (
+            "request_run",
+            json!({ "path": ws, "selector": ctx.selector }),
+        ),
+        ("run_replay", json!({ "id": ctx.run_id, "path": ws })),
+    ] {
+        let (line, result) = mcp.call(tool, &arguments)?;
+        check_eq!(
+            result.get("isError").and_then(Value::as_bool),
+            Some(true),
+            "{what}: {tool}"
+        );
+        let err = result
+            .get("structuredContent")
+            .and_then(|s| s.get("error"))
+            .unwrap_or(&Value::Null);
+        assert_invalid(what, ctx.kind, err, &line);
+        host.untouched(what);
+    }
+    mcp.finish()?;
+    check_eq!(sandbox.counts()?, ctx.before, "{what}: nothing recorded");
+    Ok(())
+}
+
+#[test]
+fn recording_still_happens_without_the_key() {
+    let res = (|| -> TestResult {
+        for layout in LAYOUTS {
+            let what = format!("no key, {layout:?}");
+            let host = Host::spawn()?;
+            let sandbox = Sandbox::new(layout, &host.url, Shape::default())?;
+            let run = sandbox.request("One", &[], &[])?;
+            assert_eq!(run.code, Some(0), "{what}: run");
+            host.hit(&what)?;
+            let (rows, blobs) = sandbox.counts()?;
+            assert_eq!(rows, 1, "{what}: one row");
+            assert!(blobs > 0, "{what}: bodies placed as blobs");
+            assert_eq!(
+                parse_json(&what, &run)?
+                    .get("lattice")
+                    .and_then(|l| l.get("recorded"))
+                    .and_then(Value::as_bool),
+                Some(true),
+                "{what}"
+            );
+        }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
+}
+
+#[test]
+fn record_policy_writes_no_row_and_no_blob_whatever_the_flags() {
+    let res = (|| -> TestResult {
+        for layout in LAYOUTS {
+            for (level, value) in POLICIES {
+                check_policy_combo(layout, level, value)?;
+            }
+        }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
+}
+
+fn check_replay_policy(layout: Layout, level: Level, value: &str) -> TestResult {
+    let what = format!("replay under {level:?} policy, {layout:?}");
+    let host = Host::spawn()?;
+    let sandbox = Sandbox::new(layout, &host.url, Shape::default())?;
+    let run = sandbox.request("One", &[], &[])?;
+    check_eq!(run.code, Some(0), "{what}: first run");
+    host.hit(&what)?;
+    let run_id = json_str(&parse_json(&what, &run)?, &["lattice", "runId"], &what)?.to_owned();
+    let before = sandbox.counts()?;
+    sandbox.write(Shape::at(level, value))?;
+    let ws = sandbox.ws()?;
+    let replay = sandbox.run(&["replay", &run_id, ws, "--json"])?;
+    check_eq!(replay.code, Some(0), "{what}: replay succeeds");
+    host.hit(&what)?;
+    check_eq!(
+        parse_json(&what, &replay)?
+            .get("lattice")
+            .and_then(|l| l.get("recorded"))
+            .and_then(Value::as_bool),
+        Some(false),
+        "{what}"
+    );
+    check_eq!(sandbox.counts()?, before, "{what}: nothing new");
+    let mut mcp = Mcp::start(&sandbox)?;
+    let (_, result) = mcp.call("run_replay", &json!({ "id": run_id, "path": ws }))?;
+    check_eq!(
+        result.get("isError").and_then(Value::as_bool),
+        Some(false),
+        "{what}: MCP"
+    );
+    host.hit(&what)?;
+    check_eq!(sandbox.counts()?, before, "{what}: nothing new from MCP");
+    mcp.finish()
+}
+
+#[test]
+fn record_policy_also_stops_replay_recording() {
+    let res = (|| -> TestResult {
+        for layout in LAYOUTS {
+            for (level, value) in POLICIES {
+                check_replay_policy(layout, level, value)?;
+            }
+        }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }
 
 #[test]
 fn invalid_facet_key_is_refused_before_anything_is_sent() {
-    for layout in LAYOUTS {
-        for (case, level, value) in invalid_cases() {
-            let what = format!("{case}, {layout:?}");
-            let unknown_key = case.contains("unknown key");
-            let host = Host::spawn();
-            let sandbox = Sandbox::new(layout, &host.url, Shape::default());
-            // A recorded run to replay once the key turns bad.
-            let first = sandbox.request("One", &[], &[]);
-            assert_eq!(first.code, Some(0), "{what}: first run");
-            host.hit(&what);
-            let run_id = json(&what, &first)["lattice"]["runId"]
-                .as_str()
-                .expect("recorded")
-                .to_owned();
-            let selector = sandbox.selector("One");
-            let before = sandbox.counts();
-            sandbox.write(Shape::at(level, &value));
-
-            for json_output in [true, false] {
-                let what = format!("{what}, run json {json_output}");
-                let mut arguments = vec!["request", "run", sandbox.ws(), selector.as_str()];
-                if json_output {
-                    arguments.push("--json");
-                }
-                let run = sandbox.run(&arguments);
-                assert_no_canary(&what, "stderr", &run.stderr);
-                assert_no_canary(&what, "stdout", &run.stdout);
-                let code = run.code.expect("facet should exit, not be signalled");
-                assert_ne!(code, 0, "{what}: non-zero");
-                if json_output {
-                    let envelope = json(&what, &run);
-                    assert_invalid(&what, unknown_key, &envelope["error"], &run.stdout);
-                    assert_eq!(envelope["error"]["exitCode"], code, "{what}");
-                } else {
-                    assert!(
-                        run.stderr.contains("error[facet_key_invalid]"),
-                        "{what}: error line"
-                    );
-                }
-                host.untouched(&what);
+    let res = (|| -> TestResult {
+        for layout in LAYOUTS {
+            for (case, level, kind, value) in invalid_cases() {
+                check_invalid_combo(layout, case, level, kind, &value)?;
             }
-
-            let replay = sandbox.run(&["replay", &run_id, sandbox.ws(), "--json"]);
-            let what_replay = format!("{what}, replay");
-            assert_no_canary(&what_replay, "stderr", &replay.stderr);
-            assert_ne!(replay.code, Some(0), "{what_replay}: non-zero");
-            assert_invalid(
-                &what_replay,
-                unknown_key,
-                &json(&what_replay, &replay)["error"],
-                &replay.stdout,
-            );
-            host.untouched(&what_replay);
-
-            let mut mcp = Mcp::start(&sandbox, &[]);
-            for (tool, arguments) in [
-                (
-                    "request_run",
-                    json!({ "path": sandbox.ws(), "selector": selector }),
-                ),
-                ("run_replay", json!({ "id": run_id, "path": sandbox.ws() })),
-            ] {
-                let what = format!("{what}, MCP {tool}");
-                let (line, result) = mcp.call(tool, arguments);
-                assert_eq!(result["isError"], true, "{what}");
-                assert_invalid(
-                    &what,
-                    unknown_key,
-                    &result["structuredContent"]["error"],
-                    &line,
-                );
-                host.untouched(&what);
-            }
-            mcp.finish();
-            assert_eq!(sandbox.counts(), before, "{what}: nothing recorded");
         }
-    }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
 }
 
 #[test]
 fn unknown_keys_outside_facet_are_still_accepted() {
-    for layout in LAYOUTS {
-        let what = format!("extras, {layout:?}");
-        let host = Host::spawn();
-        let sandbox = Sandbox::new(
-            layout,
-            &host.url,
-            Shape {
-                extras: true,
-                ..Shape::default()
-            },
-        );
-        let run = sandbox.request("One", &[], &[]);
-        assert_eq!(run.code, Some(0), "{what}: run");
-        host.hit(&what);
-        let run_id = json(&what, &run)["lattice"]["runId"]
-            .as_str()
-            .expect("recorded")
-            .to_owned();
-        let replay = sandbox.run(&["replay", &run_id, sandbox.ws(), "--json"]);
-        assert_eq!(replay.code, Some(0), "{what}: replay");
-        host.hit(&what);
-        let mut mcp = Mcp::start(&sandbox, &[]);
-        let (_, result) = mcp.call(
-            "request_run",
-            json!({ "path": sandbox.ws(), "selector": sandbox.selector("One") }),
-        );
-        assert_eq!(result["isError"], false, "{what}: MCP");
-        host.hit(&what);
-        mcp.finish();
-        assert_eq!(sandbox.rows(), 3, "{what}: every send recorded");
-    }
-}
-
-#[test]
-fn a_yaml_round_trip_keeps_the_facet_key() {
-    for layout in LAYOUTS {
-        for (level, value) in POLICIES {
-            let what = format!("round trip, {level:?} policy, {layout:?}");
-            let host = Host::spawn();
+    let res = (|| -> TestResult {
+        for layout in LAYOUTS {
+            let what = format!("extras, {layout:?}");
+            let host = Host::spawn()?;
             let sandbox = Sandbox::new(
                 layout,
                 &host.url,
                 Shape {
                     extras: true,
-                    ..Shape::at(level, value)
+                    ..Shape::default()
                 },
-            );
-            let selector = sandbox.selector("One");
-            let set = sandbox.run(&[
-                "request",
-                "set",
-                sandbox.ws(),
-                &selector,
-                "--name",
-                "One",
-                "--json",
-            ]);
-            assert_eq!(set.code, Some(0), "{what}: request set");
-            let file = match (layout, level) {
-                (Layout::Bundled, _) => sandbox.workspace.clone(),
-                (Layout::Unbundled, Level::Collection) => {
-                    sandbox.workspace.join("opencollection.yml")
-                }
-                (Layout::Unbundled, Level::Item) => sandbox.workspace.join("one.yml"),
-            };
-            let source = std::fs::read_to_string(file).unwrap();
-            assert!(source.contains("facet:"), "{what}: facet key kept");
-            assert!(
-                source.contains(if let Level::Collection = level {
-                    "record: never"
-                } else {
-                    "record: false"
-                }),
-                "{what}: its value kept"
-            );
-            assert!(
-                source.contains("x-vendor") || source.contains("x-note"),
-                "{what}: extras kept"
-            );
-
-            // The kept key still applies.
-            let run = sandbox.request("One", &[], &[]);
+            )?;
+            let run = sandbox.request("One", &[], &[])?;
             assert_eq!(run.code, Some(0), "{what}: run");
-            host.hit(&what);
-            assert_eq!(sandbox.counts(), (0, 0), "{what}: still not recorded");
+            host.hit(&what)?;
+            let run_id =
+                json_str(&parse_json(&what, &run)?, &["lattice", "runId"], &what)?.to_owned();
+            let ws = sandbox.ws()?;
+            let replay = sandbox.run(&["replay", &run_id, ws, "--json"])?;
+            assert_eq!(replay.code, Some(0), "{what}: replay");
+            host.hit(&what)?;
+            let mut mcp = Mcp::start(&sandbox)?;
+            let (_, result) = mcp.call(
+                "request_run",
+                &json!({ "path": ws, "selector": sandbox.selector("One")? }),
+            )?;
+            assert_eq!(
+                result.get("isError").and_then(Value::as_bool),
+                Some(false),
+                "{what}: MCP"
+            );
+            host.hit(&what)?;
+            mcp.finish()?;
+            assert_eq!(sandbox.rows()?, 3, "{what}: every send recorded");
         }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
+}
+
+#[test]
+fn a_yaml_round_trip_keeps_the_facet_key() {
+    let res = (|| -> TestResult {
+        for layout in LAYOUTS {
+            for (level, value) in POLICIES {
+                check_round_trip(layout, level, value)?;
+            }
+        }
+        Ok(())
+    })();
+    assert!(res.is_ok(), "{res:?}");
+}
+
+fn policy_file(sandbox: &Sandbox, layout: Layout, level: Level) -> std::path::PathBuf {
+    match (layout, level) {
+        (Layout::Bundled, _) => sandbox.workspace.clone(),
+        (Layout::Unbundled, Level::Collection) => sandbox.workspace.join("opencollection.yml"),
+        (Layout::Unbundled, Level::Item) => sandbox.workspace.join("one.yml"),
     }
+}
+
+fn check_round_trip(layout: Layout, level: Level, value: &str) -> TestResult {
+    let what = format!("round trip, {level:?} policy, {layout:?}");
+    let host = Host::spawn()?;
+    let shape = Shape {
+        extras: true,
+        ..Shape::at(level, value)
+    };
+    let sandbox = Sandbox::new(layout, &host.url, shape)?;
+    let selector = sandbox.selector("One")?;
+    let set = sandbox.run(&[
+        "request",
+        "set",
+        sandbox.ws()?,
+        &selector,
+        "--name",
+        "One",
+        "--json",
+    ])?;
+    check_eq!(set.code, Some(0), "{what}: request set");
+    let source = std::fs::read_to_string(policy_file(&sandbox, layout, level))
+        .map_err(|e| format!("read yaml: {e}"))?;
+    let expected = if matches!(level, Level::Collection) {
+        "record: never"
+    } else {
+        "record: false"
+    };
+    check!(
+        source.contains("facet:") && source.contains(expected),
+        "{what}: facet key kept"
+    );
+    check!(
+        source.contains("x-vendor") || source.contains("x-note"),
+        "{what}: extras kept"
+    );
+    let run = sandbox.request("One", &[], &[])?;
+    check_eq!(run.code, Some(0), "{what}: run");
+    host.hit(&what)?;
+    check_eq!(sandbox.counts()?, (0, 0), "{what}: still not recorded");
+    Ok(())
 }
