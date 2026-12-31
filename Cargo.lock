@@ -2782,6 +2782,7 @@ version = "0.5.9"
 dependencies = [
  "probe-core",
  "probe-opencollection",
+ "proptest",
  "serde",
  "serde_json",
 ]

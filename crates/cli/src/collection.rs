@@ -4,7 +4,7 @@ use probe_opencollection::{
     LoadedWorkspace, ReplacePolicy, create_bundled_workspace,
     create_bundled_workspace_from_collection,
 };
-use probe_postman::inspect_postman_source;
+use probe_postman::{ImportMode, inspect_postman_source};
 use probe_yaak::inspect_yaak_source;
 use serde_json::{Value, json};
 
@@ -76,7 +76,12 @@ pub(crate) fn import_postman(
 ) -> Result<CommandOutput, CliError> {
     let preview = inspect_postman_source(&source).map_err(CliError::postman)?;
     let source_format = preview.format();
-    let imported = preview.convert(allow_partial).map_err(CliError::postman)?;
+    let mode = if allow_partial {
+        ImportMode::AllowPartial
+    } else {
+        ImportMode::Strict
+    };
+    let imported = preview.convert(mode).map_err(CliError::postman)?;
     let loaded = create_bundled_workspace_from_collection(&destination, &imported.collection)
         .map_err(CliError::create)?;
     let path = source_path_or(loaded.source_path(), destination);

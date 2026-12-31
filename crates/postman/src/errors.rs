@@ -3,6 +3,7 @@ use std::{error::Error, fmt, path::PathBuf};
 use probe_core::{ImportDiagnostic, lossy_import_diagnostic_count};
 
 /// Failure to inspect or convert a Postman collection.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum PostmanImportError {
     /// Source JSON or collection structure is invalid.
