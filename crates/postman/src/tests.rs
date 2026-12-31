@@ -1741,6 +1741,7 @@ fn inspect_postman_source_is_total_over_fixed_seed_corpus() {
     for index in 0..2_048 {
         let content = totality_case(index, &mut seed);
         fs::write(file.path(), content).unwrap();
+        // Totality boundary: arbitrary malformed JSON input must return an error, never panic.
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(inspect_postman_source(file.path()));
         }));
