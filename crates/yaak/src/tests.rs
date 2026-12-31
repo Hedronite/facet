@@ -399,25 +399,27 @@ fn legacy_requests_and_generated_workspace_environment_convert() {
         "yaakSchema": 4,
         "resources": {
             "workspaces": [{
-                "model": "workspace",
-                "id": "wk_1",
-                "name": "Legacy",
+                "model": "workspace", "id": "wk_1", "name": "Legacy",
                 "variables": [{"name": "TOKEN", "value": "abc", "enabled": false, "extra": 1}]
             }],
+            "environments": [{
+                "model": "environment", "id": "ev_child", "workspaceId": "wk_1",
+                "name": "Child", "parentModel": "environment"
+            }],
             "requests": [{
-                "model": "http_request",
-                "id": "rq_1",
-                "workspaceId": "wk_1",
-                "name": "Old",
-                "method": "GET",
-                "url": "https://example.com"
+                "model": "http_request", "id": "rq_1", "workspaceId": "wk_1",
+                "name": "Old", "method": "GET", "url": "https://example.com"
             }]
         }
     });
     let imported = partial_export(&value);
     assert_eq!(imported.collection.items.len(), 1);
-    let environment = imported.collection.environments.first().unwrap();
-    assert_eq!(environment.name, "Global Variables");
+    let environment = imported
+        .collection
+        .environments
+        .iter()
+        .find(|environment| environment.name == "Global Variables")
+        .unwrap();
     assert_eq!(environment.extends, None);
     let variable = match environment.variables.first().unwrap() {
         EnvironmentVariable::Plain(variable) => variable,
@@ -434,6 +436,30 @@ fn legacy_requests_and_generated_workspace_environment_convert() {
     assert!(has_diagnostic(&imported, "unknown_field"));
 }
 
+#[test]
+fn generated_workspace_environment_is_base_for_child_environment() {
+    let value = export(
+        4,
+        json!({
+            "workspaces": [{
+                "model": "workspace", "id": "wk_1", "name": "Legacy",
+                "variables": [{"name": "TOKEN", "value": "abc"}]
+            }],
+            "environments": [{
+                "model": "environment", "id": "ev_child", "workspaceId": "wk_1",
+                "name": "Child", "parentModel": "environment"
+            }]
+        }),
+    );
+    let imported = strict_export(&value);
+    let child = imported
+        .collection
+        .environments
+        .iter()
+        .find(|environment| environment.name == "Child")
+        .unwrap();
+    assert_eq!(child.extends.as_deref(), Some("Global Variables"));
+}
 #[test]
 fn sync_directory_covers_models_ignored_entries_and_errors() {
     let preview = inspect_sync_files(
@@ -461,6 +487,13 @@ fn sync_directory_covers_models_ignored_entries_and_errors() {
     assert!(codes.contains(&"grpc_request"));
     assert!(codes.contains(&"websocket_request"));
     assert!(codes.contains(&"sse_request"));
+    assert!(imported.diagnostics.iter().any(|diagnostic| {
+        diagnostic.resource_type == "grpc_request" && diagnostic.message.contains("gRPC requests")
+    }));
+    assert!(imported.diagnostics.iter().any(|diagnostic| {
+        diagnostic.resource_type == "websocket_request"
+            && diagnostic.message.contains("WebSocket requests")
+    }));
 }
 
 #[test]
@@ -474,10 +507,12 @@ fn sync_directory_covers_nested_directory_and_errors() {
     .unwrap();
     let preview = inspect_yaak_source(root.path()).unwrap();
     assert_eq!(preview.format(), YaakSourceFormat::SyncDirectory);
-    assert!(matches!(
-        inspect_sync_files("missing-id", &[("yaak.x.yaml", "model: folder\n")]),
-        Err(YaakImportError::Invalid(_))
-    ));
+    let missing_id =
+        inspect_sync_files("missing-id", &[("yaak.x.yaml", "model: folder\n")]).unwrap_err();
+    assert!(
+        missing_id.to_string().contains("missing id"),
+        "{missing_id}"
+    );
     assert!(matches!(
         inspect_sync_files("bad-yaml", &[("yaak.x.yaml", "[")]),
         Err(YaakImportError::Invalid(_))
@@ -580,7 +615,8 @@ fn items_sort_by_priority_then_id_and_preserve_nested_folders() {
             ],
             "httpRequests": [
                 {"model": "http_request", "id": "rq_b", "workspaceId": "wk_1", "name": "ZB", "method": "GET", "url": "https://example.com", "sortPriority": 1},
-                {"model": "http_request", "id": "rq_a", "workspaceId": "wk_1", "name": "ZA", "method": "GET", "url": "https://example.com", "sortPriority": 1}
+                {"model": "http_request", "id": "rq_a", "workspaceId": "wk_1", "name": "ZA", "method": "GET", "url": "https://example.com", "sortPriority": 1},
+                {"model": "http_request", "id": "rq_z0", "workspaceId": "wk_1", "name": "First", "method": "GET", "url": "https://example.com", "sortPriority": 0}
             ]
         }),
     );
@@ -595,12 +631,13 @@ fn items_sort_by_priority_then_id_and_preserve_nested_folders() {
             _ => String::new(),
         })
         .collect::<Vec<_>>();
-    assert_eq!(names, ["Alpha", "Beta", "ZA", "ZB"]);
+    assert_eq!(names, ["First", "Alpha", "Beta", "ZA", "ZB"]);
     let alpha = imported
         .collection
         .items
-        .first()
-        .and_then(as_folder)
+        .iter()
+        .filter_map(as_folder)
+        .find(|folder| folder.metadata.name.as_deref() == Some("Alpha"))
         .unwrap();
     assert_eq!(alpha.items.len(), 1);
     let child = alpha.items.first().and_then(as_folder).unwrap();

@@ -220,11 +220,10 @@ fn generate_environment(workspace: &mut YaakWorkspace) -> Option<YaakEnvironment
         return None;
     }
     Some(YaakEnvironment {
-        model: "environment".to_owned(),
         id: format!("GENERATE_ID::base_env_{}", workspace.id),
         workspace_id: workspace.id.clone(),
         name: "Global Variables".to_owned(),
-        parent_model: "workspace".to_owned(),
+        base: Some(true),
         variables: std::mem::take(&mut workspace.variables),
         ..YaakEnvironment::default()
     })
