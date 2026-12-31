@@ -128,9 +128,6 @@ impl CliError {
             SaveError::ReadOnlySource => ("persistence_read_only", PERSISTENCE_EXIT_CODE),
             SaveError::ConcurrentModification(_) => ("workspace_modified", PERSISTENCE_EXIT_CODE),
             SaveError::Environment(error) => return Self::configuration(error.clone()),
-            SaveError::InvalidDocument(_) | SaveError::Serialize(_) | SaveError::Io { .. } => {
-                ("persistence_error", PERSISTENCE_EXIT_CODE)
-            }
             _ => ("persistence_error", PERSISTENCE_EXIT_CODE),
         };
         Self {
@@ -147,12 +144,6 @@ impl CliError {
                 Self::invalid_arguments(error.to_string())
             }
             CreateError::Load(error) => Self::invalid_workspace(error.to_string()),
-            CreateError::Serialize(_) | CreateError::Io { .. } => Self {
-                category: "persistence_error",
-                message: error.to_string(),
-                exit_code: PERSISTENCE_EXIT_CODE,
-                details: None,
-            },
             _ => Self {
                 category: "persistence_error",
                 message: error.to_string(),

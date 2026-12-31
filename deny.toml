@@ -28,6 +28,19 @@ ignore = [
   { id = "RUSTSEC-2026-0370", reason = "zvariant was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0 (and zbus_macros). keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0 (and zbus_macros). keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive was merged into zbus 6 and has no patched standalone release. It is only used by zvariant 5.14.0, which arrives via keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> zbus 5.19.0. keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
+
+  # Review by 2027-01-31. New zbus 5/zvariant advisories published after the
+  # 2026-12-31 Wave B base; fixed in zbus 5.19.2 / zvariant 5.15.2 but the
+  # dependency lock is frozen for Wave B G1. Same keyring 4.2.0 -> zbus path:
+  #   zbus v5.19.0
+  #   ├── secret-service v5.2.0
+  #   │   └── zbus-secret-service-keyring-store v1.0.1
+  #   │       └── keyring v4.2.0
+  #   │           └── facet-lattice
+  #   └── zbus-secret-service-keyring-store v1.0.1 (*)
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0 stops reading after an unknown D-Bus header field; fixed in zbus 5.19.1+. It arrives only via keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0. Updating the dependency lock is deferred beyond Wave B G1. Review by 2027-01-31." },
+  { id = "RUSTSEC-2026-0740", reason = "zbus 5.19.0 can exhaust memory or panic on malformed D-Bus messages; fixed in zbus 5.19.2+. It arrives only via keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0. Updating the dependency lock is deferred beyond Wave B G1. Review by 2027-01-31." },
+  { id = "RUSTSEC-2026-0741", reason = "zvariant 5.15.1 can amplify memory or panic on Structure conversions; fixed in zvariant 5.15.2 / zbus 5.19.2. It arrives only via zbus 5.19.0 -> secret-service 5.2.0 and zbus-secret-service-keyring-store 1.0.1 -> keyring 4.2.0 -> facet-lattice. Updating the dependency lock is deferred beyond Wave B G1. Review by 2027-01-31." },
 ]
 
 [licenses]
