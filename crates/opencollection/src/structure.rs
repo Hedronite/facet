@@ -681,8 +681,8 @@ fn parse_selector(selector: &str) -> Result<Vec<usize>, StructureError> {
     }
     let mut path = Vec::with_capacity(parts.len() / 2);
     for pair in parts.as_chunks::<2>().0 {
-        let [tag, index] = *pair;
-        if tag != "items" {
+        let [segment, index] = *pair;
+        if segment != "items" {
             return Err(invalid_selector(selector));
         }
         path.push(

@@ -477,11 +477,11 @@ pub(super) fn apply_environment_variable_unset(
             "variable '{name}' is missing from the retained environment document"
         )));
     };
-    let secret = variables
+    let masked = variables
         .get(index)
         .and_then(Value::as_mapping)
         .is_some_and(|mapping| yaml_bool_field(mapping, "secret") == Some(true));
-    if secret {
+    if masked {
         return Err(SaveError::InvalidDocument(format!(
             "cannot unset secret variable '{name}'"
         )));
