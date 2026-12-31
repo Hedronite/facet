@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "command entry points unwrap validated CLI inputs"
-)]
 //! Command-line presentation adapter for Probe.
 
 #![forbid(unsafe_code)]
@@ -19,8 +15,12 @@ mod request;
 mod structure;
 mod workspace;
 
-use command::{Command, parse as parse_command};
+use command::{
+    CollectionCommand, Command, EnvironmentCommand, RequestCommand, StructureCommand,
+    parse as parse_command,
+};
 use error::CliError;
+use request::RunRequest;
 use workspace::{WorkspaceInput, load};
 
 /// Exit code used when command-line arguments are invalid.
@@ -51,6 +51,19 @@ pub struct RunOutput {
     pub exit_code: u8,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputMode {
+    Human,
+    Json,
+    Quiet,
+}
+
+#[derive(Debug)]
+struct FlagFailure {
+    error: CliError,
+    mode: OutputMode,
+}
+
 impl RunOutput {
     fn success(stdout: String) -> Self {
         Self {
@@ -60,19 +73,22 @@ impl RunOutput {
         }
     }
 
-    fn failure(error: CliError, json_output: bool) -> Self {
-        if json_output {
-            let mut value = json!({
-                "schemaVersion": JSON_SCHEMA_VERSION,
-                "error": {
-                    "category": error.category,
-                    "exitCode": error.exit_code,
-                    "message": error.message,
-                }
+    fn failure(error: CliError, mode: OutputMode) -> Self {
+        if mode == OutputMode::Json {
+            let mut error_json = json!({
+                "category": error.category,
+                "exitCode": error.exit_code,
+                "message": error.message,
             });
-            if let Some(details) = error.details {
-                value["error"]["details"] = details;
+            if let Some(details) = error.details
+                && let Some(object) = error_json.as_object_mut()
+            {
+                object.insert("details".to_owned(), details);
             }
+            let value = json!({
+                "schemaVersion": JSON_SCHEMA_VERSION,
+                "error": error_json,
+            });
             Self {
                 stdout: pretty_json(&value),
                 stderr: String::new(),
@@ -95,13 +111,11 @@ struct CommandOutput {
 }
 
 impl CommandOutput {
-    fn render(self, json_output: bool, quiet: bool) -> String {
-        if quiet {
-            String::new()
-        } else if json_output {
-            pretty_json(&versioned_json(self.json))
-        } else {
-            self.human
+    fn render(self, mode: OutputMode) -> String {
+        match mode {
+            OutputMode::Quiet => String::new(),
+            OutputMode::Json => pretty_json(&versioned_json(self.json)),
+            OutputMode::Human => self.human,
         }
     }
 }
@@ -109,50 +123,7 @@ impl CommandOutput {
 /// Returns the stable top-level help text.
 #[must_use]
 pub const fn help() -> &'static str {
-    concat!(
-        "Probe - a fast, native, local-first API client\n",
-        "\n",
-        "Usage: probe [OPTIONS] <COMMAND>\n",
-        "\n",
-        "Commands:\n",
-        "  collection create <path>            Create an empty bundled collection\n",
-        "  collection import postman <source> <destination>  Import a Postman collection\n",
-        "  collection import yaak <source> <destination>     Import a Yaak workspace\n",
-        "  collection validate <path>          Validate an OpenCollection workspace\n",
-        "  request list <path>                 List HTTP requests\n",
-        "  request get <path> <selector>       Inspect an HTTP request\n",
-        "  request variables <path> <selector> Discover variables referenced by a request\n",
-        "  request run <path> <selector>       Execute an HTTP request\n",
-        "  request set <path> <selector>       Set and persist HTTP request fields\n",
-        "  request create|rename|delete|move|reorder   Edit request structure\n",
-        "  folder list <path>                  List folders\n",
-        "  folder create|rename|delete|move|reorder    Edit folder structure\n",
-        "  environment create <path>           Create a new environment\n",
-        "  environment list <path>             List environments\n",
-        "  environment set <path>              Set and persist an environment variable\n",
-        "  environment unset <path>            Remove an environment variable override\n",
-        "  environment delete <path>           Delete an environment\n",
-        "  environment rename <path>           Rename an environment\n",
-        "\n",
-        "Options:\n",
-        "      --environment <name>  Environment used to resolve or mutate variables\n",
-        "      --extends <name>       Parent environment for environment create\n",
-        "      --output <file>        Write the response body to a file\n",
-        "      --var <NAME=VALUE>     Override a variable for this request execution; may be repeated\n",
-        "      --strict-variables      Reject request variables without an available value\n",
-        "      --name <name>          Set a request, folder, collection, environment, or variable name\n",
-        "      --method <method>      Set an HTTP method\n",
-        "      --url <url>            Set a request URL\n",
-        "      --value <value>        Set an environment variable value\n",
-        "      --parent <selector>    Destination folder (omit for collection root)\n",
-        "      --index <index>        Zero-based insertion position (omit to append)\n",
-        "      --workspace <id>       Select a workspace from a multi-workspace import\n",
-        "      --allow-partial        Explicitly allow lossy import conversion\n",
-        "      --json                Emit versioned deterministic JSON\n",
-        "  -q, --quiet               Suppress successful command output\n",
-        "  -h, --help                Print help\n",
-        "  -V, --version             Print version\n",
-    )
+    HELP_TEXT
 }
 
 /// Returns the probe CLI version, sourced from the Cargo workspace version.
@@ -160,6 +131,51 @@ pub const fn help() -> &'static str {
 pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+
+const HELP_TEXT: &str = concat!(
+    "Probe - a fast, native, local-first API client\n",
+    "\n",
+    "Usage: probe [OPTIONS] <COMMAND>\n",
+    "\n",
+    "Commands:\n",
+    "  collection create <path>            Create an empty bundled collection\n",
+    "  collection import postman <source> <destination>  Import a Postman collection\n",
+    "  collection import yaak <source> <destination>     Import a Yaak workspace\n",
+    "  collection validate <path>          Validate an OpenCollection workspace\n",
+    "  request list <path>                 List HTTP requests\n",
+    "  request get <path> <selector>       Inspect an HTTP request\n",
+    "  request variables <path> <selector> Discover variables referenced by a request\n",
+    "  request run <path> <selector>       Execute an HTTP request\n",
+    "  request set <path> <selector>       Set and persist HTTP request fields\n",
+    "  request create|rename|delete|move|reorder   Edit request structure\n",
+    "  folder list <path>                  List folders\n",
+    "  folder create|rename|delete|move|reorder    Edit folder structure\n",
+    "  environment create <path>           Create a new environment\n",
+    "  environment list <path>             List environments\n",
+    "  environment set <path>              Set and persist an environment variable\n",
+    "  environment unset <path>            Remove an environment variable override\n",
+    "  environment delete <path>           Delete an environment\n",
+    "  environment rename <path>           Rename an environment\n",
+    "\n",
+    "Options:\n",
+    "      --environment <name>  Environment used to resolve or mutate variables\n",
+    "      --extends <name>       Parent environment for environment create\n",
+    "      --output <file>        Write the response body to a file\n",
+    "      --var <NAME=VALUE>     Override a variable for this request execution; may be repeated\n",
+    "      --strict-variables      Reject request variables without an available value\n",
+    "      --name <name>          Set a request, folder, collection, environment, or variable name\n",
+    "      --method <method>      Set an HTTP method\n",
+    "      --url <url>            Set a request URL\n",
+    "      --value <value>        Set an environment variable value\n",
+    "      --parent <selector>    Destination folder (omit for collection root)\n",
+    "      --index <index>        Zero-based insertion position (omit to append)\n",
+    "      --workspace <id>       Select a workspace from a multi-workspace import\n",
+    "      --allow-partial        Explicitly allow lossy import conversion\n",
+    "      --json                Emit versioned deterministic JSON\n",
+    "  -q, --quiet               Suppress successful command output\n",
+    "  -h, --help                Print help\n",
+    "  -V, --version             Print version\n",
+);
 
 const COLLECTION_HELP: &str = concat!(
     "Usage: probe collection <COMMAND>\n",
@@ -175,7 +191,7 @@ const COLLECTION_HELP: &str = concat!(
     "extension is added. validate accepts a bundled YAML file, stdin (-), or an unbundled directory.\n",
     "Postman import accepts an official Collection v2.0 or v2.1 JSON export. Yaak import\n",
     "accepts an official export JSON file or Directory Sync folder. Imports never\n",
-    "overwrites an existing destination. Multi-workspace exports require --workspace.\n",
+    "overwrite an existing destination. Multi-workspace exports require --workspace.\n",
 );
 
 const REQUEST_HELP: &str = concat!(
@@ -250,61 +266,102 @@ where
         .into_iter()
         .map(|argument| argument.as_ref().to_owned())
         .collect();
-    let json_count = remove_flags(&mut args, &["--json"]);
-    let json_output = json_count == 1;
-    let quiet_count = remove_flags(&mut args, &["-q", "--quiet"]);
-    let quiet = quiet_count == 1;
+    let mode = match parse_global_flags(&mut args) {
+        Ok(mode) => mode,
+        Err(failure) => return RunOutput::failure(failure.error, failure.mode),
+    };
+    if let Some(help_text) = help_request(&args) {
+        return RunOutput::success(help_text.to_owned());
+    }
+    if let Some(rendered) = version_response(&args, mode) {
+        return RunOutput::success(rendered);
+    }
+    match parse_command(args).and_then(|command| execute(command, stdin)) {
+        Ok(output) => RunOutput::success(output.render(mode)),
+        Err(error) => RunOutput::failure(error, mode),
+    }
+}
 
+fn parse_global_flags(args: &mut Vec<String>) -> Result<OutputMode, FlagFailure> {
+    let json_count = remove_flags(args, &["--json"]);
+    let quiet_count = remove_flags(args, &["-q", "--quiet"]);
+    validate_flag_counts(json_count, quiet_count)?;
+    Ok(output_mode(json_count, quiet_count))
+}
+
+fn validate_flag_counts(json_count: usize, quiet_count: usize) -> Result<(), FlagFailure> {
     if json_count > 1 {
-        return RunOutput::failure(
-            CliError::invalid_arguments("--json may only be specified once"),
-            true,
-        );
+        return Err(FlagFailure {
+            error: CliError::invalid_arguments("--json may only be specified once"),
+            mode: OutputMode::Json,
+        });
     }
     if quiet_count > 1 {
-        return RunOutput::failure(
-            CliError::invalid_arguments("--quiet may only be specified once"),
-            json_output,
-        );
+        let mode = if json_count == 1 {
+            OutputMode::Json
+        } else {
+            OutputMode::Human
+        };
+        return Err(FlagFailure {
+            error: CliError::invalid_arguments("--quiet may only be specified once"),
+            mode,
+        });
     }
-    if json_output && quiet {
-        return RunOutput::failure(
-            CliError::invalid_arguments("--json and --quiet cannot be used together"),
-            true,
-        );
+    if json_count == 1 && quiet_count == 1 {
+        return Err(FlagFailure {
+            error: CliError::invalid_arguments("--json and --quiet cannot be used together"),
+            mode: OutputMode::Json,
+        });
     }
+    Ok(())
+}
 
-    if args.is_empty() || args == ["-h"] || args == ["--help"] {
-        return RunOutput::success(help().to_owned());
+fn output_mode(json_count: usize, quiet_count: usize) -> OutputMode {
+    if quiet_count == 1 {
+        OutputMode::Quiet
+    } else if json_count == 1 {
+        OutputMode::Json
+    } else {
+        OutputMode::Human
     }
-    if args
+}
+
+fn help_request(args: &[String]) -> Option<&'static str> {
+    if args.is_empty() {
+        return Some(help());
+    }
+    if !args
         .iter()
         .any(|argument| matches!(argument.as_str(), "-h" | "--help"))
     {
-        let help = match args.first().map(String::as_str) {
-            Some("collection") => COLLECTION_HELP,
-            Some("request") => REQUEST_HELP,
-            Some("folder") => FOLDER_HELP,
-            Some("environment") => ENVIRONMENT_HELP,
-            _ => help(),
-        };
-        return RunOutput::success(help.to_owned());
+        return None;
     }
-    if args == ["-V"] || args == ["--version"] {
-        let output = CommandOutput {
-            human: format!("probe {}\n", version()),
-            json: json!({
-                "name": "probe",
-                "version": version()
-            }),
-        };
-        return RunOutput::success(output.render(json_output, quiet));
-    }
+    Some(help_group(args))
+}
 
-    match parse_command(args).and_then(|command| execute(command, stdin)) {
-        Ok(output) => RunOutput::success(output.render(json_output, quiet)),
-        Err(error) => RunOutput::failure(error, json_output),
+fn help_group(args: &[String]) -> &'static str {
+    match args.first().map(String::as_str) {
+        Some("collection") => COLLECTION_HELP,
+        Some("request") => REQUEST_HELP,
+        Some("folder") => FOLDER_HELP,
+        Some("environment") => ENVIRONMENT_HELP,
+        _ => help(),
     }
+}
+
+fn version_response(args: &[String], mode: OutputMode) -> Option<String> {
+    let flag = args.first().map(String::as_str);
+    if args.len() != 1 || !matches!(flag, Some("-V" | "--version")) {
+        return None;
+    }
+    let output = CommandOutput {
+        human: format!("probe {}\n", version()),
+        json: json!({
+            "name": "probe",
+            "version": version()
+        }),
+    };
+    Some(output.render(mode))
 }
 
 fn remove_flags(args: &mut Vec<String>, flags: &[&str]) -> usize {
@@ -318,23 +375,44 @@ fn remove_flags(args: &mut Vec<String>, flags: &[&str]) -> usize {
 
 fn execute(command: Command, stdin: &mut impl Read) -> Result<CommandOutput, CliError> {
     match command {
-        Command::CreateCollection { path, name } => collection::create(path, name),
-        Command::ImportYaak {
+        Command::Collection(command) => execute_collection(command, stdin),
+        Command::Request(command) => execute_request(command, stdin),
+        Command::Structure(command) => execute_structure(command, stdin),
+        Command::Environment(command) => execute_environment(command, stdin),
+    }
+}
+
+fn execute_collection(
+    command: CollectionCommand,
+    stdin: &mut impl Read,
+) -> Result<CommandOutput, CliError> {
+    match command {
+        CollectionCommand::Create { path, name } => collection::create(path, name.as_deref()),
+        CollectionCommand::ImportYaak {
             source,
             destination,
             workspace,
-            allow_partial,
-        } => collection::import_yaak(source, destination, workspace.as_deref(), allow_partial),
-        Command::ImportPostman {
+            mode,
+        } => collection::import_yaak(&source, destination, workspace.as_deref(), mode),
+        CollectionCommand::ImportPostman {
             source,
             destination,
-            allow_partial,
-        } => collection::import_postman(source, destination, allow_partial),
-        Command::Validate { input } => collection::validate(&input, stdin),
-        Command::ListRequests { input } => request::list(&input, stdin),
-        Command::ListFolders { input } => structure::list_folders(&input, stdin),
-        Command::ListEnvironments { input } => environment::list(&input, stdin),
-        Command::Get {
+            mode,
+        } => collection::import_postman(&source, destination, mode),
+        CollectionCommand::Validate { input } => collection::validate(&input, stdin),
+    }
+}
+
+fn execute_request(
+    command: RequestCommand,
+    stdin: &mut impl Read,
+) -> Result<CommandOutput, CliError> {
+    if matches!(command, RequestCommand::Run { .. }) {
+        return execute_run(command, stdin);
+    }
+    match command {
+        RequestCommand::List { input } => request::list(&input, stdin),
+        RequestCommand::Get {
             input,
             selector,
             environment,
@@ -346,57 +424,88 @@ fn execute(command: Command, stdin: &mut impl Read) -> Result<CommandOutput, Cli
             strict_variables,
             stdin,
         ),
-        Command::Variables {
+        RequestCommand::Variables {
             input,
             selector,
             environment,
         } => request::variables(&input, &selector, environment.as_deref(), stdin),
-        Command::Run {
+        RequestCommand::Set {
+            input,
+            selector,
+            update,
+        } => request::update(&input, &selector, &update, stdin),
+        RequestCommand::Run { .. } => Err(CliError::invalid_arguments(
+            "internal request dispatch mismatch",
+        )),
+    }
+}
+
+fn execute_run(command: RequestCommand, stdin: &mut impl Read) -> Result<CommandOutput, CliError> {
+    match command {
+        RequestCommand::Run {
             input,
             selector,
             environment,
             variables,
             output,
             strict_variables,
-        } => request::run(
-            &input,
-            &selector,
-            environment.as_deref(),
-            &variables,
-            output.as_ref(),
-            strict_variables,
-            stdin,
-        ),
-        Command::Set {
-            input,
-            selector,
-            update,
-        } => request::update(&input, &selector, &update, stdin),
-        Command::Structure {
+        } => {
+            let params = RunRequest {
+                input: &input,
+                selector: &selector,
+                environment: environment.as_deref(),
+                variables: &variables,
+                output: output.as_ref(),
+                strict_variables,
+            };
+            request::run(&params, stdin)
+        }
+        _ => Err(CliError::invalid_arguments(
+            "internal request dispatch mismatch",
+        )),
+    }
+}
+
+fn execute_structure(
+    command: StructureCommand,
+    stdin: &mut impl Read,
+) -> Result<CommandOutput, CliError> {
+    match command {
+        StructureCommand::Edit {
             input,
             operation_name,
             operation,
         } => structure::edit(&input, operation_name, &operation, stdin),
-        Command::EnvironmentSet {
+        StructureCommand::ListFolders { input } => structure::list_folders(&input, stdin),
+    }
+}
+
+fn execute_environment(
+    command: EnvironmentCommand,
+    stdin: &mut impl Read,
+) -> Result<CommandOutput, CliError> {
+    match command {
+        EnvironmentCommand::List { input } => environment::list(&input, stdin),
+        EnvironmentCommand::Create {
+            input,
+            name,
+            extends,
+        } => environment::create(&input, &name, extends, stdin),
+        EnvironmentCommand::Set {
             input,
             environment,
             name,
             value,
         } => environment::set_variable(&input, &environment, &name, value, stdin),
-        Command::EnvironmentUnset {
+        EnvironmentCommand::Unset {
             input,
             environment,
             name,
         } => environment::unset_variable(&input, &environment, &name, stdin),
-        Command::EnvironmentCreate {
-            input,
-            name,
-            extends,
-        } => environment::create(&input, &name, extends, stdin),
-        Command::EnvironmentDelete { input, environment } => {
+        EnvironmentCommand::Delete { input, environment } => {
             environment::delete(&input, &environment, stdin)
         }
-        Command::EnvironmentRename {
+        EnvironmentCommand::Rename {
             input,
             environment,
             name,
@@ -405,16 +514,14 @@ fn execute(command: Command, stdin: &mut impl Read) -> Result<CommandOutput, Cli
 }
 
 fn versioned_json(mut value: serde_json::Value) -> serde_json::Value {
-    value
-        .as_object_mut()
-        .expect("command JSON output must be an object")
-        .insert("schemaVersion".to_owned(), json!(JSON_SCHEMA_VERSION));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("schemaVersion".to_owned(), json!(JSON_SCHEMA_VERSION));
+    }
     value
 }
 
 fn pretty_json(value: &serde_json::Value) -> String {
-    let mut output =
-        serde_json::to_string_pretty(value).expect("JSON value serialization cannot fail");
+    let mut output = serde_json::to_string_pretty(value).unwrap_or_default();
     output.push('\n');
     output
 }
@@ -423,7 +530,11 @@ fn pretty_json(value: &serde_json::Value) -> String {
 mod tests {
     use std::io::Cursor;
 
-    use super::{INVALID_WORKSPACE_EXIT_CODE, run_with_stdin};
+    use super::{INVALID_WORKSPACE_EXIT_CODE, RunOutput, run_with_stdin, version};
+
+    fn run(args: &[&str]) -> RunOutput {
+        run_with_stdin(args.to_vec(), &mut Cursor::new(Vec::new()))
+    }
 
     #[test]
     fn validate_rejects_yaml_without_opencollection_headers() {
@@ -432,5 +543,95 @@ mod tests {
 
         assert_eq!(output.exit_code, INVALID_WORKSPACE_EXIT_CODE);
         assert!(output.stdout.contains("invalid_workspace"));
+    }
+
+    #[test]
+    fn help_returns_top_level_and_group_text() {
+        let cases: &[(&[&str], &str)] = &[
+            (&[], "Probe - a fast, native"),
+            (&["--help"], "Usage: probe [OPTIONS]"),
+            (&["-h"], "Usage: probe [OPTIONS]"),
+            (&["collection", "--help"], "Usage: probe collection"),
+            (&["request", "--help"], "Usage: probe request"),
+            (&["folder", "--help"], "Usage: probe folder"),
+            (&["environment", "--help"], "Usage: probe environment"),
+            (&["unknown", "--help"], "Usage: probe [OPTIONS]"),
+            (
+                &["collection", "create", "--help"],
+                "Usage: probe collection",
+            ),
+        ];
+        for (args, expected) in cases {
+            let output = run(args);
+            assert_eq!(output.exit_code, 0, "{args:?}");
+            assert!(
+                output.stdout.contains(expected),
+                "{args:?}: {}",
+                output.stdout
+            );
+            assert!(output.stderr.is_empty(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn version_modes_render_human_json_and_quiet() {
+        for flag in ["--version", "-V"] {
+            let human = run(&[flag]);
+            assert_eq!(human.exit_code, 0);
+            assert_eq!(human.stdout, format!("probe {}\n", version()));
+            let json = run(&[flag, "--json"]);
+            assert_eq!(json.exit_code, 0);
+            let value: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+            assert_eq!(value.get("schemaVersion"), Some(&serde_json::json!(1)));
+            assert_eq!(value.get("name"), Some(&serde_json::json!("probe")));
+            assert_eq!(value.get("version"), Some(&serde_json::json!(version())));
+            let quiet = run(&[flag, "--quiet"]);
+            assert_eq!(quiet.exit_code, 0);
+            assert!(quiet.stdout.is_empty());
+        }
+        let wrapper = super::run(["--version"]);
+        assert_eq!(wrapper.exit_code, 0);
+    }
+
+    #[test]
+    fn global_flag_errors_use_expected_output_mode() {
+        let json_duplicate = run(&["--json", "--json", "--help"]);
+        assert_eq!(json_duplicate.exit_code, 2);
+        assert!(
+            json_duplicate
+                .stdout
+                .contains("--json may only be specified once"),
+            "{}",
+            json_duplicate.stdout
+        );
+        assert!(json_duplicate.stderr.is_empty());
+        let quiet_duplicate = run(&["--quiet", "-q", "--help"]);
+        assert_eq!(quiet_duplicate.exit_code, 2);
+        assert!(quiet_duplicate.stdout.is_empty());
+        assert!(
+            quiet_duplicate
+                .stderr
+                .contains("--quiet may only be specified once"),
+            "{}",
+            quiet_duplicate.stderr
+        );
+        let quiet_duplicate_json = run(&["--json", "--quiet", "-q", "--help"]);
+        assert_eq!(quiet_duplicate_json.exit_code, 2);
+        assert!(
+            quiet_duplicate_json
+                .stdout
+                .contains("--quiet may only be specified once"),
+            "{}",
+            quiet_duplicate_json.stdout
+        );
+        let conflict = run(&["--json", "--quiet", "collection", "validate", "-"]);
+        assert_eq!(conflict.exit_code, 2);
+        assert!(
+            conflict
+                .stdout
+                .contains("--json and --quiet cannot be used together"),
+            "{}",
+            conflict.stdout
+        );
     }
 }

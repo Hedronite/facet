@@ -6,10 +6,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
+autotests = false
 
 [[bin]]
 name = "probe"
 path = "src/main.rs"
+test = false
+
+[[test]]
+name = "cli"
+path = "tests/cli_commands.rs"
 
 [[bench]]
 name = "performance"

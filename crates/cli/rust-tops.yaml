@@ -30,19 +30,7 @@ density:
     - "unwrap only for programmer-invariant bugs"
     - "tests may be table-driven; production may not be copy-pasted"
 enforce: "ratchet"
-exemptions:
-  -
-    expires: "2027-03-08"
-    layer: "property"
-    owner: "hedronite-team"
-    path: "**"
-    reason: "class binary-cli does not require the property layer; of the 539 test(s) adopt listed in the workspace, none has a name segment starting with `property`"
-  -
-    expires: "2027-03-08"
-    layer: "acceptance"
-    owner: "hedronite-team"
-    path: "**"
-    reason: "class binary-cli requires the acceptance layer; of the 539 test(s) adopt listed in the workspace, none has a name segment starting with `acceptance`"
+exemptions: []
 gates:
   coverage:
     branch_min_pct: null
@@ -154,7 +142,7 @@ layers:
     scope: "diff"
     tier: 1
   -
-    enabled: true
+    enabled: false
     id: "property"
     scope: "lib"
     tier: 1

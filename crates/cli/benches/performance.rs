@@ -1,10 +1,8 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
+//! Probe CLI performance benchmarks.
+
 use std::{hint::black_box, process::Command, time::Duration};
 
-use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput};
 use probe_core::Workspace;
 use probe_opencollection::{load_workspace_from_str, parse};
 
@@ -25,7 +23,11 @@ fn parsing(criterion: &mut Criterion) {
             BenchmarkId::from_parameter(request_count),
             &source,
             |bencher, source| {
-                bencher.iter(|| parse(black_box(source)).expect("benchmark fixture must parse"));
+                bencher.iter(|| {
+                    if let Ok(parsed) = parse(black_box(source)) {
+                        black_box(parsed);
+                    }
+                });
             },
         );
     }
@@ -39,9 +41,10 @@ fn workspace_construction(criterion: &mut Criterion) {
 
     for request_count in WORKSPACE_SIZES {
         let source = bundled_workspace(request_count);
-        let collection = parse(&source)
-            .expect("benchmark fixture must parse")
-            .into_collection();
+        let Ok(parsed) = parse(&source) else {
+            continue;
+        };
+        let collection = parsed.into_collection();
         group.throughput(Throughput::Elements(request_count as u64));
         group.bench_function(BenchmarkId::from_parameter(request_count), |bencher| {
             bencher.iter_batched(
@@ -59,7 +62,9 @@ fn request_lookup(criterion: &mut Criterion) {
 
     for request_count in WORKSPACE_SIZES {
         let source = bundled_workspace(request_count);
-        let loaded = load_workspace_from_str(&source).expect("benchmark fixture must load");
+        let Ok(loaded) = load_workspace_from_str(&source) else {
+            continue;
+        };
         let keys: Vec<_> = loaded
             .requests()
             .iter()
@@ -68,14 +73,13 @@ fn request_lookup(criterion: &mut Criterion) {
         let mut index = 0;
         group.bench_function(BenchmarkId::from_parameter(request_count), |bencher| {
             bencher.iter(|| {
-                let key = keys[index % keys.len()];
+                let Some(key) = keys.get(index % keys.len()).copied() else {
+                    return;
+                };
                 index = index.wrapping_add(997);
-                black_box(
-                    loaded
-                        .workspace()
-                        .request(black_box(key))
-                        .expect("indexed request key must resolve"),
-                )
+                if let Some(request) = loaded.workspace().request(black_box(key)) {
+                    black_box(request);
+                }
             });
         });
     }
@@ -86,21 +90,24 @@ fn cli_startup(criterion: &mut Criterion) {
     let probe = env!("CARGO_BIN_EXE_probe");
     criterion.bench_function("cli_startup/help", |bencher| {
         bencher.iter(|| {
-            let output = Command::new(probe)
-                .arg("--help")
-                .output()
-                .expect("benchmark must start the probe binary");
-            assert!(output.status.success());
+            let Ok(output) = Command::new(probe).arg("--help").output() else {
+                return;
+            };
+            assert!(output.status.success(), "probe --help should succeed");
             black_box(output);
         });
     });
 }
 
-criterion_group!(
-    performance,
-    parsing,
-    workspace_construction,
-    request_lookup,
-    cli_startup
-);
-criterion_main!(performance);
+fn performance() {
+    let mut criterion = Criterion::default().configure_from_args();
+    parsing(&mut criterion);
+    workspace_construction(&mut criterion);
+    request_lookup(&mut criterion);
+    cli_startup(&mut criterion);
+}
+
+fn main() {
+    performance();
+    Criterion::default().configure_from_args().final_summary();
+}

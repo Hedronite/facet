@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "request assembly invariants are guaranteed by the resolved workspace"
-)]
 use std::{borrow::Cow, io::Read, path::PathBuf};
 
 use probe_core::{
@@ -9,12 +5,29 @@ use probe_core::{
     resolve_environment_with_overrides, resolve_request, resolve_request_strict, transport_lock,
 };
 use probe_http::{ExecutionOptions, HttpEngine, HttpResponse};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{
-    CliError, CommandOutput, WorkspaceInput, load,
+    CliError, CommandOutput, WorkspaceInput,
+    command::VariableMode,
+    load,
     presentation::{request_human, request_json, response_human, response_json},
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransportMode {
+    Open,
+    Locked,
+}
+
+pub(crate) struct RunRequest<'a> {
+    pub(crate) input: &'a WorkspaceInput,
+    pub(crate) selector: &'a str,
+    pub(crate) environment: Option<&'a str>,
+    pub(crate) variables: &'a [(String, String)],
+    pub(crate) output: Option<&'a PathBuf>,
+    pub(crate) strict_variables: VariableMode,
+}
 
 pub(crate) fn list(
     input: &WorkspaceInput,
@@ -24,10 +37,9 @@ pub(crate) fn list(
     let mut lines = vec!["SELECTOR\tMETHOD\tNAME\tURL".to_owned()];
     let mut requests = Vec::with_capacity(loaded.requests().len());
     for located in loaded.requests() {
-        let request = loaded
-            .workspace()
-            .request(located.key())
-            .expect("repository request key must resolve");
+        let Some(request) = loaded.workspace().request(located.key()) else {
+            return Err(CliError::request_not_found(located.selector()));
+        };
         let name = request.metadata.name.as_deref().unwrap_or("");
         let method = request.method.as_deref().unwrap_or("");
         let url = request.url.as_deref().unwrap_or("");
@@ -49,7 +61,7 @@ pub(crate) fn get(
     input: &WorkspaceInput,
     selector: &str,
     environment: Option<&str>,
-    strict_variables: bool,
+    strict_variables: VariableMode,
     stdin: &mut impl Read,
 ) -> Result<CommandOutput, CliError> {
     let loaded = load(input, stdin)?;
@@ -73,9 +85,9 @@ pub(crate) fn variables(
     let workspace = loaded.workspace();
     let request = workspace
         .request(key)
-        .expect("repository request key must resolve");
+        .ok_or_else(|| CliError::request_not_found(selector))?;
     let variables = discover_request_variables(request, workspace.environments(), environment)
-        .map_err(CliError::configuration)?;
+        .map_err(|error| CliError::configuration(&error))?;
     Ok(variable_output(&variables))
 }
 
@@ -115,46 +127,48 @@ fn variable_output(variables: &[RequestVariableInfo]) -> CommandOutput {
     }
 }
 
-fn variable_usage_human(usage: &VariableUsage) -> String {
+fn unnamed_usage(usage: &VariableUsage) -> Option<(&'static str, &'static str)> {
     match usage {
-        VariableUsage::Method => "method".to_owned(),
-        VariableUsage::Url => "url".to_owned(),
-        VariableUsage::Header { name } => format!("header: {name}"),
-        VariableUsage::QueryParameter { name } => format!("query parameter: {name}"),
-        VariableUsage::PathParameter { name } => format!("path parameter: {name}"),
-        VariableUsage::Body => "body".to_owned(),
-        VariableUsage::FormUrlEncoded { name } => format!("form field: {name}"),
-        VariableUsage::Multipart { name } => format!("multipart: {name}"),
-        VariableUsage::File => "file".to_owned(),
-        VariableUsage::Authentication { name } => format!("authentication: {name}"),
-        _ => "unknown".to_owned(),
+        VariableUsage::Method => Some(("method", "method")),
+        VariableUsage::Url => Some(("url", "url")),
+        VariableUsage::Body => Some(("body", "body")),
+        VariableUsage::File => Some(("file", "file")),
+        _ => None,
     }
 }
 
-fn variable_usage_json(usage: &VariableUsage) -> serde_json::Value {
+fn named_usage(usage: &VariableUsage) -> Option<(&'static str, &'static str, &str)> {
     match usage {
-        VariableUsage::Method => json!({ "location": "method" }),
-        VariableUsage::Url => json!({ "location": "url" }),
-        VariableUsage::Header { name } => json!({ "location": "header", "name": name }),
+        VariableUsage::Header { name } => Some(("header", "header", name)),
         VariableUsage::QueryParameter { name } => {
-            json!({ "location": "query_parameter", "name": name })
+            Some(("query parameter", "query_parameter", name))
         }
-        VariableUsage::PathParameter { name } => {
-            json!({ "location": "path_parameter", "name": name })
-        }
-        VariableUsage::Body => json!({ "location": "body" }),
-        VariableUsage::FormUrlEncoded { name } => {
-            json!({ "location": "form_urlencoded", "name": name })
-        }
-        VariableUsage::Multipart { name } => {
-            json!({ "location": "multipart", "name": name })
-        }
-        VariableUsage::File => json!({ "location": "file" }),
-        VariableUsage::Authentication { name } => {
-            json!({ "location": "authentication", "name": name })
-        }
-        _ => json!({ "location": "unknown" }),
+        VariableUsage::PathParameter { name } => Some(("path parameter", "path_parameter", name)),
+        VariableUsage::FormUrlEncoded { name } => Some(("form field", "form_urlencoded", name)),
+        VariableUsage::Multipart { name } => Some(("multipart", "multipart", name)),
+        VariableUsage::Authentication { name } => Some(("authentication", "authentication", name)),
+        _ => None,
     }
+}
+
+fn variable_usage_human(usage: &VariableUsage) -> String {
+    if let Some((human, _)) = unnamed_usage(usage) {
+        return human.to_owned();
+    }
+    if let Some((human, _, name)) = named_usage(usage) {
+        return format!("{human}: {name}");
+    }
+    "unknown".to_owned()
+}
+
+fn variable_usage_json(usage: &VariableUsage) -> Value {
+    if let Some((_, location)) = unnamed_usage(usage) {
+        return json!({ "location": location });
+    }
+    if let Some((_, location, name)) = named_usage(usage) {
+        return json!({ "location": location, "name": name });
+    }
+    json!({ "location": "unknown" })
 }
 
 pub(crate) fn update(
@@ -166,14 +180,14 @@ pub(crate) fn update(
     let mut loaded = load(input, stdin)?;
     loaded
         .update_request(selector, update)
-        .map_err(CliError::persistence)?;
+        .map_err(|error| CliError::persistence(&error))?;
     let key = loaded
         .request_key(selector)
-        .expect("successfully updated selector must resolve");
+        .ok_or_else(|| CliError::request_not_found(selector))?;
     let request = loaded
         .workspace()
         .request(key)
-        .expect("repository request key must resolve");
+        .ok_or_else(|| CliError::request_not_found(selector))?;
     Ok(CommandOutput {
         human: format!(
             "Updated request\n{}",
@@ -183,69 +197,74 @@ pub(crate) fn update(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the command runner takes one argument per resolved input layer"
-)]
-pub(crate) fn run(
-    input: &WorkspaceInput,
-    selector: &str,
-    environment: Option<&str>,
-    variables: &[(String, String)],
-    output: Option<&PathBuf>,
-    strict_variables: bool,
-    stdin: &mut impl Read,
+pub(crate) fn run<R: Read>(
+    params: &RunRequest<'_>,
+    stdin: &mut R,
 ) -> Result<CommandOutput, CliError> {
-    let loaded = load(input, stdin)?;
-    let template = unresolved_request(&loaded, selector)?;
+    let loaded = load(params.input, stdin)?;
+    let template = unresolved_request(&loaded, params.selector)?;
     let lock_transport = transport_lock(
         template,
         loaded.workspace().environments(),
-        environment,
-        |name| variables.iter().any(|(var, _)| var == name),
+        params.environment,
+        |name| params.variables.iter().any(|(var, _)| var == name),
     )
     .is_locked();
-    let request = selected_request(&loaded, selector, environment, variables, strict_variables)?;
+    let request = selected_request(
+        &loaded,
+        params.selector,
+        params.environment,
+        params.variables,
+        params.strict_variables,
+    )?;
     let options = ExecutionOptions {
-        base_directory: input.base_directory(),
+        base_directory: params.input.base_directory(),
         ..ExecutionOptions::default()
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|error| CliError::runtime(&error))?;
-    let response = runtime.block_on(async {
-        let engine = HttpEngine::new().map_err(CliError::http)?;
-        if lock_transport {
-            if let Some(output) = output {
-                engine
-                    .execute_cancellable_to_file_locked(
-                        &request,
-                        &options,
-                        output,
-                        tokio::signal::ctrl_c(),
-                    )
-                    .await
-                    .map_err(CliError::http)
-            } else {
-                engine
-                    .execute_cancellable_locked(&request, &options, tokio::signal::ctrl_c())
-                    .await
-                    .map_err(CliError::http)
-            }
-        } else if let Some(output) = output {
-            engine
-                .execute_cancellable_to_file(&request, &options, output, tokio::signal::ctrl_c())
-                .await
-                .map_err(CliError::http)
-        } else {
-            engine
-                .execute_cancellable(&request, &options, tokio::signal::ctrl_c())
-                .await
-                .map_err(CliError::http)
-        }
-    })?;
-    Ok(response_output(&request, &response, output))
+    let transport = if lock_transport {
+        TransportMode::Locked
+    } else {
+        TransportMode::Open
+    };
+    let response = runtime.block_on(execute_request(
+        &request,
+        &options,
+        transport,
+        params.output,
+    ))?;
+    Ok(response_output(&request, &response, params.output))
+}
+
+async fn execute_request(
+    request: &HttpRequest,
+    options: &ExecutionOptions,
+    transport: TransportMode,
+    output: Option<&PathBuf>,
+) -> Result<HttpResponse, CliError> {
+    let engine = HttpEngine::new().map_err(|error| CliError::http(&error))?;
+    let signal = tokio::signal::ctrl_c();
+    match (transport, output) {
+        (TransportMode::Locked, Some(output)) => engine
+            .execute_cancellable_to_file_locked(request, options, output, signal)
+            .await
+            .map_err(|error| CliError::http(&error)),
+        (TransportMode::Locked, None) => engine
+            .execute_cancellable_locked(request, options, signal)
+            .await
+            .map_err(|error| CliError::http(&error)),
+        (TransportMode::Open, Some(output)) => engine
+            .execute_cancellable_to_file(request, options, output, signal)
+            .await
+            .map_err(|error| CliError::http(&error)),
+        (TransportMode::Open, None) => engine
+            .execute_cancellable(request, options, signal)
+            .await
+            .map_err(|error| CliError::http(&error)),
+    }
 }
 
 fn unresolved_request<'a>(
@@ -255,10 +274,10 @@ fn unresolved_request<'a>(
     let key = loaded
         .request_key(selector)
         .ok_or_else(|| CliError::request_not_found(selector))?;
-    Ok(loaded
+    loaded
         .workspace()
         .request(key)
-        .expect("repository request key must resolve"))
+        .ok_or_else(|| CliError::request_not_found(selector))
 }
 
 fn selected_request<'a>(
@@ -266,33 +285,32 @@ fn selected_request<'a>(
     selector: &str,
     environment: Option<&str>,
     variables: &[(String, String)],
-    strict_variables: bool,
+    strict_variables: VariableMode,
 ) -> Result<Cow<'a, HttpRequest>, CliError> {
     let key = loaded
         .request_key(selector)
         .ok_or_else(|| CliError::request_not_found(selector))?;
-    if environment.is_some() || !variables.is_empty() || strict_variables {
+    if environment.is_some() || !variables.is_empty() || strict_variables == VariableMode::Strict {
         let workspace = loaded.workspace();
         let environment =
             resolve_environment_with_overrides(workspace.environments(), environment, variables)
-                .map_err(CliError::configuration)?;
+                .map_err(|error| CliError::configuration(&error))?;
         let request = workspace
             .request(key)
-            .expect("repository request key must resolve");
-        if strict_variables {
+            .ok_or_else(|| CliError::request_not_found(selector))?;
+        if strict_variables == VariableMode::Strict {
             resolve_request_strict(request, &environment)
         } else {
             resolve_request(request, &environment)
         }
         .map(Cow::Owned)
-        .map_err(CliError::configuration)
+        .map_err(|error| CliError::configuration(&error))
     } else {
-        Ok(Cow::Borrowed(
-            loaded
-                .workspace()
-                .request(key)
-                .expect("repository request key must resolve"),
-        ))
+        let request = loaded
+            .workspace()
+            .request(key)
+            .ok_or_else(|| CliError::request_not_found(selector))?;
+        Ok(Cow::Borrowed(request))
     }
 }
 

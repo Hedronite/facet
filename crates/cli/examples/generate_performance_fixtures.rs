@@ -1,4 +1,10 @@
-use std::{env, fs, io, path::PathBuf};
+//! Generate deterministic performance fixture YAML files.
+
+use std::{
+    env, fs,
+    io::{self, Write},
+    path::PathBuf,
+};
 
 #[path = "../benches/support/fixtures.rs"]
 mod fixtures;
@@ -13,7 +19,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for request_count in fixtures::WORKSPACE_SIZES {
         let path = output_directory.join(format!("workspace-{request_count}.yml"));
         fs::write(&path, fixtures::bundled_workspace(request_count))?;
-        println!("{}", path.display());
+        writeln!(io::stdout().lock(), "{}", path.display())?;
     }
 
     Ok(())
