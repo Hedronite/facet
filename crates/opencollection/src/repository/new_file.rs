@@ -133,19 +133,9 @@ mod tests {
             NEXT_TEST_ID.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&root).unwrap();
-        let destination = root.join("target.yml");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::metadata(&root).unwrap().permissions();
-            permissions.set_mode(0o555);
-            fs::set_permissions(&root, permissions).unwrap();
-            let result = write_new_file(&destination, b"x");
-            let mut restore = fs::metadata(&root).unwrap().permissions();
-            restore.set_mode(0o755);
-            fs::set_permissions(&root, restore).unwrap();
-            assert!(matches!(result, Err(NewFileError::Io(_))));
-        }
+        let destination = root.join(format!("{}.yml", "a".repeat(300)));
+        let result = write_new_file(&destination, b"x");
+        assert!(matches!(result, Err(NewFileError::Io(_))));
         fs::remove_dir_all(root).unwrap();
     }
 
