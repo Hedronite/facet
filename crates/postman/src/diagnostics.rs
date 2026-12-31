@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "serializing a serde_json::Value cannot fail"
-)]
 use std::collections::BTreeMap;
 
 use probe_core::ImportDiagnostic;
@@ -10,6 +6,10 @@ pub(super) use probe_core::{
     warning_import_diagnostic as warning,
 };
 use serde_json::Value;
+
+pub(super) fn json_text(value: &Value) -> String {
+    serde_json::to_string(value).unwrap_or_default()
+}
 
 pub(super) fn convert_string(
     value: &str,
@@ -64,26 +64,27 @@ pub(super) fn nonempty_description(
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the diagnostic row spans the request, response, and probe fields"
-)]
+#[derive(Clone, Copy)]
+pub(super) struct DiagnosticSubject<'a> {
+    pub(super) code: &'static str,
+    pub(super) resource_type: &'a str,
+    pub(super) resource_id: Option<&'a str>,
+    pub(super) field: &'a str,
+    pub(super) message: &'a str,
+}
+
 pub(super) fn meaningful_value(
-    code: &'static str,
-    resource_type: &str,
-    resource_id: Option<&str>,
-    field: &str,
+    subject: DiagnosticSubject<'_>,
     value: &Value,
-    message: &str,
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) {
     if meaningful(value) {
         diagnostics.push(lossy(
-            code,
-            resource_type,
-            resource_id,
-            Some(field),
-            message,
+            subject.code,
+            subject.resource_type,
+            subject.resource_id,
+            Some(subject.field),
+            subject.message,
         ));
     }
 }
@@ -111,11 +112,18 @@ pub(super) fn extra_fields(
 pub(super) fn meaningful(value: &Value) -> bool {
     match value {
         Value::Null => false,
-        Value::String(value) => !value.trim().is_empty(),
-        Value::Array(value) => !value.is_empty(),
-        Value::Object(value) => !value.is_empty(),
-        Value::Bool(value) => *value,
+        Value::Bool(flag) => *flag,
         Value::Number(_) => true,
+        Value::String(text) => !text.trim().is_empty(),
+        _ => meaningful_container(value),
+    }
+}
+
+fn meaningful_container(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(map) => !map.is_empty(),
+        _ => true,
     }
 }
 
@@ -155,8 +163,16 @@ pub(super) fn value_string(value: &Value) -> String {
         Value::String(value) => value.clone(),
         Value::Bool(value) => value.to_string(),
         Value::Number(value) => value.to_string(),
-        Value::Array(_) | Value::Object(_) => {
-            serde_json::to_string(value).expect("JSON values must serialize")
-        }
+        Value::Array(_) | Value::Object(_) => json_text(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meaningful_container_fallback_is_true() {
+        assert!(meaningful_container(&Value::Null));
     }
 }

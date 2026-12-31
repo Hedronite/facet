@@ -210,9 +210,7 @@ impl CliError {
                 unsupported_import("Postman collection", diagnostics)
             }
             PostmanImportError::Invalid(message) => invalid_import(message),
-            PostmanImportError::Io { path, source } => {
-                invalid_import(format!("cannot read {}: {source}", path.display()))
-            }
+            other => invalid_import(other.to_string()),
         }
     }
 }

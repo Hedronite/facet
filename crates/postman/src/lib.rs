@@ -28,7 +28,27 @@ pub use errors::PostmanImportError;
 /// Environment used to retain Postman collection-scoped variables.
 pub const COLLECTION_VARIABLES_ENVIRONMENT: &str = "Postman Collection Variables";
 
+/// Conversion policy for lossy Postman data.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportMode {
+    /// Reject conversion when any lossy diagnostic is emitted.
+    Strict,
+    /// Allow lossy conversion and return the emitted diagnostics.
+    AllowPartial,
+}
+
+impl ImportMode {
+    pub(crate) const fn allows_partial(self) -> bool {
+        match self {
+            Self::Strict => false,
+            Self::AllowPartial => true,
+        }
+    }
+}
+
 /// Supported Postman collection JSON format.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PostmanSourceFormat {
     /// Postman Collection Format v2.0.0.
@@ -85,13 +105,14 @@ impl PostmanImportPreview {
     ///
     /// # Errors
     ///
-    /// Returns [`PostmanImportError::Unsupported`] when strict conversion would be lossy, or
-    /// [`PostmanImportError::Invalid`] when a supported Postman structure is malformed.
+    /// Returns [`PostmanImportError::Unsupported`] when [`ImportMode::Strict`]
+    /// conversion would be lossy, or [`PostmanImportError::Invalid`] when a
+    /// supported Postman structure is malformed.
     pub fn convert(
         &self,
-        allow_partial: bool,
+        mode: ImportMode,
     ) -> Result<ImportedPostmanCollection, PostmanImportError> {
-        convert_preview(self, allow_partial)
+        convert_preview(self, mode)
     }
 }
 
@@ -120,6 +141,19 @@ pub fn inspect_postman_source(
     path: impl AsRef<Path>,
 ) -> Result<PostmanImportPreview, PostmanImportError> {
     let path = path.as_ref();
+    let value = read_postman_json(path)?;
+    let format = detect_format(postman_schema(&value)?)?;
+    let document = parse_document(value)?;
+    validate_collection_name(&document)?;
+    let diagnostics = collection_diagnostics(&document);
+    Ok(PostmanImportPreview {
+        format,
+        document,
+        diagnostics,
+    })
+}
+
+fn read_postman_json(path: &Path) -> Result<Value, PostmanImportError> {
     if path.is_dir() {
         return Err(PostmanImportError::Invalid(
             "Postman import requires a Collection v2 or v2.1 JSON file".to_owned(),
@@ -129,42 +163,46 @@ pub fn inspect_postman_source(
         path: path.to_owned(),
         source,
     })?;
-    let value: Value = serde_json::from_str(&source).map_err(|error| {
+    serde_json::from_str(&source).map_err(|error| {
         PostmanImportError::Invalid(format!("invalid Postman collection JSON: {error}"))
-    })?;
-    let schema = value
+    })
+}
+
+fn postman_schema(value: &Value) -> Result<&str, PostmanImportError> {
+    value
         .pointer("/info/schema")
         .and_then(Value::as_str)
         .ok_or_else(|| {
             PostmanImportError::Invalid("Postman collection info.schema is required".to_owned())
-        })?;
-    let format = detect_format(schema)?;
-    let document: PostmanDocument = serde_json::from_value(value).map_err(|error| {
+        })
+}
+
+fn parse_document(value: Value) -> Result<PostmanDocument, PostmanImportError> {
+    serde_json::from_value(value).map_err(|error| {
         PostmanImportError::Invalid(format!("invalid Postman collection: {error}"))
-    })?;
+    })
+}
+
+fn validate_collection_name(document: &PostmanDocument) -> Result<(), PostmanImportError> {
     if document.info.name.trim().is_empty() {
         return Err(PostmanImportError::Invalid(
             "Postman collection name cannot be empty".to_owned(),
         ));
     }
+    Ok(())
+}
+
+fn collection_diagnostics(document: &PostmanDocument) -> Vec<ImportDiagnostic> {
     let mut diagnostics = Vec::new();
-    diagnose_extra_fields(
-        "collection",
-        document.info.postman_id.as_deref(),
-        &document.extra,
-        &mut diagnostics,
-    );
+    let id = document.info.postman_id.as_deref();
+    diagnose_extra_fields("collection", id, &document.extra, &mut diagnostics);
     diagnose_extra_fields(
         "collection_info",
-        document.info.postman_id.as_deref(),
+        id,
         &document.info.extra,
         &mut diagnostics,
     );
-    Ok(PostmanImportPreview {
-        format,
-        document,
-        diagnostics,
-    })
+    diagnostics
 }
 
 fn detect_format(schema: &str) -> Result<PostmanSourceFormat, PostmanImportError> {

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use probe_core::{Authentication, AuthenticationKind, AuthenticationValue, ImportDiagnostic};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::convert_string;
 use crate::{
@@ -9,12 +9,46 @@ use crate::{
     diagnostics::{lossy, meaningful, value_string, warning},
 };
 
+const BUILTIN_AUTHENTICATION_KINDS: &[(&str, AuthenticationKind)] = &[
+    ("apikey", AuthenticationKind::ApiKey),
+    ("awsv4", AuthenticationKind::AwsV4),
+    ("basic", AuthenticationKind::Basic),
+    ("bearer", AuthenticationKind::Bearer),
+    ("digest", AuthenticationKind::Digest),
+    ("ntlm", AuthenticationKind::Ntlm),
+    ("oauth1", AuthenticationKind::OAuth1),
+    ("oauth2", AuthenticationKind::OAuth2),
+];
+
 pub(super) fn convert_authentication(
     auth: Option<&Value>,
     format: PostmanSourceFormat,
     resource_id: &str,
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) -> Result<Option<Authentication>, PostmanImportError> {
+    let Some(object) = authentication_object(auth, resource_id)? else {
+        return Ok(None);
+    };
+    let auth_type = authentication_type(object, resource_id)?;
+    if auth_type == "noauth" {
+        return Ok(None);
+    }
+    diagnose_inactive_auth(object, auth_type, resource_id, diagnostics);
+    let kind = authentication_kind(auth_type);
+    diagnose_execution_support(&kind, resource_id, diagnostics);
+    let properties = convert_properties(
+        format,
+        object.get(auth_type).unwrap_or(&Value::Null),
+        resource_id,
+        diagnostics,
+    )?;
+    Ok(Some(Authentication { kind, properties }))
+}
+
+fn authentication_object<'a>(
+    auth: Option<&'a Value>,
+    resource_id: &str,
+) -> Result<Option<&'a Map<String, Value>>, PostmanImportError> {
     let Some(auth) = auth.filter(|auth| !auth.is_null()) else {
         return Ok(None);
     };
@@ -23,14 +57,26 @@ pub(super) fn convert_authentication(
             "Postman authentication for request '{resource_id}' must be an object"
         ))
     })?;
-    let auth_type = object.get("type").and_then(Value::as_str).ok_or_else(|| {
+    Ok(Some(object))
+}
+
+fn authentication_type<'a>(
+    object: &'a Map<String, Value>,
+    resource_id: &str,
+) -> Result<&'a str, PostmanImportError> {
+    object.get("type").and_then(Value::as_str).ok_or_else(|| {
         PostmanImportError::Invalid(format!(
             "Postman authentication for request '{resource_id}' is missing type"
         ))
-    })?;
-    if auth_type == "noauth" {
-        return Ok(None);
-    }
+    })
+}
+
+fn diagnose_inactive_auth(
+    object: &Map<String, Value>,
+    auth_type: &str,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) {
     for (field, value) in object {
         if field != "type" && field != auth_type && meaningful(value) {
             diagnostics.push(lossy(
@@ -42,7 +88,20 @@ pub(super) fn convert_authentication(
             ));
         }
     }
-    let kind = authentication_kind(auth_type);
+}
+
+fn authentication_kind(auth_type: &str) -> AuthenticationKind {
+    BUILTIN_AUTHENTICATION_KINDS
+        .iter()
+        .find_map(|(name, kind)| (*name == auth_type).then(|| kind.clone()))
+        .unwrap_or_else(|| AuthenticationKind::Other(auth_type.to_owned()))
+}
+
+fn diagnose_execution_support(
+    kind: &AuthenticationKind,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) {
     if !matches!(kind, AuthenticationKind::Basic | AuthenticationKind::Bearer) {
         diagnostics.push(warning(
             "execution_unsupported",
@@ -55,27 +114,6 @@ pub(super) fn convert_authentication(
             ),
         ));
     }
-    let properties = convert_properties(
-        format,
-        object.get(auth_type).unwrap_or(&Value::Null),
-        resource_id,
-        diagnostics,
-    )?;
-    Ok(Some(Authentication { kind, properties }))
-}
-
-fn authentication_kind(auth_type: &str) -> AuthenticationKind {
-    match auth_type {
-        "apikey" => AuthenticationKind::ApiKey,
-        "awsv4" => AuthenticationKind::AwsV4,
-        "basic" => AuthenticationKind::Basic,
-        "bearer" => AuthenticationKind::Bearer,
-        "digest" => AuthenticationKind::Digest,
-        "ntlm" => AuthenticationKind::Ntlm,
-        "oauth1" => AuthenticationKind::OAuth1,
-        "oauth2" => AuthenticationKind::OAuth2,
-        other => AuthenticationKind::Other(other.to_owned()),
-    }
 }
 
 fn convert_properties(
@@ -84,28 +122,46 @@ fn convert_properties(
     resource_id: &str,
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) -> Result<BTreeMap<String, AuthenticationValue>, PostmanImportError> {
-    let properties = match (format, value) {
-        (_, Value::Null) => BTreeMap::new(),
-        (PostmanSourceFormat::CollectionV2, Value::Object(properties)) => properties
+    match format {
+        PostmanSourceFormat::CollectionV2 => convert_v2_properties(value, resource_id, diagnostics),
+        PostmanSourceFormat::CollectionV2_1 => {
+            convert_v21_properties(value, resource_id, diagnostics)
+        }
+    }
+}
+
+fn convert_v2_properties(
+    value: &Value,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> Result<BTreeMap<String, AuthenticationValue>, PostmanImportError> {
+    match value {
+        Value::Null => Ok(BTreeMap::new()),
+        Value::Object(properties) => Ok(properties
             .iter()
             .map(|(name, value)| (name.clone(), auth_value(value, resource_id, diagnostics)))
-            .collect(),
-        (PostmanSourceFormat::CollectionV2_1, Value::Array(attributes)) => attributes
+            .collect()),
+        _ => Err(PostmanImportError::Invalid(format!(
+            "Postman v2 authentication properties for request '{resource_id}' must be an object"
+        ))),
+    }
+}
+
+fn convert_v21_properties(
+    value: &Value,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> Result<BTreeMap<String, AuthenticationValue>, PostmanImportError> {
+    match value {
+        Value::Null => Ok(BTreeMap::new()),
+        Value::Array(attributes) => attributes
             .iter()
             .map(|attribute| convert_attribute(attribute, resource_id, diagnostics))
-            .collect::<Result<_, _>>()?,
-        (PostmanSourceFormat::CollectionV2, _) => {
-            return Err(PostmanImportError::Invalid(format!(
-                "Postman v2 authentication properties for request '{resource_id}' must be an object"
-            )));
-        }
-        (PostmanSourceFormat::CollectionV2_1, _) => {
-            return Err(PostmanImportError::Invalid(format!(
-                "Postman v2.1 authentication properties for request '{resource_id}' must be an array"
-            )));
-        }
-    };
-    Ok(properties)
+            .collect(),
+        _ => Err(PostmanImportError::Invalid(format!(
+            "Postman v2.1 authentication properties for request '{resource_id}' must be an array"
+        ))),
+    }
 }
 
 fn convert_attribute(
@@ -113,21 +169,49 @@ fn convert_attribute(
     resource_id: &str,
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) -> Result<(String, AuthenticationValue), PostmanImportError> {
-    let attribute = attribute.as_object().ok_or_else(|| {
+    let attribute = attribute_object(attribute, resource_id)?;
+    let key = attribute_key(attribute, resource_id)?;
+    diagnose_unknown_attribute_fields(attribute, resource_id, diagnostics);
+    let value = attribute.get("value").unwrap_or(&Value::Null);
+    let value_type = attribute.get("type").and_then(Value::as_str);
+    Ok((
+        key,
+        typed_auth_value(value, value_type, resource_id, diagnostics),
+    ))
+}
+
+fn attribute_object<'a>(
+    attribute: &'a Value,
+    resource_id: &str,
+) -> Result<&'a Map<String, Value>, PostmanImportError> {
+    attribute.as_object().ok_or_else(|| {
         PostmanImportError::Invalid(format!(
             "Postman authentication attribute for request '{resource_id}' must be an object"
         ))
-    })?;
-    let key = attribute
+    })
+}
+
+fn attribute_key(
+    attribute: &Map<String, Value>,
+    resource_id: &str,
+) -> Result<String, PostmanImportError> {
+    attribute
         .get("key")
         .and_then(Value::as_str)
         .filter(|key| !key.is_empty())
+        .map(str::to_owned)
         .ok_or_else(|| {
             PostmanImportError::Invalid(format!(
                 "Postman authentication attribute for request '{resource_id}' is missing key"
             ))
-        })?
-        .to_owned();
+        })
+}
+
+fn diagnose_unknown_attribute_fields(
+    attribute: &Map<String, Value>,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) {
     for (field, value) in attribute {
         if !matches!(field.as_str(), "key" | "value" | "type") && meaningful(value) {
             diagnostics.push(lossy(
@@ -141,12 +225,6 @@ fn convert_attribute(
             ));
         }
     }
-    let value = attribute.get("value").unwrap_or(&Value::Null);
-    let value_type = attribute.get("type").and_then(Value::as_str);
-    Ok((
-        key,
-        typed_auth_value(value, value_type, resource_id, diagnostics),
-    ))
 }
 
 fn auth_value(
@@ -165,6 +243,16 @@ fn auth_value(
             "auth.value",
             diagnostics,
         )),
+        _ => auth_container_value(value, resource_id, diagnostics),
+    }
+}
+
+fn auth_container_value(
+    value: &Value,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> AuthenticationValue {
+    match value {
         Value::Array(values) => AuthenticationValue::Sequence(
             values
                 .iter()
@@ -177,6 +265,7 @@ fn auth_value(
                 .map(|(name, value)| (name.clone(), auth_value(value, resource_id, diagnostics)))
                 .collect(),
         ),
+        _ => AuthenticationValue::Null,
     }
 }
 
@@ -187,16 +276,7 @@ fn typed_auth_value(
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) -> AuthenticationValue {
     match value_type {
-        Some("boolean") => match value {
-            Value::Bool(value) => AuthenticationValue::Boolean(*value),
-            Value::String(value) if value.eq_ignore_ascii_case("true") => {
-                AuthenticationValue::Boolean(true)
-            }
-            Value::String(value) if value.eq_ignore_ascii_case("false") => {
-                AuthenticationValue::Boolean(false)
-            }
-            _ => auth_value(value, resource_id, diagnostics),
-        },
+        Some("boolean") => boolean_auth_value(value, resource_id, diagnostics),
         Some("number") => AuthenticationValue::Number(convert_string(
             &value_string(value),
             "request",
@@ -213,14 +293,38 @@ fn typed_auth_value(
         )),
         Some("any" | "default") | None => auth_value(value, resource_id, diagnostics),
         Some(kind) => {
-            diagnostics.push(lossy(
-                "unsupported_auth_value_type",
-                "authentication_attribute",
-                Some(resource_id),
-                Some("type"),
-                &format!("Postman authentication value type '{kind}' is not supported"),
-            ));
+            diagnose_unsupported_auth_value_type(kind, resource_id, diagnostics);
             auth_value(value, resource_id, diagnostics)
         }
     }
+}
+
+fn boolean_auth_value(
+    value: &Value,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) -> AuthenticationValue {
+    match value {
+        Value::String(text) if text.eq_ignore_ascii_case("true") => {
+            AuthenticationValue::Boolean(true)
+        }
+        Value::String(text) if text.eq_ignore_ascii_case("false") => {
+            AuthenticationValue::Boolean(false)
+        }
+        _ => auth_value(value, resource_id, diagnostics),
+    }
+}
+
+fn diagnose_unsupported_auth_value_type(
+    kind: &str,
+    resource_id: &str,
+    diagnostics: &mut Vec<ImportDiagnostic>,
+) {
+    diagnostics.push(lossy(
+        "unsupported_auth_value_type",
+        "authentication_attribute",
+        Some(resource_id),
+        Some("type"),
+        &format!("Postman authentication value type '{kind}' is not supported"),
+    ));
 }
