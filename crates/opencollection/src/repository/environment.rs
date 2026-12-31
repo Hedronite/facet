@@ -902,6 +902,16 @@ mod tests {
     }
 
     #[test]
+    fn merge_yaml_variable_value_replaces_mapping_without_data_key() {
+        let mut existing = map([("note", Value::Bool(true))]);
+        merge_yaml_variable_value(
+            &mut existing,
+            &VariableValueSet::Single(VariableValue::String("new".to_owned())),
+        );
+        assert_eq!(existing.as_str(), Some("new"));
+    }
+
+    #[test]
     fn merge_helpers_cover_variant_entries() {
         let mut variants = vec![
             map([("selected", Value::Bool(false))]),

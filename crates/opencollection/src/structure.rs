@@ -1257,6 +1257,9 @@ mod coverage_tests {
             existing_path(&root.0, "missing.yml", ItemKind::Request),
             Err(StructureError::ItemNotFound { .. })
         ));
+        fs::create_dir(root.0.join("empty")).unwrap();
+        assert!(!has_folder_config(&root.0.join("empty")));
+        assert!(destination_directory(&root.0, Some("empty")).is_err());
         fs::create_dir(root.0.join("folder")).unwrap();
         fs::write(
             root.0.join("folder/folder.yaml"),
@@ -1286,7 +1289,7 @@ mod coverage_tests {
     }
 
     #[test]
-    fn remap_helpers_cover_memory_and_selector_edges() {
+    fn remap_helpers_cover_memory_source() {
         let memory = WorkspaceSource::Memory;
         let operation = StructureOperation::CreateRequest {
             parent: None,
@@ -1308,12 +1311,32 @@ mod coverage_tests {
                 .unwrap()
                 .is_empty()
         );
+        assert_eq!(selector_from_full_path(&[]), "");
+        assert!(selector_from_path(&[]).is_none());
+    }
+
+    #[test]
+    fn shift_helpers_cover_path_edges() {
         let mut path = vec![1usize];
         shift_after_removal(&mut path, &[]);
         shift_after_insertion(&mut path, &[]);
         assert_eq!(path, vec![1]);
-        assert_eq!(selector_from_full_path(&[]), "");
-        assert!(selector_from_path(&[]).is_none());
+        let mut path = vec![1usize, 2];
+        shift_after_removal(&mut path, &[1, 2]);
+        assert_eq!(path, vec![1, 2]);
+        let mut path = vec![1usize, 2];
+        shift_after_insertion(&mut path, &[1, 2]);
+        assert_eq!(path, vec![1, 3]);
+        let mut path = vec![1usize, 3];
+        shift_after_removal(&mut path, &[1, 2]);
+        assert_eq!(path, vec![1, 2]);
+        let mut path = vec![1usize, 1];
+        shift_after_insertion(&mut path, &[1, 2]);
+        assert_eq!(path, vec![1, 1]);
+        let mut path = vec![2usize, 5];
+        shift_after_removal(&mut path, &[1, 2]);
+        shift_after_insertion(&mut path, &[1, 2]);
+        assert_eq!(path, vec![2, 5]);
     }
 
     #[test]

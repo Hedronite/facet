@@ -498,6 +498,22 @@ mod tests {
     }
 
     #[test]
+    fn adjust_path_after_removal_leaves_equal_and_less_indices() {
+        let mut path = vec![1usize, 2];
+        adjust_path_after_removal(&mut path, &[1], 2);
+        assert_eq!(path, vec![1, 2]);
+        let mut path = vec![1usize, 3];
+        adjust_path_after_removal(&mut path, &[1], 2);
+        assert_eq!(path, vec![1, 2]);
+        let mut path = vec![1usize, 1];
+        adjust_path_after_removal(&mut path, &[1], 2);
+        assert_eq!(path, vec![1, 1]);
+        let mut path = vec![2usize, 5];
+        adjust_path_after_removal(&mut path, &[1], 2);
+        assert_eq!(path, vec![2, 5]);
+    }
+
+    #[test]
     fn empty_selector_guards_return_invalid_document() {
         let mut document = fixture_document();
         assert!(matches!(

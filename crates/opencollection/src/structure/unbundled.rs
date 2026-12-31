@@ -466,11 +466,7 @@ fn reorder_move_plans(
     index: Option<usize>,
     old: &Path,
 ) -> Result<usize, StructureError> {
-    let plans = if old_parent == destination {
-        vec![(destination, Some((new, index)))]
-    } else {
-        vec![(old_parent, None), (destination, Some((new, index)))]
-    };
+    let plans = vec![(old_parent, None), (destination, Some((new, index)))];
     match reorder_directories(&plans) {
         Ok(indices) => last_reorder_index(&indices),
         Err(error) => {

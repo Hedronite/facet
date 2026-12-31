@@ -6,7 +6,7 @@ use fs4::FileExt;
 use super::SaveError;
 
 pub(crate) struct SaveLock {
-    file: fs::File,
+    _file: fs::File,
 }
 
 impl SaveLock {
@@ -23,7 +23,7 @@ impl SaveLock {
             .map_err(|source| lock_error(destination, source))?;
         #[cfg(any(unix, windows))]
         FileExt::lock(&file).map_err(|source| lock_error(destination, source))?;
-        Ok(Self { file })
+        Ok(Self { _file: file })
     }
 }
 
@@ -65,13 +65,6 @@ fn stable_path_hash(path: &Path) -> u64 {
         hash = hash.wrapping_mul(PRIME);
     }
     hash
-}
-
-impl Drop for SaveLock {
-    fn drop(&mut self) {
-        #[cfg(any(unix, windows))]
-        drop(FileExt::unlock(&self.file));
-    }
 }
 
 #[cfg(test)]

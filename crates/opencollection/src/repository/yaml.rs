@@ -245,7 +245,6 @@ fn raw_body_value(body: &RawBody) -> Value {
 const fn raw_body_kind_str(kind: &RawBodyKind) -> &'static str {
     match kind {
         RawBodyKind::Json => "json",
-        RawBodyKind::Text => "text",
         RawBodyKind::Xml => "xml",
         RawBodyKind::Sparql => "sparql",
         _ => "text",
@@ -352,7 +351,7 @@ fn auth_scalar_value(value: &AuthenticationValue) -> Value {
         }
         AuthenticationValue::Boolean(value) => Value::Bool(*value),
         AuthenticationValue::Null => Value::Null,
-        _ => Value::Null,
+        _ => Value::String(String::new()),
     }
 }
 
@@ -609,6 +608,37 @@ mod tests {
                 .and_then(Value::as_str),
             Some("path")
         );
+    }
+
+    #[test]
+    fn yaml_merge_parameters_replaces_existing_query_and_path_entries() {
+        let mut parent = mapping(&[(
+            "params",
+            Value::Sequence(vec![
+                Value::Mapping(mapping(&[
+                    ("type", Value::String("query".to_owned())),
+                    ("note", Value::String("qkeep".to_owned())),
+                ])),
+                Value::Mapping(mapping(&[
+                    ("type", Value::String("path".to_owned())),
+                    ("note", Value::String("pkeep".to_owned())),
+                ])),
+            ]),
+        )]);
+        let path_param = QueryParameter {
+            name: "p".to_owned(),
+            value: "2".to_owned(),
+            disabled: true,
+        };
+        merge_parameters(&mut parent, Some(&[sample_query()]), Some(&[path_param]));
+        let params = parent.get("params").and_then(Value::as_sequence).unwrap();
+        assert_eq!(params.len(), 2);
+        let query = params.first().and_then(Value::as_mapping).unwrap();
+        assert_eq!(query.get("name").and_then(Value::as_str), Some("q"));
+        assert_eq!(query.get("note").and_then(Value::as_str), Some("qkeep"));
+        let path = params.get(1).and_then(Value::as_mapping).unwrap();
+        assert_eq!(path.get("name").and_then(Value::as_str), Some("p"));
+        assert_eq!(path.get("note").and_then(Value::as_str), Some("pkeep"));
     }
 
     #[test]

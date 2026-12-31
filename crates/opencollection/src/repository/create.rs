@@ -603,6 +603,70 @@ mod tests {
     }
 
     #[test]
+    fn bundled_collection_value_preserves_authors() {
+        let value = bundled_collection_value(&sample_collection());
+        let info = value.get("info").unwrap();
+        let authors = info.get("authors").unwrap().as_sequence().unwrap();
+        let first = authors.first().unwrap();
+        assert_eq!(first.get("name").and_then(Value::as_str), Some("A"));
+        assert_eq!(
+            first.get("email").and_then(Value::as_str),
+            Some("a@example.com")
+        );
+        assert_eq!(
+            first.get("url").and_then(Value::as_str),
+            Some("https://a.example")
+        );
+        let second = authors.get(1).unwrap();
+        assert!(second.get("name").is_none());
+        assert!(second.get("email").is_none());
+        assert!(second.get("url").is_none());
+    }
+
+    #[test]
+    fn bundled_collection_value_preserves_request_fields() {
+        let value = bundled_collection_value(&sample_collection());
+        let items = value.get("items").unwrap().as_sequence().unwrap();
+        let folder = items.first().unwrap();
+        let nested = folder.get("items").unwrap().as_sequence().unwrap();
+        let request = nested.first().unwrap();
+        let http = request.get("http").unwrap().as_mapping().unwrap();
+        assert_eq!(http.get("method").and_then(Value::as_str), Some("POST"));
+        assert_eq!(
+            http.get("url").and_then(Value::as_str),
+            Some("https://example.com")
+        );
+        let headers = http.get("headers").unwrap().as_sequence().unwrap();
+        let header = headers.first().unwrap();
+        assert_eq!(header.get("name").and_then(Value::as_str), Some("X-Test"));
+        let params = http.get("params").unwrap().as_sequence().unwrap();
+        assert_eq!(params.len(), 2);
+        let query = params.first().unwrap();
+        assert_eq!(query.get("name").and_then(Value::as_str), Some("q"));
+        let path = params.get(1).unwrap();
+        assert_eq!(path.get("name").and_then(Value::as_str), Some("id"));
+        assert!(http.get("body").is_some());
+        let auth = http.get("auth").unwrap();
+        assert_eq!(auth.get("type").and_then(Value::as_str), Some("bearer"));
+        let settings = request.get("settings").unwrap();
+        assert_eq!(
+            settings.get("followRedirects").and_then(Value::as_bool),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn http_request_value_omits_empty_optional_fields() {
+        let http = request_http_value(&HttpRequest::default());
+        assert!(http.is_empty());
+        let item = http_request_item_value(&HttpRequest::default());
+        let mapping = item.as_mapping().unwrap();
+        assert!(mapping.get("settings").is_none());
+        let http = mapping.get("http").and_then(Value::as_mapping).unwrap();
+        assert!(http.is_empty());
+    }
+
+    #[test]
     fn item_and_settings_helpers_cover_empty_and_sequence_cases() {
         assert_eq!(
             collection_item_value(&CollectionItem::Folder(Folder::default())),

@@ -149,5 +149,20 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn map_publish_result_distinguishes_existing_and_other_errors() {
+        assert!(map_publish_result(Ok(())).is_ok());
+        let existing = io::Error::new(io::ErrorKind::AlreadyExists, "exists");
+        assert!(matches!(
+            map_publish_result(Err(existing)),
+            Err(NewFileError::AlreadyExists)
+        ));
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        assert!(matches!(
+            map_publish_result(Err(denied)),
+            Err(NewFileError::Io(_))
+        ));
+    }
+
     static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
 }

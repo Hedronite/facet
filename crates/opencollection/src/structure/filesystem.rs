@@ -391,7 +391,16 @@ mod tests {
             "info: { name: Note, type: note }\n",
         )
         .unwrap();
-        fs::write(root.0.join("notes.txt"), "ignored").unwrap();
+        fs::write(
+            root.0.join("notes.txt"),
+            "info: { name: Text, type: http }\nhttp: { method: GET }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.0.join("folder.yml"),
+            "info: { name: Reserved, type: folder }\n",
+        )
+        .unwrap();
         let children = direct_children(&root.0).unwrap();
         assert_eq!(children.len(), 1);
         let child = children.first().unwrap();
@@ -421,7 +430,9 @@ mod tests {
             fs::write(root.0.join("real.yml"), "info: { type: http }\n").unwrap();
             symlink(root.0.join("real.yml"), root.0.join("link.yml")).unwrap();
         }
+        fs::write(root.0.join("reads.txt"), "ignored").unwrap();
         let documents = discover_documents(&root.0).unwrap();
+        assert!(!documents.contains(&root.0.join("reads.txt")));
         assert!(documents.contains(&root.0.join("group/folder.yaml")));
         assert!(documents.contains(&root.0.join("group/child.yml")));
         #[cfg(unix)]

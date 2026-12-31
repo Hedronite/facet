@@ -460,4 +460,17 @@ mod tests {
         let unconvertible = convert_save_fallback(SaveError::ReadOnlySource);
         assert_eq!(unconvertible.category(), "persistence_error");
     }
+
+    #[test]
+    fn from_save_error_preserves_specific_messages() {
+        let empty = StructureError::from(SaveError::EmptyUpdate);
+        assert!(
+            empty.to_string().contains("empty structural update"),
+            "{empty}"
+        );
+        let environment =
+            probe_core::EnvironmentResolutionError::EnvironmentNotFound("dev".to_owned());
+        let converted = StructureError::from(SaveError::Environment(environment));
+        assert!(converted.to_string().contains("dev"), "{converted}");
+    }
 }

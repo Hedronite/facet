@@ -235,6 +235,46 @@ fn bundled_duplicate_request_copies_request_after_original() {
 }
 
 #[test]
+fn bundled_folder_rename_move_reorder_and_delete_survive_reload() {
+    let (path, mut loaded) = fresh_bundled("phase16-bundled-folders").unwrap();
+    let renamed = loaded
+        .apply_structure(&rename_folder_op("items/1", "Renamed"))
+        .unwrap();
+    assert_eq!(renamed.selector.as_deref(), Some("items/1"));
+    let moved = loaded
+        .apply_structure(&move_folder_op("items/1", None, Some(0)))
+        .unwrap();
+    assert_eq!(moved.selector.as_deref(), Some("items/0"));
+    let reordered = loaded
+        .apply_structure(&StructureOperation::ReorderFolder {
+            selector: "items/0".to_owned(),
+            index: 1,
+        })
+        .unwrap();
+    assert_eq!(reordered.selector.as_deref(), Some("items/1"));
+    assert_eq!(reordered.index, Some(1));
+    let created = loaded
+        .apply_structure(&create_folder_op(None, None, "Empty"))
+        .unwrap();
+    assert_eq!(created.selector.as_deref(), Some("items/2"));
+    let deleted = loaded
+        .apply_structure(&StructureOperation::DeleteFolder {
+            selector: "items/2".to_owned(),
+        })
+        .unwrap();
+    assert_eq!(deleted.selector, None);
+    let reloaded = load_workspace(&path).unwrap();
+    assert_eq!(reloaded.workspace().folder_count(), 1);
+    let folder = reloaded.folders().first().unwrap();
+    assert_eq!(folder.selector(), "items/1");
+    let name = reloaded
+        .workspace()
+        .folder(folder.key())
+        .and_then(|folder| folder.metadata.name.as_deref());
+    assert_eq!(name, Some("Renamed"));
+}
+
+#[test]
 fn unbundled_structure_create_rename_and_move_edits() {
     let (_root, mut loaded) = fresh_unbundled("phase16-unbundled-edit").unwrap();
     let created = loaded

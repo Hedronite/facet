@@ -755,6 +755,25 @@ mod loader_tests {
         assert!(matches!(error, LoadError::Parse { .. }));
     }
     #[test]
+    fn items_sort_by_sequence_then_selector() {
+        let root = TempDir::new("sort").unwrap();
+        write_unbundled_root(&root.0).unwrap();
+        let first = "info: { name: Z, type: http, seq: 1 }\nhttp: { method: GET }\n";
+        let second = "info: { name: A, type: http, seq: 2 }\nhttp: { method: GET }\n";
+        let last = "info: { name: M, type: http }\nhttp: { method: GET }\n";
+        write(&root.0, "z.yml", first).unwrap();
+        write(&root.0, "a.yml", second).unwrap();
+        write(&root.0, "m.yml", last).unwrap();
+        let loaded = load_workspace(&root.0).unwrap();
+        let selectors: Vec<_> = loaded
+            .requests()
+            .iter()
+            .map(|request| request.selector())
+            .collect();
+        assert_eq!(selectors, ["z.yml", "a.yml", "m.yml"]);
+    }
+
+    #[test]
     fn folder_yaml_fallback_and_skipped_unknown_folders() {
         let root = TempDir::new("folder-fallback").unwrap();
         write_unbundled_root(&root.0).unwrap();
