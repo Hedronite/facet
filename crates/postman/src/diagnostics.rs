@@ -123,7 +123,7 @@ fn meaningful_container(value: &Value) -> bool {
     match value {
         Value::Array(items) => !items.is_empty(),
         Value::Object(map) => !map.is_empty(),
-        _ => false,
+        _ => true,
     }
 }
 
@@ -164,5 +164,15 @@ pub(super) fn value_string(value: &Value) -> String {
         Value::Bool(value) => value.to_string(),
         Value::Number(value) => value.to_string(),
         Value::Array(_) | Value::Object(_) => json_text(value),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meaningful_container_fallback_is_true() {
+        assert!(meaningful_container(&Value::Null));
     }
 }

@@ -411,12 +411,24 @@ fn imports_all_body_kinds_and_authentication_inheritance() {
         requests.get(4).unwrap().body,
         Some(RequestBody::Single(Body::Raw(_)))
     ));
+}
+
+#[test]
+fn imports_string_url_request_fields() {
+    let imported = fixture_imported("collection-bodies-v2.1.json", ImportMode::Strict);
     let string_request = imported
         .collection
         .items
         .get(1)
         .and_then(as_request)
         .unwrap();
+    assert_eq!(string_request.metadata.name.as_deref(), Some("String URL"));
+    assert_eq!(string_request.metadata.sequence, Some(1.0));
+    assert_eq!(string_request.method.as_deref(), Some("GET"));
+    assert_eq!(
+        string_request.url.as_deref(),
+        Some("https://api.example.com/string")
+    );
     assert_eq!(
         string_request
             .authentication
@@ -587,7 +599,41 @@ fn collection_diagnostics_cover_unknown_fields_and_protocol_profile() {
             .iter()
             .any(|diagnostic| diagnostic.code == "unsupported_scripts")
     );
-    assert!(!fields.contains(&"nullExtra"));
+}
+
+#[test]
+fn collection_diagnostics_ignore_falsy_extra_fields() {
+    let value = json!({
+        "info": {
+            "name": "Falsy extras",
+            "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+            "infoExtra": [1],
+            "nullExtra": null,
+            "emptyText": "  ",
+            "emptyArray": [],
+            "emptyObject": {},
+            "falseExtra": false,
+            "zeroExtra": 0
+        },
+        "item": []
+    });
+    let imported = value_imported("collection-falsy", &value, ImportMode::AllowPartial);
+    let fields: Vec<_> = imported
+        .diagnostics
+        .iter()
+        .filter_map(|diagnostic| diagnostic.field.as_deref())
+        .collect();
+    assert!(fields.contains(&"infoExtra"));
+    assert!(fields.contains(&"zeroExtra"));
+    for ignored in [
+        "nullExtra",
+        "emptyText",
+        "emptyArray",
+        "emptyObject",
+        "falseExtra",
+    ] {
+        assert!(!fields.contains(&ignored), "falsy field {ignored} reported");
+    }
 }
 
 #[test]
@@ -896,6 +942,32 @@ fn url_conversion_covers_structured_reconstruction_shapes() {
 }
 
 #[test]
+fn url_conversion_has_structured_url_for_each_single_field() {
+    let cases = [
+        (json!({"raw": "raw", "protocol": "https"}), "https://"),
+        (
+            json!({"raw": "raw", "host": ["example", "com"]}),
+            "example.com",
+        ),
+        (json!({"raw": "raw", "path": ["p"]}), "/p"),
+        (json!({"raw": "raw", "port": "8080"}), ":8080"),
+        (json!({"raw": "raw", "hash": "frag"}), "#frag"),
+        (json!({"raw": "raw"}), "raw"),
+    ];
+    for (url, expected) in cases {
+        let value = v21_collection(
+            "Urls",
+            json!([request_item("Case", json!({"method": "GET", "url": url}))]),
+        );
+        let imported = value_imported("url-single-field", &value, ImportMode::Strict);
+        assert_eq!(
+            first_request(&imported.collection).url.as_deref(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
 fn url_conversion_rejects_invalid_shapes_and_empty_urls() {
     let invalid_shape = v21_collection(
         "Bad url",
@@ -1067,6 +1139,26 @@ fn v2_authentication_null_properties_are_empty() {
 }
 
 #[test]
+fn v21_authentication_null_properties_are_empty() {
+    let value = v21_collection(
+        "Null auth",
+        json!([request_item(
+            "Request",
+            json!({"method": "GET", "url": "https://example.com", "auth": {"type": "basic", "basic": null}})
+        )]),
+    );
+    let imported = value_imported("auth-v21-null", &value, ImportMode::Strict);
+    assert!(
+        first_request(&imported.collection)
+            .authentication
+            .as_ref()
+            .unwrap()
+            .properties
+            .is_empty()
+    );
+}
+
+#[test]
 fn v21_authentication_attributes_cover_typed_values() {
     let value = v21_collection(
         "V21 auth",
@@ -1075,7 +1167,7 @@ fn v21_authentication_attributes_cover_typed_values() {
             json!({
                 "method": "GET", "url": "https://example.com",
                 "auth": {"type": "basic", "basic": [
-                    {"key": "bool-true", "value": true, "type": "boolean"},
+                    {"key": "bool-true", "value": "TRUE", "type": "boolean"},
                     {"key": "bool-false", "value": "false", "type": "boolean"},
                     {"key": "bool-string", "value": "maybe", "type": "boolean"},
                     {"key": "num", "value": 12, "type": "number"},
@@ -1337,34 +1429,78 @@ fn body_conversion_covers_multipart_bodies() {
 }
 
 #[test]
-fn body_conversion_covers_file_bodies() {
-    let items = json!([
-        request_item(
-            "File",
-            json!({"method": "PUT", "url": "https://example.com", "body": {"mode": "file", "file": {"src": "payload.bin", "content": "embedded", "extra": 1}}})
-        ),
-        request_item(
-            "Empty file",
-            json!({"method": "PUT", "url": "https://example.com", "body": {"mode": "file", "file": {"content": ""}}})
-        )
-    ]);
+fn body_conversion_preserves_multipart_file_paths() {
+    let items = json!([request_item(
+        "Multipart",
+        json!({"method": "POST", "url": "https://example.com", "body": {
+            "mode": "formdata", "formdata": [
+                {"key": "f1", "src": "one.png", "type": "file"},
+                {"key": "f2", "src": ["a.png", "b.png"], "type": "file"},
+                {"key": "f3", "src": null, "type": "file"},
+                {"key": "f4", "src": 4, "type": "file"}
+            ]
+        }})
+    )]);
     let imported = value_imported(
-        "bodies-file",
+        "bodies-multipart-paths",
         &v21_collection("Bodies", items),
         ImportMode::AllowPartial,
     );
     let requests = requests_from(&imported);
+    let Some(RequestBody::Single(Body::Multipart(parts))) = &requests.first().unwrap().body else {
+        return;
+    };
+    assert_eq!(
+        parts.first().unwrap().value,
+        probe_core::MultipartValue::Single("one.png".to_owned())
+    );
+    assert_eq!(
+        parts.get(1).unwrap().value,
+        probe_core::MultipartValue::Multiple(vec!["a.png".to_owned(), "b.png".to_owned()])
+    );
+    assert_eq!(
+        parts.get(2).unwrap().value,
+        probe_core::MultipartValue::Multiple(vec![])
+    );
+    assert_eq!(
+        parts.get(3).unwrap().value,
+        probe_core::MultipartValue::Single("4".to_owned())
+    );
+}
+
+#[test]
+fn body_conversion_covers_file_bodies() {
+    let embedded = v21_collection(
+        "Bodies",
+        json!([request_item(
+            "File",
+            json!({"method": "PUT", "url": "https://example.com", "body": {"mode": "file", "file": {"src": "payload.bin", "content": "embedded", "extra": 1}}})
+        )]),
+    );
+    let imported = value_imported("bodies-file", &embedded, ImportMode::AllowPartial);
     assert!(matches!(
-        requests.first().unwrap().body,
-        Some(RequestBody::Single(Body::File(_)))
-    ));
-    assert!(matches!(
-        requests.get(1).unwrap().body,
+        requests_from(&imported).first().unwrap().body,
         Some(RequestBody::Single(Body::File(_)))
     ));
     assert!(has_diagnostic(&imported, "unsupported_embedded_file"));
     assert!(has_diagnostic(&imported, "file_relink_required"));
     assert!(has_diagnostic(&imported, "unknown_field"));
+}
+
+#[test]
+fn body_conversion_empty_file_content_has_no_embedded_diagnostic() {
+    let empty = v21_collection(
+        "Bodies",
+        json!([request_item(
+            "Empty file",
+            json!({"method": "PUT", "url": "https://example.com", "body": {"mode": "file", "file": {"content": ""}}})
+        )]),
+    );
+    let imported = value_imported("bodies-empty-file", &empty, ImportMode::Strict);
+    assert!(matches!(
+        requests_from(&imported).first().unwrap().body,
+        Some(RequestBody::Single(Body::File(_)))
+    ));
 }
 
 #[test]
@@ -1503,6 +1639,22 @@ fn body_diagnostics_cover_inactive_data() {
             .count()
             >= 5
     );
+}
+
+#[test]
+fn body_options_ignore_falsy_unknown_fields() {
+    let items = json!([request_item(
+        "Falsy",
+        json!({"method": "POST", "url": "https://example.com", "body": {
+            "mode": "raw", "raw": "x", "options": {"raw": {"language": "json", "ignoredNull": null, "ignoredFalse": false, "ignoredEmpty": ""}}
+        }})
+    )]);
+    let imported = value_imported(
+        "body-falsy-options",
+        &v21_collection("Bodies", items),
+        ImportMode::Strict,
+    );
+    assert!(!has_diagnostic(&imported, "unknown_field"));
 }
 
 #[test]

@@ -268,7 +268,6 @@ fn convert_string_url_request(
             context.resource_id,
             diagnostics,
         )?,
-        settings: RequestSettings::default(),
         ..HttpRequest::default()
     })
 }

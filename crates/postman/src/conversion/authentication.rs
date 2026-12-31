@@ -305,11 +305,10 @@ fn boolean_auth_value(
     diagnostics: &mut Vec<ImportDiagnostic>,
 ) -> AuthenticationValue {
     match value {
-        Value::Bool(value) => AuthenticationValue::Boolean(*value),
-        Value::String(value) if value.eq_ignore_ascii_case("true") => {
+        Value::String(text) if text.eq_ignore_ascii_case("true") => {
             AuthenticationValue::Boolean(true)
         }
-        Value::String(value) if value.eq_ignore_ascii_case("false") => {
+        Value::String(text) if text.eq_ignore_ascii_case("false") => {
             AuthenticationValue::Boolean(false)
         }
         _ => auth_value(value, resource_id, diagnostics),
