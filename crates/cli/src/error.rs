@@ -1,6 +1,6 @@
 use probe_core::{EnvironmentResolutionError, ImportDiagnostic};
 use probe_http::HttpError;
-use probe_opencollection::{CreateError, SaveError, StructureError};
+use probe_opencollection::{CreateError, LoadError, SaveError, StructureError};
 use probe_postman::PostmanImportError;
 use probe_yaak::YaakImportError;
 use serde_json::{Value, json};
@@ -252,4 +252,21 @@ pub(crate) fn import_diagnostic_json(diagnostic: &ImportDiagnostic) -> Value {
         "field": diagnostic.field,
         "message": diagnostic.message,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn create_load_error_is_invalid_workspace() {
+        let error = CliError::create(CreateError::Load(LoadError::MissingRoot(PathBuf::from(
+            "missing",
+        ))));
+        assert_eq!(error.category, "invalid_workspace");
+        assert_eq!(error.exit_code, INVALID_WORKSPACE_EXIT_CODE);
+        assert!(error.message.contains("missing"));
+    }
 }
