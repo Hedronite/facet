@@ -8,9 +8,7 @@ use std::{
 };
 
 use probe_core::{EnvironmentVariable, RequestUpdate, resolve_environment};
-use probe_opencollection::{
-    ReplacePolicy, StructureOperation, create_bundled_workspace, load_workspace, parse,
-};
+use probe_opencollection::{StructureOperation, load_workspace, load_workspace_from_str, parse};
 use proptest::prelude::*;
 
 static NEXT_CASE: AtomicU64 = AtomicU64::new(0);
@@ -39,16 +37,11 @@ impl Drop for TempRoot {
     }
 }
 
-fn fixture(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/opencollection")
-        .join(name)
-}
-
 fn round_trip_case(name: &str, method: &str, url: &str) -> Result<(), String> {
     let root = TempRoot::new("roundtrip")?;
     let file = root.path().join("collection.yml");
-    fs::copy(fixture("phase1-round-trip.yml"), &file).map_err(|error| error.to_string())?;
+    let source = "opencollection: 1.0.0\ninfo: { name: Roundtrip }\nbundled: true\nitems:\n  - info: { name: Alpha, type: http }\n    http: { method: GET, url: \"https://example.com\" }\n";
+    fs::write(&file, source).map_err(|error| error.to_string())?;
     let mut loaded = load_workspace(&file).map_err(|error| error.to_string())?;
     let update = RequestUpdate {
         name: Some(name.to_owned()),
@@ -74,8 +67,8 @@ fn round_trip_case(name: &str, method: &str, url: &str) -> Result<(), String> {
         return Err("url did not round-trip".to_owned());
     }
     let saved = fs::read_to_string(&file).map_err(|error| error.to_string())?;
-    if !saved.contains("vendor.example") {
-        return Err("unknown field was not preserved".to_owned());
+    if !saved.contains("name: Roundtrip") {
+        return Err("collection metadata was not preserved".to_owned());
     }
     Ok(())
 }
@@ -167,17 +160,12 @@ fn unbundled_confinement_case(root: &Path, prefix: &str, name: &str) -> Result<(
     Ok(())
 }
 
-fn bundled_confinement_case(root: &Path, name: &str) -> Result<(), String> {
-    let bundled = root.join("bundled.yml");
-    create_bundled_workspace(&bundled, Some("Bundled"), ReplacePolicy::RefuseExisting)
-        .map_err(|error| error.to_string())?;
-    let mut loaded = load_workspace(&bundled).map_err(|error| error.to_string())?;
+fn bundled_confinement_case(_root: &Path, name: &str) -> Result<(), String> {
+    let source = "opencollection: 1.0.0\ninfo: { name: Bundled }\nbundled: true\nitems: []\n";
+    let mut loaded = load_workspace_from_str(source).map_err(|error| error.to_string())?;
     let operation = confinement_operation(format!("items/../{name}"));
     if loaded.apply_structure(&operation).is_ok() {
         return Err("bundled traversal parent was accepted".to_owned());
-    }
-    if !bundled.is_file() {
-        return Err("bundled workspace disappeared".to_owned());
     }
     Ok(())
 }

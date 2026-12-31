@@ -290,7 +290,7 @@ fn parse_timeout_number(
         ));
     }
     let duration = Duration::try_from_secs_f64(milliseconds / 1000.0)
-        .map_err(|_| timeout_error("request timeout is too large"))?;
+        .map_err(|error| timeout_error(&format!("request timeout is too large: {error}")))?;
     Ok(Some(duration))
 }
 
@@ -813,7 +813,7 @@ fn authentication_scalar_value(value: Value) -> AuthenticationValue {
         Value::Bool(value) => AuthenticationValue::Boolean(value),
         Value::Number(value) => AuthenticationValue::Number(value.to_string()),
         Value::String(value) => AuthenticationValue::String(value),
-        _ => AuthenticationValue::Null,
+        _ => AuthenticationValue::String(String::new()),
     }
 }
 
@@ -917,17 +917,22 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        for invalid in [
-            Value::Number((-1).into()),
-            Value::Bool(true),
-            Value::String("bogus".to_owned()),
-        ] {
-            assert!(parse_request_timeout(Some(invalid)).is_err());
+        let negative = parse_request_timeout(Some(Value::Number((-1).into())))
+            .unwrap_err()
+            .to_string();
+        assert!(negative.contains("finite non-negative"), "{negative}");
+        for invalid in [Value::Bool(true), Value::String("bogus".to_owned())] {
+            let message = parse_request_timeout(Some(invalid))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("milliseconds or 'inherit'"), "{message}");
         }
         let huge: Value = serde_yaml_ng::from_str("1e30").unwrap();
-        assert!(parse_timeout_number_for_test(huge).is_err());
+        let huge_message = parse_timeout_number_for_test(huge).unwrap_err().to_string();
+        assert!(huge_message.contains("too large"), "{huge_message}");
         let nan: Value = serde_yaml_ng::from_str(".nan").unwrap();
-        assert!(parse_timeout_number_for_test(nan).is_err());
+        let nan_message = parse_timeout_number_for_test(nan).unwrap_err().to_string();
+        assert!(nan_message.contains("finite non-negative"), "{nan_message}");
     }
 
     fn parse_timeout_number_for_test(

@@ -670,6 +670,10 @@ fn invalid_selector(selector: &str) -> StructureError {
     StructureError::InvalidDestination(format!("invalid bundled selector: {selector}"))
 }
 
+fn invalid_selector_detail(selector: &str, detail: &str) -> StructureError {
+    StructureError::InvalidDestination(format!("invalid bundled selector: {selector}: {detail}"))
+}
+
 fn parse_selector(selector: &str) -> Result<Vec<usize>, StructureError> {
     let parts: Vec<_> = selector.split('/').collect();
     if parts.len() < 2 || parts.len() % 2 != 0 {
@@ -684,7 +688,7 @@ fn parse_selector(selector: &str) -> Result<Vec<usize>, StructureError> {
         path.push(
             index
                 .parse::<usize>()
-                .map_err(|_| invalid_selector(selector))?,
+                .map_err(|error| invalid_selector_detail(selector, &error.to_string()))?,
         );
     }
     Ok(path)
