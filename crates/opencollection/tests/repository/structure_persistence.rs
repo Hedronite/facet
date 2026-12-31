@@ -121,6 +121,24 @@ fn bundled_structure_create_rename_move_and_folder_survive_reload() {
 }
 
 #[test]
+fn bundled_request_rename_updates_only_renamed_snapshot() {
+    let (_path, mut loaded) = fresh_bundled("phase16-bundled-rename-snapshot").unwrap();
+    loaded
+        .apply_structure(&rename_request_op("items/1/items/0", "Renamed"))
+        .unwrap();
+    let renamed = loaded
+        .workspace()
+        .request(loaded.request_key("items/1/items/0").unwrap())
+        .unwrap();
+    assert_eq!(renamed.metadata.name.as_deref(), Some("Renamed"));
+    let alpha = loaded
+        .workspace()
+        .request(loaded.request_key("items/0").unwrap())
+        .unwrap();
+    assert_eq!(alpha.metadata.name.as_deref(), Some("Alpha"));
+}
+
+#[test]
 fn bundled_move_handles_destination_index_shifts() {
     let (path, mut loaded) = fresh_bundled("phase16-bundled-moves").unwrap();
     let moved = loaded

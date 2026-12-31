@@ -1340,6 +1340,39 @@ mod coverage_tests {
     }
 
     #[test]
+    fn unbundled_remap_selector_covers_source_kinds_and_descendants() {
+        let result = StructureResult {
+            kind: ItemKind::Folder,
+            previous_selector: Some("folder".to_owned()),
+            selector: Some("renamed".to_owned()),
+            parent: None,
+            index: None,
+            selector_remaps: BTreeMap::new(),
+        };
+        let folder = Some(("folder", ItemKind::Folder));
+        let request = Some(("folder", ItemKind::Request));
+        assert_eq!(
+            unbundled_remap_selector("folder", folder, RemapMode::Keep, &result),
+            Some(("folder".to_owned(), "renamed".to_owned()))
+        );
+        assert_eq!(
+            unbundled_remap_selector("folder/child.yml", folder, RemapMode::Keep, &result),
+            Some((
+                "folder/child.yml".to_owned(),
+                "renamed/child.yml".to_owned()
+            ))
+        );
+        assert_eq!(
+            unbundled_remap_selector("sibling.yml", folder, RemapMode::Keep, &result),
+            Some(("sibling.yml".to_owned(), "sibling.yml".to_owned()))
+        );
+        assert_eq!(
+            unbundled_remap_selector("folder/child.yml", request, RemapMode::Keep, &result),
+            Some(("folder/child.yml".to_owned(), "folder/child.yml".to_owned()))
+        );
+    }
+
+    #[test]
     fn remap_helpers_cover_absent_source_and_insertion_paths() {
         let context = BundledRemapContext {
             source_path: None,

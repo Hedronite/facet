@@ -1407,6 +1407,101 @@ mod tests {
     }
 
     #[test]
+    fn environment_rename_rejects_environment_in_use() {
+        let (_file, loaded) =
+            loaded_fixture("phase4-environments.yml", "env-rename-in-use.yml").unwrap();
+        let mut replacement = loaded
+            .workspace()
+            .environments()
+            .iter()
+            .find(|environment| environment.name == "base")
+            .unwrap()
+            .clone();
+        replacement.name = "renamed".to_owned();
+        let error = loaded
+            .prepare_environment_replace("base", replacement)
+            .unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                SaveError::Environment(EnvironmentResolutionError::EnvironmentInUse(name))
+                    if name == "base"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn request_selector_returns_stored_selector_for_known_key() {
+        let (_file, loaded) =
+            loaded_fixture("phase4-environments.yml", "req-selector.yml").unwrap();
+        let located = loaded.requests().first().unwrap();
+        assert_eq!(
+            loaded.request_selector(located.key()),
+            Some(located.selector())
+        );
+    }
+
+    #[test]
+    fn bundled_delete_does_not_decrement_equal_index() {
+        let (_file, mut loaded) =
+            loaded_fixture("phase4-environments.yml", "env-equal-index.yml").unwrap();
+        let document_path = loaded
+            .environment_persistence
+            .values()
+            .next()
+            .unwrap()
+            .document_path
+            .clone();
+        for persistence in loaded.environment_persistence.values_mut() {
+            persistence.document_path.clone_from(&document_path);
+            persistence.bundled_index = Some(2);
+        }
+        loaded.decrement_bundled_indices(&document_path, 2);
+        let indices: Vec<_> = loaded
+            .environment_persistence
+            .values()
+            .filter_map(|persistence| persistence.bundled_index)
+            .collect();
+        assert_eq!(indices, [2, 2]);
+    }
+
+    #[test]
+    fn apply_request_update_skips_http_mapping_for_empty_and_name_only_updates() {
+        let mut document: Value = serde_yaml_ng::from_str("info: { name: A }\n").unwrap();
+        apply_request_update(&mut document, &RequestUpdate::default()).unwrap();
+        assert!(document.get("http").is_none(), "{document:?}");
+        let name_update = RequestUpdate {
+            name: Some("B".to_owned()),
+            ..RequestUpdate::default()
+        };
+        apply_request_update(&mut document, &name_update).unwrap();
+        assert!(document.get("http").is_none(), "{document:?}");
+    }
+
+    #[test]
+    fn apply_request_update_applies_collection_only_fields() {
+        let mut document: Value = serde_yaml_ng::from_str("info: { name: A }\n").unwrap();
+        let update = RequestUpdate {
+            query_parameters: Some(vec![probe_core::QueryParameter {
+                name: "q".to_owned(),
+                value: "1".to_owned(),
+                disabled: false,
+            }]),
+            ..RequestUpdate::default()
+        };
+        apply_request_update(&mut document, &update).unwrap();
+        let params = document
+            .get("http")
+            .and_then(|http| http.get("params"))
+            .and_then(Value::as_sequence)
+            .unwrap();
+        assert_eq!(params.len(), 1);
+        let first = params.first().and_then(Value::as_mapping).unwrap();
+        assert_eq!(first.get("name").and_then(Value::as_str), Some("q"));
+    }
+
+    #[test]
     fn mutate_existing_document_reports_io_parse_and_conflict_errors() {
         let file = TestFile::new("mutate.yml");
         assert!(matches!(
