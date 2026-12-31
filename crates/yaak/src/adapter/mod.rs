@@ -12,7 +12,27 @@ use serde_json::{Map, Value};
 mod convert;
 mod source;
 
+/// Conversion policy for lossy Yaak data.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ImportMode {
+    /// Reject conversion when any lossy diagnostic is emitted.
+    Strict,
+    /// Allow lossy conversion and return the emitted diagnostics.
+    AllowPartial,
+}
+
+impl ImportMode {
+    pub(crate) const fn allows_partial(self) -> bool {
+        match self {
+            Self::Strict => false,
+            Self::AllowPartial => true,
+        }
+    }
+}
+
 /// Supported Yaak import input layouts.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum YaakSourceFormat {
     /// A single Yaak JSON export document.
@@ -71,13 +91,18 @@ impl YaakImportPreview {
 
     /// Converts one workspace into Probe's domain model.
     ///
-    /// When `allow_partial` is false, any lossy diagnostic rejects the conversion.
+    /// # Errors
+    ///
+    /// Returns [`YaakImportError::WorkspaceSelectionRequired`] or
+    /// [`YaakImportError::WorkspaceNotFound`] when workspace selection fails,
+    /// [`YaakImportError::Unsupported`] when [`ImportMode::Strict`] conversion
+    /// would be lossy, or [`YaakImportError::Invalid`] for an invalid model.
     pub fn convert(
         &self,
         workspace_id: Option<&str>,
-        allow_partial: bool,
+        mode: ImportMode,
     ) -> Result<ImportedYaakWorkspace, YaakImportError> {
-        convert::convert_preview(self, workspace_id, allow_partial)
+        convert::convert_preview(self, workspace_id, mode)
     }
 }
 
@@ -95,13 +120,16 @@ pub struct ImportedYaakWorkspace {
 }
 
 /// Failure to inspect or convert a Yaak source.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum YaakImportError {
     /// Source or a contained model is invalid.
     Invalid(String),
     /// Reading the source failed.
     Io {
+        /// Path that could not be read.
         path: PathBuf,
+        /// Underlying I/O failure.
         source: std::io::Error,
     },
     /// A source contains multiple workspaces and no selection was supplied.
@@ -155,6 +183,11 @@ impl Error for YaakImportError {
 }
 
 /// Inspects an official Yaak export JSON file or directory-sync workspace.
+///
+/// # Errors
+///
+/// Returns [`YaakImportError::Io`] when the source cannot be read and
+/// [`YaakImportError::Invalid`] for unsupported schemas or invalid models.
 pub fn inspect_yaak_source(path: impl AsRef<Path>) -> Result<YaakImportPreview, YaakImportError> {
     source::inspect(path.as_ref())
 }

@@ -9,7 +9,7 @@
 mod adapter;
 
 pub use adapter::{
-    ImportedYaakWorkspace, YaakImportError, YaakImportPreview, YaakSourceFormat,
+    ImportMode, ImportedYaakWorkspace, YaakImportError, YaakImportPreview, YaakSourceFormat,
     YaakWorkspaceSummary, inspect_yaak_source,
 };
 pub use probe_core::{ImportDiagnostic, ImportDiagnosticSeverity};
