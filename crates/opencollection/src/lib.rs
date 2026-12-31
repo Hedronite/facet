@@ -25,8 +25,8 @@ pub use repository::{
     CompletedEnvironmentCreate, CompletedEnvironmentDelete, CompletedEnvironmentReplace,
     CompletedEnvironmentSave, CompletedRequestSave, CreateError, LoadError, LoadedWorkspace,
     LocatedFolder, LocatedRequest, PreparedEnvironmentCreate, PreparedEnvironmentDelete,
-    PreparedEnvironmentReplace, PreparedEnvironmentSave, PreparedRequestSave, SaveError,
-    create_bundled_workspace, create_bundled_workspace_from_collection, load_workspace,
+    PreparedEnvironmentReplace, PreparedEnvironmentSave, PreparedRequestSave, ReplacePolicy,
+    SaveError, create_bundled_workspace, create_bundled_workspace_from_collection, load_workspace,
     load_workspace_from_str,
 };
 pub use structure::{ItemKind, StructureError, StructureOperation, StructureResult};
@@ -67,6 +67,10 @@ impl ParsedCollection {
     ///
     /// Unsupported fields are emitted from the retained document rather than rebuilt
     /// from the supported domain projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ParseError`] if the retained document cannot be serialized.
     pub fn to_yaml(&self) -> Result<String, ParseError> {
         serde_yaml_ng::to_string(&self.document).map_err(ParseError::new)
     }
@@ -100,6 +104,11 @@ impl StdError for ParseError {
 ///
 /// Items outside the currently supported folder and HTTP request subset remain in
 /// the retained YAML document but are not projected into the domain model.
+///
+/// # Errors
+///
+/// Returns [`ParseError`] if the YAML is syntactically invalid, the document does not
+/// declare OpenCollection `1.0.0`, or the projected models fail validation.
 pub fn parse(source: &str) -> Result<ParsedCollection, ParseError> {
     let document: Value = serde_yaml_ng::from_str(source).map_err(ParseError::new)?;
     let wire: CollectionDocument =
@@ -250,40 +259,43 @@ struct RequestSettingsDocument {
 
 impl RequestSettingsDocument {
     fn into_domain(self) -> Result<RequestSettings, serde_yaml_ng::Error> {
-        let timeout = match self.timeout {
-            None => None,
-            Some(Value::String(value)) if value == "inherit" => None,
-            Some(Value::Number(value)) => {
-                let milliseconds = value.as_f64().ok_or_else(|| {
-                    <serde_yaml_ng::Error as serde::de::Error>::custom(
-                        "request timeout must be a finite non-negative number",
-                    )
-                })?;
-                if milliseconds.is_sign_negative() || !milliseconds.is_finite() {
-                    return Err(<serde_yaml_ng::Error as serde::de::Error>::custom(
-                        "request timeout must be a finite non-negative number",
-                    ));
-                }
-                Some(
-                    Duration::try_from_secs_f64(milliseconds / 1000.0).map_err(|_| {
-                        <serde_yaml_ng::Error as serde::de::Error>::custom(
-                            "request timeout is too large",
-                        )
-                    })?,
-                )
-            }
-            Some(_) => {
-                return Err(<serde_yaml_ng::Error as serde::de::Error>::custom(
-                    "request timeout must be milliseconds or 'inherit'",
-                ));
-            }
-        };
         Ok(RequestSettings {
-            timeout,
+            timeout: parse_request_timeout(self.timeout)?,
             follow_redirects: self.follow_redirects,
             max_redirects: self.max_redirects,
         })
     }
+}
+
+fn parse_request_timeout(value: Option<Value>) -> Result<Option<Duration>, serde_yaml_ng::Error> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(value)) if value == "inherit" => Ok(None),
+        Some(Value::Number(value)) => parse_timeout_number(&value),
+        Some(_) => Err(timeout_error(
+            "request timeout must be milliseconds or 'inherit'",
+        )),
+    }
+}
+
+fn parse_timeout_number(
+    value: &serde_yaml_ng::Number,
+) -> Result<Option<Duration>, serde_yaml_ng::Error> {
+    let milliseconds = value
+        .as_f64()
+        .ok_or_else(|| timeout_error("request timeout must be a finite non-negative number"))?;
+    if milliseconds.is_sign_negative() || !milliseconds.is_finite() {
+        return Err(timeout_error(
+            "request timeout must be a finite non-negative number",
+        ));
+    }
+    let duration = Duration::try_from_secs_f64(milliseconds / 1000.0)
+        .map_err(|error| timeout_error(&format!("request timeout is too large: {error}")))?;
+    Ok(Some(duration))
+}
+
+fn timeout_error(message: &str) -> serde_yaml_ng::Error {
+    <serde_yaml_ng::Error as serde::de::Error>::custom(message)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -716,58 +728,84 @@ fn project_body(value: Value) -> Result<Option<Body>, serde_yaml_ng::Error> {
 
 fn project_authentication(value: Value) -> Result<Authentication, serde_yaml_ng::Error> {
     let auth: AuthenticationDocument = serde_yaml_ng::from_value(value)?;
+    Ok(authentication_from_document(auth))
+}
 
-    Ok(match auth {
+fn authentication_from_document(auth: AuthenticationDocument) -> Authentication {
+    match auth {
         AuthenticationDocument::Inherit(value) => Authentication {
-            kind: if value == "inherit" {
-                AuthenticationKind::Inherit
-            } else {
-                AuthenticationKind::Other(value)
-            },
+            kind: inherit_authentication_kind(value),
             properties: BTreeMap::new(),
         },
         AuthenticationDocument::Scheme(auth) => Authentication {
-            kind: match auth.authentication_type.as_str() {
-                "awsv4" => AuthenticationKind::AwsV4,
-                "basic" => AuthenticationKind::Basic,
-                "wsse" => AuthenticationKind::Wsse,
-                "bearer" => AuthenticationKind::Bearer,
-                "digest" => AuthenticationKind::Digest,
-                "ntlm" => AuthenticationKind::Ntlm,
-                "apikey" => AuthenticationKind::ApiKey,
-                "oauth1" => AuthenticationKind::OAuth1,
-                "oauth2" => AuthenticationKind::OAuth2,
-                other => AuthenticationKind::Other(other.to_owned()),
-            },
+            kind: authentication_kind(&auth.authentication_type),
             properties: auth
                 .properties
                 .into_iter()
                 .map(|(name, value)| (name, authentication_value(value)))
                 .collect(),
         },
-    })
+    }
+}
+
+fn inherit_authentication_kind(value: String) -> AuthenticationKind {
+    if value == "inherit" {
+        AuthenticationKind::Inherit
+    } else {
+        AuthenticationKind::Other(value)
+    }
+}
+
+const BUILTIN_AUTHENTICATION_KINDS: &[(&str, AuthenticationKind)] = &[
+    ("awsv4", AuthenticationKind::AwsV4),
+    ("basic", AuthenticationKind::Basic),
+    ("wsse", AuthenticationKind::Wsse),
+    ("bearer", AuthenticationKind::Bearer),
+    ("digest", AuthenticationKind::Digest),
+    ("ntlm", AuthenticationKind::Ntlm),
+    ("apikey", AuthenticationKind::ApiKey),
+    ("oauth1", AuthenticationKind::OAuth1),
+    ("oauth2", AuthenticationKind::OAuth2),
+];
+
+fn authentication_kind(value: &str) -> AuthenticationKind {
+    BUILTIN_AUTHENTICATION_KINDS
+        .iter()
+        .find_map(|(name, kind)| (*name == value).then(|| kind.clone()))
+        .unwrap_or_else(|| AuthenticationKind::Other(value.to_owned()))
 }
 
 fn authentication_value(value: Value) -> AuthenticationValue {
+    match value {
+        Value::Sequence(values) => {
+            AuthenticationValue::Sequence(values.into_iter().map(authentication_value).collect())
+        }
+        Value::Mapping(values) => authentication_object_value(values),
+        Value::Tagged(value) => authentication_value(value.value),
+        scalar => authentication_scalar_value(scalar),
+    }
+}
+
+fn authentication_object_value(values: serde_yaml_ng::Mapping) -> AuthenticationValue {
+    AuthenticationValue::Object(
+        values
+            .into_iter()
+            .filter_map(|(name, value)| {
+                name.as_str()
+                    .map(str::to_owned)
+                    .map(|name| (name, authentication_value(value)))
+            })
+            .collect(),
+    )
+}
+
+fn authentication_scalar_value(value: Value) -> AuthenticationValue {
     match value {
         Value::Null => AuthenticationValue::Null,
         Value::Bool(value) => AuthenticationValue::Boolean(value),
         Value::Number(value) => AuthenticationValue::Number(value.to_string()),
         Value::String(value) => AuthenticationValue::String(value),
-        Value::Sequence(values) => {
-            AuthenticationValue::Sequence(values.into_iter().map(authentication_value).collect())
-        }
-        Value::Mapping(values) => AuthenticationValue::Object(
-            values
-                .into_iter()
-                .filter_map(|(name, value)| {
-                    name.as_str()
-                        .map(str::to_owned)
-                        .map(|name| (name, authentication_value(value)))
-                })
-                .collect(),
-        ),
-        Value::Tagged(value) => authentication_value(value.value),
+        _ => AuthenticationValue::String(String::new()),
     }
 }
 
@@ -783,44 +821,284 @@ fn project_item(value: Value) -> Result<Option<CollectionItem>, serde_yaml_ng::E
     let kind: ItemKindDocument = serde_yaml_ng::from_value(value.clone())?;
 
     match kind.info.item_type.as_deref() {
-        Some("folder") => {
-            let item: ItemDocument = serde_yaml_ng::from_value(value)?;
-            Ok(Some(CollectionItem::Folder(Folder {
-                metadata: item.info.into_domain(),
-                items: project_items(item.items)?,
-            })))
-        }
-        Some("http") => {
-            let item: ItemDocument = serde_yaml_ng::from_value(value)?;
-            let settings = item.settings.into_domain()?;
-            let http = item.http.unwrap_or_default();
-            let body = http.body.map(project_request_body).transpose()?.flatten();
-            let authentication = http.auth.map(project_authentication).transpose()?;
-            let mut query_parameters = Vec::new();
-            let mut path_parameters = Vec::new();
-            for parameter in http.params {
-                match parameter.parameter_type.as_str() {
-                    "query" => query_parameters.push(parameter.into_domain()),
-                    "path" => path_parameters.push(parameter.into_domain()),
-                    _ => {}
-                }
-            }
-            Ok(Some(CollectionItem::HttpRequest(Box::new(HttpRequest {
-                metadata: item.info.into_domain(),
-                method: http.method,
-                url: http.url,
-                headers: http
-                    .headers
-                    .into_iter()
-                    .map(HeaderDocument::into_domain)
-                    .collect(),
-                query_parameters,
-                path_parameters,
-                body,
-                authentication,
-                settings,
-            }))))
-        }
+        Some("folder") => project_folder_item(value).map(Some),
+        Some("http") => project_http_item(value).map(Some),
         _ => Ok(None),
+    }
+}
+
+fn project_folder_item(value: Value) -> Result<CollectionItem, serde_yaml_ng::Error> {
+    let item: ItemDocument = serde_yaml_ng::from_value(value)?;
+    Ok(CollectionItem::Folder(Folder {
+        metadata: item.info.into_domain(),
+        items: project_items(item.items)?,
+    }))
+}
+
+fn project_http_item(value: Value) -> Result<CollectionItem, serde_yaml_ng::Error> {
+    let item: ItemDocument = serde_yaml_ng::from_value(value)?;
+    let settings = item.settings.into_domain()?;
+    let HttpDetailsDocument {
+        method,
+        url,
+        headers,
+        params,
+        body,
+        auth,
+    } = item.http.unwrap_or_default();
+    let (query_parameters, path_parameters) = project_parameters(params);
+    let (body, authentication) = project_http_payload(body, auth)?;
+    Ok(CollectionItem::HttpRequest(Box::new(HttpRequest {
+        metadata: item.info.into_domain(),
+        method,
+        url,
+        headers: headers
+            .into_iter()
+            .map(HeaderDocument::into_domain)
+            .collect(),
+        query_parameters,
+        path_parameters,
+        body,
+        authentication,
+        settings,
+    })))
+}
+
+fn project_parameters(
+    params: Vec<ParameterDocument>,
+) -> (Vec<QueryParameter>, Vec<QueryParameter>) {
+    let mut query_parameters = Vec::new();
+    let mut path_parameters = Vec::new();
+    for parameter in params {
+        match parameter.parameter_type.as_str() {
+            "query" => query_parameters.push(parameter.into_domain()),
+            "path" => path_parameters.push(parameter.into_domain()),
+            _ => {}
+        }
+    }
+    (query_parameters, path_parameters)
+}
+
+fn project_http_payload(
+    body: Option<Value>,
+    auth: Option<Value>,
+) -> Result<(Option<RequestBody>, Option<Authentication>), serde_yaml_ng::Error> {
+    let body = body.map(project_request_body).transpose()?.flatten();
+    let authentication = auth.map(project_authentication).transpose()?;
+    Ok((body, authentication))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_error_exposes_source_and_message() {
+        let error = parse("[").unwrap_err();
+        assert!(error.to_string().contains("invalid OpenCollection YAML"));
+        assert!(StdError::source(&error).is_some());
+    }
+
+    #[test]
+    fn request_timeout_parser_covers_valid_and_invalid_values() {
+        assert_eq!(parse_request_timeout(None).unwrap(), None);
+        let inherit = Value::String("inherit".to_owned());
+        assert_eq!(parse_request_timeout(Some(inherit)).unwrap(), None);
+        assert!(
+            parse_request_timeout(Some(Value::Number(1500.into())))
+                .unwrap()
+                .is_some()
+        );
+        let negative = parse_request_timeout(Some(Value::Number((-1).into())))
+            .unwrap_err()
+            .to_string();
+        assert!(negative.contains("finite non-negative"), "{negative}");
+        for invalid in [Value::Bool(true), Value::String("bogus".to_owned())] {
+            let message = parse_request_timeout(Some(invalid))
+                .unwrap_err()
+                .to_string();
+            assert!(message.contains("milliseconds or 'inherit'"), "{message}");
+        }
+        let huge: Value = serde_yaml_ng::from_str("1e30").unwrap();
+        let huge_message = parse_timeout_number_for_test(huge).unwrap_err().to_string();
+        assert!(huge_message.contains("too large"), "{huge_message}");
+        let nan: Value = serde_yaml_ng::from_str(".nan").unwrap();
+        let nan_message = parse_timeout_number_for_test(nan).unwrap_err().to_string();
+        assert!(nan_message.contains("finite non-negative"), "{nan_message}");
+    }
+
+    fn parse_timeout_number_for_test(
+        value: Value,
+    ) -> Result<Option<Duration>, serde_yaml_ng::Error> {
+        if let Value::Number(number) = value {
+            parse_timeout_number(&number)
+        } else {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn parsing_covers_typed_variants_and_unknown_items() {
+        let source = concat!(
+            "opencollection: 1.0.0\n",
+            "info: { name: Shapes }\n",
+            "bundled: true\n",
+            "config:\n",
+            "  environments:\n",
+            "    - name: dev\n",
+            "      variables:\n",
+            "        - name: typed\n",
+            "          value:\n",
+            "            - title: T\n",
+            "              value: { type: number, data: \"1\" }\n",
+            "items:\n",
+            "  - info: { name: Unsupported }\n",
+            "    x: 1\n",
+        );
+        let parsed = parse(source).unwrap();
+        let collection = parsed.collection();
+        assert!(collection.items.is_empty());
+        let environment = collection.environments.first().unwrap();
+        let Some(EnvironmentVariable::Plain(variable)) = environment.variables.first() else {
+            unreachable!("variable should be plain");
+        };
+        assert!(matches!(
+            variable.value,
+            Some(VariableValueSet::Variants(ref variants))
+                if matches!(
+                    variants.first().map(|variant| &variant.value),
+                    Some(VariableValue::Typed { .. })
+                )
+        ));
+    }
+
+    #[test]
+    fn parsing_covers_xml_and_sparql_bodies() {
+        let source = concat!(
+            "opencollection: 1.0.0\n",
+            "info: { name: Bodies }\n",
+            "bundled: true\n",
+            "items:\n",
+            "  - info: { type: http, name: xml }\n",
+            "    http: { method: POST, body: { type: xml, data: \"<a/>\" } }\n",
+            "  - info: { type: http, name: sparql }\n",
+            "    http: { method: POST, body: { type: sparql, data: SELECT } }\n",
+        );
+        let parsed = parse(source).unwrap();
+        let collection = parsed.collection();
+        assert_eq!(collection.items.len(), 2);
+        let Some(CollectionItem::HttpRequest(first)) = collection.items.first() else {
+            unreachable!("first item should be a request");
+        };
+        assert!(matches!(
+            first.body,
+            Some(RequestBody::Single(Body::Raw(RawBody {
+                kind: RawBodyKind::Xml,
+                ..
+            })))
+        ));
+        let Some(CollectionItem::HttpRequest(second)) = collection.items.get(1) else {
+            unreachable!("second item should be a request");
+        };
+        assert!(matches!(
+            second.body,
+            Some(RequestBody::Single(Body::Raw(RawBody {
+                kind: RawBodyKind::Sparql,
+                ..
+            })))
+        ));
+    }
+
+    fn authentication_fixture_kinds() -> Result<Vec<AuthenticationKind>, String> {
+        let mut source =
+            String::from("opencollection: 1.0.0\ninfo: { name: Auth }\nbundled: true\nitems:\n");
+        for (index, kind) in [
+            "inherit", "awsv4", "basic", "wsse", "bearer", "digest", "ntlm", "apikey", "oauth1",
+            "oauth2", "future",
+        ]
+        .iter()
+        .enumerate()
+        {
+            source.push_str(&format!(
+                "  - info: {{ type: http, name: r{index} }}\n    http: {{ method: GET, auth: {{ type: {kind} }} }}\n"
+            ));
+        }
+        source.push_str(
+            "  - info: { type: http, name: inherit-kind }\n    http: { method: GET, auth: inherit }\n",
+        );
+        source.push_str(
+            "  - info: { type: http, name: other-kind }\n    http: { method: GET, auth: custom-scheme }\n",
+        );
+        let parsed = parse(&source).map_err(|error| error.to_string())?;
+        Ok(parsed
+            .collection()
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                CollectionItem::HttpRequest(request) => request
+                    .authentication
+                    .as_ref()
+                    .map(|auth| auth.kind.clone()),
+                _ => None,
+            })
+            .collect())
+    }
+
+    #[test]
+    fn parsing_covers_builtin_authentication_schemes() {
+        let kinds = authentication_fixture_kinds().unwrap();
+        assert_eq!(kinds.len(), 13);
+        for expected in [
+            AuthenticationKind::AwsV4,
+            AuthenticationKind::Basic,
+            AuthenticationKind::Wsse,
+            AuthenticationKind::Bearer,
+            AuthenticationKind::Digest,
+            AuthenticationKind::Ntlm,
+            AuthenticationKind::ApiKey,
+            AuthenticationKind::OAuth1,
+            AuthenticationKind::OAuth2,
+        ] {
+            assert!(kinds.contains(&expected), "{expected:?}");
+        }
+    }
+
+    #[test]
+    fn parsing_covers_inherit_and_other_authentication_kinds() {
+        let kinds = authentication_fixture_kinds().unwrap();
+        assert!(kinds.contains(&AuthenticationKind::Inherit));
+        assert!(kinds.contains(&AuthenticationKind::Other("future".to_owned())));
+        assert!(kinds.contains(&AuthenticationKind::Other("custom-scheme".to_owned())));
+    }
+
+    #[test]
+    fn authentication_values_cover_scalars_sequences_objects_and_tags() {
+        assert_eq!(authentication_value(Value::Null), AuthenticationValue::Null);
+        assert_eq!(
+            authentication_value(Value::Bool(true)),
+            AuthenticationValue::Boolean(true)
+        );
+        assert_eq!(
+            authentication_value(Value::Number(7.into())),
+            AuthenticationValue::Number("7".to_owned())
+        );
+        let sequence = Value::Sequence(vec![Value::String("a".to_owned())]);
+        let expected =
+            AuthenticationValue::Sequence(vec![AuthenticationValue::String("a".to_owned())]);
+        assert_eq!(authentication_value(sequence), expected);
+        let tagged: Value = serde_yaml_ng::from_str("!custom value").unwrap();
+        assert_eq!(
+            authentication_value(tagged),
+            AuthenticationValue::String("value".to_owned())
+        );
+        let mut mapping = serde_yaml_ng::Mapping::new();
+        mapping.insert(Value::Number(1.into()), Value::String("skip".to_owned()));
+        mapping.insert(Value::String("ok".to_owned()), Value::Bool(true));
+        let rendered = authentication_value(Value::Mapping(mapping));
+        assert!(matches!(
+            rendered,
+            AuthenticationValue::Object(ref values)
+                if values.len() == 1 && values.get("ok") == Some(&AuthenticationValue::Boolean(true))
+        ));
     }
 }

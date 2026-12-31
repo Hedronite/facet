@@ -1,7 +1,5 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
+//! Repository and structure persistence integration tests.
+
 use std::fs;
 
 use probe_core::{
@@ -10,8 +8,9 @@ use probe_core::{
     QueryParameter, RequestBody, RequestUpdate, resolve_environment,
 };
 use probe_opencollection::{
-    CreateError, SaveError, StructureError, StructureOperation, create_bundled_workspace,
-    create_bundled_workspace_from_collection, load_workspace, load_workspace_from_str,
+    CreateError, LoadedWorkspace, ReplacePolicy, SaveError, StructureError, StructureOperation,
+    create_bundled_workspace, create_bundled_workspace_from_collection, load_workspace,
+    load_workspace_from_str,
 };
 
 mod support;
@@ -36,7 +35,7 @@ fn bundled_directory_loads_opencollection_file_and_unbundled_root_stays_director
         "opencollection: 1.0.0\ninfo: { name: Bundled }\nbundled: true\nitems: []\n",
     )
     .unwrap();
-    let loaded = load_workspace(&*bundled).expect("bundled directory should load");
+    let loaded = load_workspace(&*bundled).unwrap();
     assert_eq!(
         loaded
             .source_path()
@@ -53,7 +52,7 @@ fn bundled_directory_loads_opencollection_file_and_unbundled_root_stays_director
         "opencollection: 1.0.0\ninfo: { name: Unbundled }\nbundled: false\nitems: []\n",
     )
     .unwrap();
-    let loaded = load_workspace(&*unbundled).expect("unbundled root should load");
+    let loaded = load_workspace(&*unbundled).unwrap();
     assert_eq!(
         loaded
             .source_path()

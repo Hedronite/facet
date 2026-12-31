@@ -1,4 +1,4 @@
-use std::{fs, fs::OpenOptions, path::Path};
+use std::{fs, fs::OpenOptions, io, path::Path};
 
 #[cfg(any(unix, windows))]
 use fs4::FileExt;
@@ -6,16 +6,13 @@ use fs4::FileExt;
 use super::SaveError;
 
 pub(crate) struct SaveLock {
-    file: fs::File,
+    _file: fs::File,
 }
 
 impl SaveLock {
     pub(crate) fn acquire(destination: &Path) -> Result<Self, SaveError> {
         let directory = std::env::temp_dir().join("probe-persistence-locks");
-        fs::create_dir_all(&directory).map_err(|source| SaveError::Io {
-            path: destination.to_owned(),
-            source,
-        })?;
+        fs::create_dir_all(&directory).map_err(|source| lock_error(destination, source))?;
         let path = directory.join(format!("{:016x}.lock", stable_path_hash(destination)));
         let file = OpenOptions::new()
             .read(true)
@@ -23,16 +20,19 @@ impl SaveLock {
             .create(true)
             .truncate(false)
             .open(path)
-            .map_err(|source| SaveError::Io {
-                path: destination.to_owned(),
-                source,
-            })?;
+            .map_err(|source| lock_error(destination, source))?;
         #[cfg(any(unix, windows))]
-        FileExt::lock(&file).map_err(|source| SaveError::Io {
-            path: destination.to_owned(),
-            source,
-        })?;
-        Ok(Self { file })
+        FileExt::lock(&file).map_err(|source| lock_error(destination, source))?;
+        Ok(Self { _file: file })
+    }
+}
+
+// Lock acquisition maps directory creation, lock-file opening, and advisory
+// locking failures to the same SaveError::Io shape for callers.
+fn lock_error(destination: &Path, source: io::Error) -> SaveError {
+    SaveError::Io {
+        path: destination.to_owned(),
+        source,
     }
 }
 
@@ -67,9 +67,19 @@ fn stable_path_hash(path: &Path) -> u64 {
     hash
 }
 
-impl Drop for SaveLock {
-    fn drop(&mut self) {
-        #[cfg(any(unix, windows))]
-        let _ = FileExt::unlock(&self.file);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lock_error_and_acquire_round_trip() {
+        let error = lock_error(Path::new("dest.yml"), io::Error::other("denied"));
+        assert!(matches!(error, SaveError::Io { .. }));
+        let lock = SaveLock::acquire(Path::new("dest.yml")).unwrap();
+        drop(lock);
+        let first = stable_path_hash(Path::new("first.yml"));
+        let second = stable_path_hash(Path::new("second.yml"));
+        assert_ne!(first, second);
+        assert_eq!(first, stable_path_hash(Path::new("first.yml")));
     }
 }

@@ -13,7 +13,7 @@ use crate::{CliError, CommandOutput, WorkspaceInput, load};
 pub(crate) fn edit(
     input: &WorkspaceInput,
     operation_name: &str,
-    operation: StructureOperation,
+    operation: &StructureOperation,
     stdin: &mut impl Read,
 ) -> Result<CommandOutput, CliError> {
     let mut loaded = load(input, stdin)?;

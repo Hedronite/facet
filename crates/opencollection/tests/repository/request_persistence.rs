@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 use super::*;
 
 #[test]
@@ -41,8 +37,7 @@ fn creates_a_bundled_workspace_from_a_domain_collection_without_overwriting() {
 
 #[test]
 fn loads_bundled_file_with_structural_selectors() {
-    let loaded = load_workspace(fixture("phase1-bundled.yml"))
-        .expect("bundled workspace fixture should load");
+    let loaded = load_workspace(fixture("phase1-bundled.yml")).unwrap();
     let selectors: Vec<_> = loaded
         .requests()
         .iter()
@@ -50,9 +45,7 @@ fn loads_bundled_file_with_structural_selectors() {
         .collect();
 
     assert_eq!(selectors, ["items/0/items/0", "items/1"]);
-    let key = loaded
-        .request_key("items/0/items/0")
-        .expect("selector should resolve");
+    let key = loaded.request_key("items/0/items/0").unwrap();
     assert_eq!(
         loaded
             .workspace()
@@ -60,17 +53,14 @@ fn loads_bundled_file_with_structural_selectors() {
             .and_then(|request| request.metadata.name.as_deref()),
         Some("List pets")
     );
-    assert_eq!(loaded.folders()[0].selector(), "items/0");
-    assert_eq!(
-        loaded.folder_selector(loaded.folders()[0].key()),
-        Some("items/0")
-    );
+    let folder = loaded.folders().first().unwrap();
+    assert_eq!(folder.selector(), "items/0");
+    assert_eq!(loaded.folder_selector(folder.key()), Some("items/0"));
 }
 
 #[test]
 fn loads_unbundled_directory_with_relative_path_selectors() {
-    let loaded =
-        load_workspace(fixture("unbundled")).expect("unbundled workspace fixture should load");
+    let loaded = load_workspace(fixture("unbundled")).unwrap();
     let selectors: Vec<_> = loaded
         .requests()
         .iter()
@@ -80,16 +70,24 @@ fn loads_unbundled_directory_with_relative_path_selectors() {
     assert_eq!(selectors, ["health.yml", "users/list-users.yml"]);
     assert_eq!(loaded.workspace().request_count(), 2);
     assert_eq!(loaded.workspace().folder_count(), 1);
-    assert_eq!(loaded.folders()[0].selector(), "users");
-    assert_eq!(loaded.folder_key("users"), Some(loaded.folders()[0].key()));
+    let folder = loaded.folders().first().unwrap();
+    assert_eq!(folder.selector(), "users");
+    assert_eq!(loaded.folder_key("users"), Some(folder.key()));
     assert_eq!(loaded.workspace().environments().len(), 1);
-    assert_eq!(loaded.workspace().environments()[0].name, "development");
+    assert_eq!(
+        loaded
+            .workspace()
+            .environments()
+            .first()
+            .map(|environment| environment.name.as_str()),
+        Some("development")
+    );
 }
 
 #[test]
 fn unbundled_loader_preserves_valid_dot_probe_items() {
     let root = temporary_path("dot-probe-items");
-    copy_directory(&fixture("phase16-unbundled"), &root);
+    copy_directory(&fixture("phase16-unbundled"), &root).unwrap();
     let folder = root.join(".probe-visible");
     fs::create_dir(&folder).unwrap();
     fs::write(
@@ -114,17 +112,19 @@ fn unbundled_loader_preserves_valid_dot_probe_items() {
 
 #[test]
 fn bundled_selector_uses_source_position_when_unsupported_items_are_skipped() {
-    let loaded = load_workspace(fixture("phase3-bundled-selectors.yml"))
-        .expect("bundled selector fixture should load");
+    let loaded = load_workspace(fixture("phase3-bundled-selectors.yml")).unwrap();
 
     assert_eq!(loaded.requests().len(), 1);
-    assert_eq!(loaded.requests()[0].selector(), "items/1");
+    assert_eq!(
+        loaded.requests().first().map(|request| request.selector()),
+        Some("items/1")
+    );
 }
 
 #[test]
 fn loads_bundled_workspace_from_yaml_source() {
     let source = std::fs::read_to_string(fixture("phase1-bundled.yml")).unwrap();
-    let loaded = load_workspace_from_str(&source).expect("source workspace should load");
+    let loaded = load_workspace_from_str(&source).unwrap();
 
     let selectors: Vec<_> = loaded
         .requests()
@@ -138,7 +138,7 @@ fn loads_bundled_workspace_from_yaml_source() {
 fn bundled_update_save_reload_preserves_unknown_fields() {
     let path = temporary_path("bundled.yml");
     fs::copy(fixture("phase1-round-trip.yml"), &path).unwrap();
-    let mut loaded = load_workspace(&path).expect("workspace should load");
+    let mut loaded = load_workspace(&path).unwrap();
 
     loaded
         .update_request(
@@ -149,7 +149,7 @@ fn bundled_update_save_reload_preserves_unknown_fields() {
                 ..RequestUpdate::default()
             },
         )
-        .expect("request should save");
+        .unwrap();
     loaded
         .update_request(
             "items/0",
@@ -158,9 +158,9 @@ fn bundled_update_save_reload_preserves_unknown_fields() {
                 ..RequestUpdate::default()
             },
         )
-        .expect("a second update should use the refreshed source snapshot");
+        .unwrap();
 
-    let reloaded = load_workspace(&path).expect("saved workspace should reload");
+    let reloaded = load_workspace(&path).unwrap();
     let key = reloaded.request_key("items/0").unwrap();
     let request = reloaded.workspace().request(key).unwrap();
     assert_eq!(request.metadata.name.as_deref(), Some("Replace pet"));
@@ -178,17 +178,13 @@ fn bundled_update_save_reload_preserves_unknown_fields() {
     fs::remove_file(path).unwrap();
 }
 
-#[test]
-fn desktop_editable_fields_survive_a_prepared_save_and_reload() {
-    let path = temporary_path("desktop-fields.yml");
-    fs::copy(fixture("phase1-round-trip.yml"), &path).unwrap();
-    let mut loaded = load_workspace(&path).expect("workspace should load");
+fn desktop_update() -> RequestUpdate {
     let mut properties = std::collections::BTreeMap::new();
     properties.insert(
         "username".to_owned(),
         AuthenticationValue::String("probe".to_owned()),
     );
-    let update = RequestUpdate {
+    RequestUpdate {
         method: Some("PATCH".to_owned()),
         url: Some("https://api.example.com/pets/42".to_owned()),
         headers: Some(vec![Header {
@@ -218,34 +214,54 @@ fn desktop_editable_fields_survive_a_prepared_save_and_reload() {
             properties,
         })),
         ..RequestUpdate::default()
-    };
+    }
+}
 
-    let prepared = loaded
-        .prepare_request_save("items/0", update)
-        .expect("save should prepare");
-    let completed = prepared.execute().expect("save should execute");
-    loaded.complete_request_save(completed);
-
-    let reloaded = load_workspace(&path).expect("saved workspace should reload");
-    let request = reloaded
-        .workspace()
-        .request(reloaded.request_key("items/0").unwrap())
-        .unwrap();
-    assert_eq!(request.method.as_deref(), Some("PATCH"));
-    assert_eq!(request.headers[0].name, "X-Probe");
-    assert!(request.headers[0].disabled);
-    assert_eq!(request.query_parameters[0].name, "preview");
-    assert_eq!(request.path_parameters[0].name, "petId");
-    assert_eq!(request.path_parameters[0].value, "42");
-    assert!(matches!(
-        request.body,
-        Some(RequestBody::Single(Body::FormUrlEncoded(_)))
-    ));
+fn assert_desktop_request(request: &probe_core::HttpRequest) {
+    assert_eq!(request.method.as_deref(), Some("PATCH"), "method");
+    assert!(!request.headers.is_empty(), "missing header");
+    if let Some(header) = request.headers.first() {
+        assert_eq!(header.name, "X-Probe", "header name");
+        assert!(header.disabled, "header disabled");
+    }
+    assert!(!request.query_parameters.is_empty(), "missing query");
+    if let Some(query) = request.query_parameters.first() {
+        assert_eq!(query.name, "preview", "query name");
+    }
+    assert!(!request.path_parameters.is_empty(), "missing path");
+    if let Some(path) = request.path_parameters.first() {
+        assert_eq!(path.name, "petId", "path name");
+        assert_eq!(path.value, "42", "path value");
+    }
+    assert!(
+        matches!(
+            request.body,
+            Some(RequestBody::Single(Body::FormUrlEncoded(_)))
+        ),
+        "body shape"
+    );
     assert_eq!(
         request.authentication.as_ref().map(|auth| &auth.kind),
-        Some(&AuthenticationKind::Basic)
+        Some(&AuthenticationKind::Basic),
+        "authentication kind"
     );
+}
 
+#[test]
+fn desktop_editable_fields_survive_a_prepared_save_and_reload() {
+    let path = temporary_path("desktop-fields.yml");
+    fs::copy(fixture("phase1-round-trip.yml"), &path).unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let prepared = loaded
+        .prepare_request_save("items/0", desktop_update())
+        .unwrap();
+    let completed = prepared.execute().unwrap();
+    loaded.complete_request_save(completed);
+
+    let reloaded = load_workspace(&path).unwrap();
+    let key = reloaded.request_key("items/0").unwrap();
+    let request = reloaded.workspace().request(key).unwrap();
+    assert_desktop_request(request);
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("vendor.example"));
     assert!(saved.contains("description: Payload media type"));
@@ -302,7 +318,7 @@ fn every_supported_body_and_authentication_shape_survives_desktop_style_saves() 
 fn updates_a_nested_bundled_request_by_structural_locator() {
     let path = temporary_path("nested-bundled.yml");
     fs::copy(fixture("phase1-bundled.yml"), &path).unwrap();
-    let mut loaded = load_workspace(&path).expect("workspace should load");
+    let mut loaded = load_workspace(&path).unwrap();
 
     loaded
         .update_request(
@@ -312,9 +328,9 @@ fn updates_a_nested_bundled_request_by_structural_locator() {
                 ..RequestUpdate::default()
             },
         )
-        .expect("nested request should save");
+        .unwrap();
 
-    let reloaded = load_workspace(&path).expect("saved workspace should reload");
+    let reloaded = load_workspace(&path).unwrap();
     let key = reloaded.request_key("items/0/items/0").unwrap();
     assert_eq!(
         reloaded
@@ -347,7 +363,7 @@ fn unbundled_update_preserves_request_extensions() {
         ),
     )
     .unwrap();
-    let mut loaded = load_workspace(&root).expect("workspace should load");
+    let mut loaded = load_workspace(&root).unwrap();
 
     loaded
         .update_request(
@@ -357,9 +373,9 @@ fn unbundled_update_preserves_request_extensions() {
                 ..RequestUpdate::default()
             },
         )
-        .expect("request should save");
+        .unwrap();
 
-    let reloaded = load_workspace(&root).expect("saved workspace should reload");
+    let reloaded = load_workspace(&root).unwrap();
     let key = reloaded.request_key("health.yml").unwrap();
     assert_eq!(
         reloaded
@@ -378,7 +394,7 @@ fn unbundled_update_preserves_request_extensions() {
 fn refuses_to_overwrite_an_externally_modified_document() {
     let path = temporary_path("conflict.yml");
     fs::copy(fixture("phase1-round-trip.yml"), &path).unwrap();
-    let mut loaded = load_workspace(&path).expect("workspace should load");
+    let mut loaded = load_workspace(&path).unwrap();
     let mut external = fs::read_to_string(&path).unwrap();
     external.push_str("external: true\n");
     fs::write(&path, &external).unwrap();
@@ -391,7 +407,7 @@ fn refuses_to_overwrite_an_externally_modified_document() {
                 ..RequestUpdate::default()
             },
         )
-        .expect_err("external modification should be rejected");
+        .unwrap_err();
 
     assert!(matches!(error, SaveError::ConcurrentModification(_)));
     assert_eq!(fs::read_to_string(&path).unwrap(), external);
@@ -488,4 +504,66 @@ fn rejects_a_bundled_flag_that_disagrees_with_the_source_kind() {
         error,
         probe_opencollection::LoadError::InvalidMode { .. }
     ));
+}
+
+#[test]
+fn rejects_empty_and_missing_request_updates() {
+    let path = temporary_path("empty-update.yml");
+    fs::copy(fixture("phase1-round-trip.yml"), &path).unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let empty = loaded
+        .update_request("items/0", &RequestUpdate::default())
+        .unwrap_err();
+    assert!(matches!(empty, SaveError::EmptyUpdate));
+    let missing = loaded
+        .update_request(
+            "items/99",
+            &RequestUpdate {
+                name: Some("Missing".to_owned()),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(missing, SaveError::RequestNotFound(_)));
+    let prepare_empty = loaded
+        .prepare_request_save("items/0", RequestUpdate::default())
+        .unwrap_err();
+    assert!(matches!(prepare_empty, SaveError::EmptyUpdate));
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn rejects_read_only_and_missing_prepared_request_updates() {
+    let source = fs::read_to_string(fixture("phase1-round-trip.yml")).unwrap();
+    let mut memory = load_workspace_from_str(&source).unwrap();
+    let read_only = memory
+        .update_request(
+            "items/0",
+            &RequestUpdate {
+                name: Some("Read only".to_owned()),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(read_only, SaveError::ReadOnlySource));
+    let prepare_read_only = memory
+        .prepare_request_save(
+            "items/0",
+            RequestUpdate {
+                name: Some("Read only".to_owned()),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(prepare_read_only, SaveError::ReadOnlySource));
+    let prepare_missing = memory
+        .prepare_request_save(
+            "items/99",
+            RequestUpdate {
+                name: Some("Missing".to_owned()),
+                ..RequestUpdate::default()
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(prepare_missing, SaveError::RequestNotFound(_)));
 }

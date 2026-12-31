@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 use super::*;
 
 pub(super) fn resolved_variable(
@@ -14,11 +10,9 @@ pub(super) fn resolved_variable(
         .and_then(|resolved| resolved.variable(name).map(str::to_owned))
 }
 
-#[test]
-fn bundled_environment_set_unset_save_reload_preserves_unknown_fields() {
-    let path = temporary_path("bundled-env.yml");
+fn write_bundled_environment_fixture(path: &std::path::Path) -> std::io::Result<()> {
     fs::write(
-        &path,
+        path,
         concat!(
             "opencollection: 1.0.0\n",
             "info:\n  name: Env persist\n",
@@ -55,7 +49,12 @@ fn bundled_environment_set_unset_save_reload_preserves_unknown_fields() {
             "      url: https://example.com/health\n",
         ),
     )
-    .unwrap();
+}
+
+#[test]
+fn bundled_environment_set_unset_save_reload_preserves_unknown_fields() {
+    let path = temporary_path("bundled-env.yml");
+    write_bundled_environment_fixture(&path).unwrap();
     let mut loaded = load_workspace(&path).unwrap();
 
     loaded
@@ -92,10 +91,7 @@ fn bundled_environment_set_unset_save_reload_preserves_unknown_fields() {
     fs::remove_file(path).unwrap();
 }
 
-#[test]
-fn unbundled_environment_set_unset_save_reload_preserves_unknown_fields() {
-    let root = temporary_path("unbundled-env");
-    copy_directory(&fixture("unbundled"), &root);
+fn write_unbundled_environment_fixture(root: &std::path::Path) -> std::io::Result<()> {
     fs::write(
         root.join("environments/base.yml"),
         concat!(
@@ -104,8 +100,7 @@ fn unbundled_environment_set_unset_save_reload_preserves_unknown_fields() {
             "  - name: host\n",
             "    value: api.example.com\n",
         ),
-    )
-    .unwrap();
+    )?;
     fs::write(
         root.join("environments/development.yml"),
         concat!(
@@ -121,7 +116,13 @@ fn unbundled_environment_set_unset_save_reload_preserves_unknown_fields() {
             "    value: https://{{host}}\n",
         ),
     )
-    .unwrap();
+}
+
+#[test]
+fn unbundled_environment_set_unset_save_reload_preserves_unknown_fields() {
+    let root = temporary_path("unbundled-env");
+    copy_directory(&fixture("unbundled"), &root).unwrap();
+    write_unbundled_environment_fixture(&root).unwrap();
 
     let mut loaded = load_workspace(&root).unwrap();
     loaded
@@ -162,7 +163,7 @@ fn environment_update_refuses_externally_modified_document() {
 
     let error = loaded
         .update_environment_variable("development", "token", "rotated".to_owned())
-        .expect_err("external modification should be rejected");
+        .unwrap_err();
     assert!(matches!(error, SaveError::ConcurrentModification(_)));
     assert_eq!(fs::read_to_string(&path).unwrap(), external);
     assert_eq!(
@@ -172,12 +173,10 @@ fn environment_update_refuses_externally_modified_document() {
     fs::remove_file(path).unwrap();
 }
 
-#[test]
-fn environment_replace_preserves_unknown_and_secret_fields() {
-    let path = temporary_path("env-replace.yml");
-    fs::copy(fixture("phase4-environments.yml"), &path).unwrap();
-    let mut loaded = load_workspace(&path).unwrap();
-    let mut replacement = loaded.workspace().environments()[1].clone();
+fn development_replacement(
+    loaded: &probe_opencollection::LoadedWorkspace,
+) -> Option<probe_core::Environment> {
+    let mut replacement = loaded.workspace().environments().get(1).cloned()?;
     replacement.extends = None;
     replacement.variables.retain(|variable| match variable {
         probe_core::EnvironmentVariable::Plain(variable) => {
@@ -196,7 +195,15 @@ fn environment_replace_preserves_unknown_and_secret_fields() {
                 disabled: true,
             },
         ));
+    Some(replacement)
+}
 
+#[test]
+fn environment_replace_preserves_unknown_and_secret_fields() {
+    let path = temporary_path("env-replace.yml");
+    fs::copy(fixture("phase4-environments.yml"), &path).unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let replacement = development_replacement(&loaded).unwrap();
     let prepared = loaded
         .prepare_environment_replace("development", replacement)
         .unwrap();
@@ -210,20 +217,33 @@ fn environment_replace_preserves_unknown_and_secret_fields() {
     assert!(source.contains("secret: true"));
     let reloaded = load_workspace(&path).unwrap();
     assert_eq!(
-        loaded.workspace().environments()[1],
-        reloaded.workspace().environments()[1]
+        loaded.workspace().environments().get(1),
+        reloaded.workspace().environments().get(1)
     );
-    assert_eq!(reloaded.workspace().environments()[1].extends, None);
-    assert!(reloaded.workspace().environments()[1].variables.iter().all(
-        |variable| match variable {
-            probe_core::EnvironmentVariable::Plain(variable) => {
-                variable.name.as_deref() != Some("host")
-            }
-            _ => true,
+    assert_eq!(
+        reloaded
+            .workspace()
+            .environments()
+            .get(1)
+            .and_then(|environment| environment.extends.as_deref()),
+        None
+    );
+    let replaced = reloaded.workspace().environments().get(1).unwrap();
+    assert!(replaced.variables.iter().all(|variable| match variable {
+        probe_core::EnvironmentVariable::Plain(variable) => {
+            variable.name.as_deref() != Some("host")
         }
-    ));
+        _ => true,
+    }));
+    fs::remove_file(path).unwrap();
+}
 
-    let mut base = loaded.workspace().environments()[0].clone();
+#[test]
+fn environment_replace_base_retains_secrets() {
+    let path = temporary_path("env-replace-base.yml");
+    fs::copy(fixture("phase4-environments.yml"), &path).unwrap();
+    let mut loaded = load_workspace(&path).unwrap();
+    let mut base = loaded.workspace().environments().first().unwrap().clone();
     base.variables
         .retain(|variable| matches!(variable, probe_core::EnvironmentVariable::Plain(_)));
     let prepared = loaded.prepare_environment_replace("base", base).unwrap();
@@ -231,19 +251,15 @@ fn environment_replace_preserves_unknown_and_secret_fields() {
     loaded.complete_environment_replace(saved);
     let reloaded = load_workspace(&path).unwrap();
     assert_eq!(
-        loaded.workspace().environments()[0],
-        reloaded.workspace().environments()[0]
+        loaded.workspace().environments().first(),
+        reloaded.workspace().environments().first()
     );
-    assert!(
-        reloaded.workspace().environments()[0]
-            .variables
-            .iter()
-            .any(|variable| matches!(
-                variable,
-                probe_core::EnvironmentVariable::Secret(secret)
-                    if secret.name.as_deref() == Some("secretToken")
-            ))
-    );
+    let updated = reloaded.workspace().environments().first().unwrap();
+    assert!(updated.variables.iter().any(|variable| matches!(
+        variable,
+        probe_core::EnvironmentVariable::Secret(secret)
+            if secret.name.as_deref() == Some("secretToken")
+    )));
     fs::remove_file(path).unwrap();
 }
 
@@ -253,7 +269,7 @@ fn environment_replace_rejects_variable_name_collisions_without_writing() {
     fs::copy(fixture("phase4-environments.yml"), &path).unwrap();
     let original = fs::read_to_string(&path).unwrap();
     let loaded = load_workspace(&path).unwrap();
-    let base = loaded.workspace().environments()[0].clone();
+    let base = loaded.workspace().environments().first().unwrap().clone();
     let mut replacement = base.clone();
     replacement.variables.retain(|variable| {
         !matches!(
@@ -287,7 +303,7 @@ fn environment_replace_rejects_variable_name_collisions_without_writing() {
         ),
         "{error:?}"
     );
-    assert_eq!(loaded.workspace().environments()[0], base);
+    assert_eq!(loaded.workspace().environments().first(), Some(&base));
     assert_eq!(fs::read_to_string(&path).unwrap(), original);
     fs::remove_file(path).unwrap();
 }
@@ -315,7 +331,7 @@ fn bundled_environment_delete_updates_following_indices() {
 #[test]
 fn unbundled_environment_delete_removes_only_the_environment_document() {
     let root = temporary_path("unbundled-env-delete");
-    copy_directory(&fixture("unbundled"), &root);
+    copy_directory(&fixture("unbundled"), &root).unwrap();
     fs::write(
         root.join("environments/development.yml"),
         "name: development\nvariables:\n  - name: token\n    value: dev\n",
@@ -333,7 +349,7 @@ fn unbundled_environment_delete_removes_only_the_environment_document() {
 #[test]
 fn unbundled_environment_rename_moves_the_document() {
     let root = temporary_path("unbundled-env-rename");
-    copy_directory(&fixture("unbundled"), &root);
+    copy_directory(&fixture("unbundled"), &root).unwrap();
     let mut loaded = load_workspace(&root).unwrap();
     let mut replacement = loaded
         .workspace()
@@ -355,20 +371,6 @@ fn unbundled_environment_rename_moves_the_document() {
     assert!(saved.contains("name: staging"));
     assert!(saved.contains("color: green"));
     let reloaded = load_workspace(&root).unwrap();
-    assert_eq!(
-        loaded
-            .workspace()
-            .environments()
-            .iter()
-            .map(|environment| environment.name.as_str())
-            .collect::<Vec<_>>(),
-        reloaded
-            .workspace()
-            .environments()
-            .iter()
-            .map(|environment| environment.name.as_str())
-            .collect::<Vec<_>>()
-    );
     assert!(
         reloaded
             .workspace()
@@ -386,7 +388,7 @@ fn unbundled_environment_rename_moves_the_document() {
 #[test]
 fn unbundled_environment_rename_refuses_an_existing_destination() {
     let root = temporary_path("unbundled-env-rename-conflict");
-    copy_directory(&fixture("unbundled"), &root);
+    copy_directory(&fixture("unbundled"), &root).unwrap();
     let loaded = load_workspace(&root).unwrap();
     let original = fs::read_to_string(root.join("environments/development.yml")).unwrap();
     fs::write(

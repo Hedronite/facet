@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 use super::environment_persistence::resolved_variable;
 use super::*;
 
@@ -10,7 +6,7 @@ fn create_bundled_workspace_handles_successful_creation_variants() {
     let directory = temporary_path("created");
     fs::create_dir(&directory).unwrap();
     let path = directory.join("pets.yml");
-    let loaded = create_bundled_workspace(&path, None, false).expect("collection should create");
+    let loaded = create_bundled_workspace(&path, None, ReplacePolicy::RefuseExisting).unwrap();
 
     assert_eq!(loaded.workspace().metadata().name.as_deref(), Some("pets"));
     assert_eq!(loaded.workspace().request_count(), 0);
@@ -18,7 +14,7 @@ fn create_bundled_workspace_handles_successful_creation_variants() {
     assert!(loaded.workspace().environments().is_empty());
     assert!(!loaded.uses_path_locators());
 
-    let reloaded = load_workspace(&path).expect("created collection should reload");
+    let reloaded = load_workspace(&path).unwrap();
     assert_eq!(
         reloaded.workspace().metadata().name.as_deref(),
         Some("pets")
@@ -27,12 +23,15 @@ fn create_bundled_workspace_handles_successful_creation_variants() {
     assert!(source.contains("opencollection: 1.0.0"));
     assert!(source.contains("bundled: true"));
     fs::remove_dir_all(directory).unwrap();
+}
 
+#[test]
+fn create_bundled_workspace_handles_names_extensions_and_nested_parents() {
     let path = temporary_path("untitled");
     let created = path.with_extension("yml");
-    let loaded = create_bundled_workspace(&path, Some(" Pet Store "), false)
-        .expect("collection should create");
-
+    let loaded =
+        create_bundled_workspace(&path, Some(" Pet Store "), ReplacePolicy::RefuseExisting)
+            .unwrap();
     assert_eq!(
         loaded.workspace().metadata().name.as_deref(),
         Some("Pet Store")
@@ -42,10 +41,9 @@ fn create_bundled_workspace_handles_successful_creation_variants() {
 
     let path = temporary_path("true.yml");
     let loaded =
-        create_bundled_workspace(&path, Some("true"), false).expect("collection should create");
-
+        create_bundled_workspace(&path, Some("true"), ReplacePolicy::RefuseExisting).unwrap();
     assert_eq!(loaded.workspace().metadata().name.as_deref(), Some("true"));
-    let reloaded = load_workspace(&path).expect("quoted name should reload");
+    let reloaded = load_workspace(&path).unwrap();
     assert_eq!(
         reloaded.workspace().metadata().name.as_deref(),
         Some("true")
@@ -53,8 +51,7 @@ fn create_bundled_workspace_handles_successful_creation_variants() {
     fs::remove_file(path).unwrap();
 
     let path = temporary_path("nested").join("api").join("collection.yml");
-    let loaded = create_bundled_workspace(&path, None, false).expect("collection should create");
-
+    let loaded = create_bundled_workspace(&path, None, ReplacePolicy::RefuseExisting).unwrap();
     assert_eq!(
         loaded.workspace().metadata().name.as_deref(),
         Some("collection")
@@ -67,12 +64,12 @@ fn create_bundled_workspace_handles_existing_paths() {
     let path = temporary_path("existing.yml");
     fs::write(&path, "keep me\n").unwrap();
 
-    let error = create_bundled_workspace(&path, None, false).unwrap_err();
+    let error = create_bundled_workspace(&path, None, ReplacePolicy::RefuseExisting).unwrap_err();
     assert!(matches!(error, CreateError::AlreadyExists(_)));
     assert_eq!(fs::read_to_string(&path).unwrap(), "keep me\n");
 
     let loaded =
-        create_bundled_workspace(&path, Some("Replaced"), true).expect("replace should succeed");
+        create_bundled_workspace(&path, Some("Replaced"), ReplacePolicy::ReplaceExisting).unwrap();
     assert_eq!(
         loaded.workspace().metadata().name.as_deref(),
         Some("Replaced")
@@ -81,8 +78,7 @@ fn create_bundled_workspace_handles_existing_paths() {
 
     let path = temporary_path("collection.yml");
     fs::create_dir(&path).unwrap();
-
-    let error = create_bundled_workspace(&path, None, false).unwrap_err();
+    let error = create_bundled_workspace(&path, None, ReplacePolicy::RefuseExisting).unwrap_err();
     assert!(matches!(error, CreateError::IsDirectory(_)));
     fs::remove_dir(path).unwrap();
 }
@@ -120,7 +116,7 @@ fn bundled_environment_create_save_reload_preserves_existing_environments() {
 #[test]
 fn bundled_environment_create_appends_to_empty_config() {
     let path = temporary_path("bundled-env-empty.yml");
-    create_bundled_workspace(&path, Some("Empty"), false).unwrap();
+    create_bundled_workspace(&path, Some("Empty"), ReplacePolicy::RefuseExisting).unwrap();
     let mut loaded = load_workspace(&path).unwrap();
 
     loaded
@@ -129,7 +125,14 @@ fn bundled_environment_create_appends_to_empty_config() {
 
     let reloaded = load_workspace(&path).unwrap();
     assert_eq!(reloaded.workspace().environments().len(), 1);
-    assert_eq!(reloaded.workspace().environments()[0].name, "production");
+    assert_eq!(
+        reloaded
+            .workspace()
+            .environments()
+            .first()
+            .map(|environment| environment.name.as_str()),
+        Some("production")
+    );
     let saved = fs::read_to_string(&path).unwrap();
     assert!(saved.contains("config:"));
     assert!(saved.contains("name: production"));
@@ -139,7 +142,7 @@ fn bundled_environment_create_appends_to_empty_config() {
 #[test]
 fn unbundled_environment_create_save_reload_creates_environment_file() {
     let root = temporary_path("unbundled-env-create");
-    copy_directory(&fixture("unbundled"), &root);
+    copy_directory(&fixture("unbundled"), &root).unwrap();
     fs::remove_file(root.join("environments/development.yml")).unwrap();
     let mut loaded = load_workspace(&root).unwrap();
     assert!(loaded.workspace().environments().is_empty());
@@ -157,7 +160,14 @@ fn unbundled_environment_create_save_reload_creates_environment_file() {
 
     let reloaded = load_workspace(&root).unwrap();
     assert_eq!(reloaded.workspace().environments().len(), 1);
-    assert_eq!(reloaded.workspace().environments()[0].name, "staging");
+    assert_eq!(
+        reloaded
+            .workspace()
+            .environments()
+            .first()
+            .map(|environment| environment.name.as_str()),
+        Some("staging")
+    );
     assert_eq!(
         resolved_variable(&reloaded, "staging", "baseUrl").as_deref(),
         Some("https://staging.example.com")
