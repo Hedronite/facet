@@ -1502,6 +1502,26 @@ mod tests {
     }
 
     #[test]
+    fn apply_request_update_applies_authentication_only_update() {
+        let mut document: Value = serde_yaml_ng::from_str("info: { name: A }\n").unwrap();
+        let authentication = probe_core::Authentication {
+            kind: probe_core::AuthenticationKind::Basic,
+            properties: BTreeMap::new(),
+        };
+        let update = RequestUpdate {
+            authentication: Some(Some(authentication)),
+            ..RequestUpdate::default()
+        };
+        apply_request_update(&mut document, &update).unwrap();
+        let auth = document
+            .get("http")
+            .and_then(|http| http.get("auth"))
+            .and_then(Value::as_mapping)
+            .unwrap();
+        assert_eq!(auth.get("type").and_then(Value::as_str), Some("basic"));
+    }
+
+    #[test]
     fn mutate_existing_document_reports_io_parse_and_conflict_errors() {
         let file = TestFile::new("mutate.yml");
         assert!(matches!(
