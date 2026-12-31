@@ -1,6 +1,6 @@
 use probe_core::{EnvironmentResolutionError, ImportDiagnostic};
 use probe_http::HttpError;
-use probe_opencollection::{CreateError, LoadError, SaveError, StructureError};
+use probe_opencollection::{CreateError, SaveError, StructureError};
 use probe_postman::PostmanImportError;
 use probe_yaak::YaakImportError;
 use serde_json::{Value, json};
@@ -257,6 +257,8 @@ pub(crate) fn import_diagnostic_json(diagnostic: &ImportDiagnostic) -> Value {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use probe_opencollection::LoadError;
 
     use super::*;
 
