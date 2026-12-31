@@ -1,26 +1,18 @@
-#![expect(
-    clippy::expect_used,
-    reason = "repository lookups stay valid inside the same mutation"
-)]
 // Modified by Hedronite on 2026-09-26: reworded the editor description for
 // the retired desktop surface (Apache-2.0 License, Section 4(b)).
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use atomic_write_file::AtomicWriteFile;
 use probe_core::{
-    CollectionItem, Environment, EnvironmentResolutionError, EnvironmentVariable, FolderKey,
-    RequestKey, RequestUpdate, Variable, VariableValue, VariableValueSet, VariableValueVariant,
-    Workspace, WorkspaceItemRef, validate_environments, validate_unique_variable_names,
+    Environment, EnvironmentResolutionError, EnvironmentVariable, FolderKey, RequestKey,
+    RequestUpdate, Variable, Workspace,
 };
 use serde_yaml_ng::Value;
-
-use super::{EnvironmentDocument, ParseError, parse, project_item};
 
 mod create;
 mod environment;
@@ -30,15 +22,23 @@ mod lock;
 mod new_file;
 mod yaml;
 
-use create::environment_value;
-pub use create::{create_bundled_workspace, create_bundled_workspace_from_collection};
-use environment::*;
+pub use create::{
+    ReplacePolicy, create_bundled_workspace, create_bundled_workspace_from_collection,
+};
+use environment::{
+    environment_replacement_with_retained_secrets, persist_bundled_environment_create,
+    persist_bundled_environment_delete, persist_environment_yaml,
+    persist_unbundled_environment_create, persist_unbundled_environment_delete,
+    persist_unbundled_environment_rename, unbundled_rename_destination,
+};
 pub use errors::{CreateError, LoadError, SaveError};
 pub(crate) use loading::relative_selector;
 pub use loading::{load_workspace, load_workspace_from_str};
 pub(crate) use lock::SaveLock;
-use new_file::{NewFileError, write_new_file};
-use yaml::*;
+use yaml::{
+    authentication_value, header_value, merge_parameters, merge_sequence_preserving,
+    request_body_value, set_optional, set_optional_merged, string_key,
+};
 
 /// A request and its repository-backed selector.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -139,6 +139,11 @@ impl LoadedWorkspace {
     }
 
     /// Updates a plain environment variable in the in-memory workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EnvironmentResolutionError`] if the environment or plain variable
+    /// does not exist or the variable name is invalid.
     pub fn set_environment_variable(
         &mut self,
         environment_name: &str,
@@ -154,6 +159,11 @@ impl LoadedWorkspace {
     /// The save is rejected if the source file no longer exactly matches the bytes
     /// loaded by this repository instance. On persistence failure, the in-memory
     /// environment remains updated so callers can report or retry the dirty state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the variable update is rejected or the workspace is
+    /// read-only, externally modified, or cannot be persisted.
     pub fn update_environment_variable(
         &mut self,
         environment_name: &str,
@@ -178,6 +188,11 @@ impl LoadedWorkspace {
     }
 
     /// Removes a variable from the named environment and atomically persists the document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the variable cannot be removed or the workspace is
+    /// read-only, externally modified, or cannot be persisted.
     pub fn unset_environment_variable(
         &mut self,
         environment_name: &str,
@@ -195,12 +210,18 @@ impl LoadedWorkspace {
     }
 
     /// Creates a new environment in memory and atomically persists its OpenCollection document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if environment creation is rejected or the workspace is
+    /// read-only, externally modified, or cannot be persisted.
     pub fn create_environment(
         &mut self,
-        name: String,
+        name: impl Into<String>,
         extends: Option<String>,
     ) -> Result<(), SaveError> {
-        let prepared = self.prepare_environment_create(name, extends)?;
+        let name = name.into();
+        let prepared = self.prepare_environment_create(&name, extends)?;
         let name = prepared.environment_name().to_owned();
         match prepared.execute() {
             Ok(saved) => {
@@ -219,13 +240,18 @@ impl LoadedWorkspace {
     /// The in-memory workspace contains the new environment after this returns. Call
     /// [`PreparedEnvironmentCreate::execute`] away from the UI thread, then
     /// [`Self::complete_environment_create`] or [`Self::revert_created_environment`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if environment creation is rejected or the workspace
+    /// does not retain a writable source document.
     pub fn prepare_environment_create(
         &mut self,
-        name: String,
+        name: &str,
         extends: Option<String>,
     ) -> Result<PreparedEnvironmentCreate, SaveError> {
         self.workspace
-            .create_environment(name.clone(), extends)
+            .create_environment(name.to_owned(), extends)
             .map_err(SaveError::Environment)?;
         let environment = self
             .workspace
@@ -233,33 +259,43 @@ impl LoadedWorkspace {
             .iter()
             .find(|environment| environment.name == name)
             .cloned()
-            .expect("created environment must be present");
+            .ok_or_else(|| {
+                SaveError::InvalidDocument(
+                    "created environment is missing after insertion".to_owned(),
+                )
+            })?;
+        if matches!(self.source, WorkspaceSource::Memory) {
+            self.revert_created_environment(name);
+            return Err(SaveError::ReadOnlySource);
+        }
+        let kind = self.prepared_create_kind()?;
+        Ok(PreparedEnvironmentCreate { environment, kind })
+    }
+
+    fn prepared_create_kind(&self) -> Result<EnvironmentCreateKind, SaveError> {
         match &self.source {
-            WorkspaceSource::Memory => {
-                self.revert_created_environment(&name);
-                Err(SaveError::ReadOnlySource)
-            }
             WorkspaceSource::Bundled(document_path) => {
                 let document_path = document_path.clone();
                 let original_source = self
                     .documents
                     .get(&document_path)
-                    .expect("bundled workspace must retain its source document")
+                    .ok_or_else(|| {
+                        SaveError::InvalidDocument(
+                            "bundled workspace is missing its source document".to_owned(),
+                        )
+                    })?
                     .original_source
                     .clone();
-                Ok(PreparedEnvironmentCreate {
-                    environment,
-                    kind: EnvironmentCreateKind::Bundled {
-                        document_path,
-                        original_source,
-                        bundled_index: self.workspace.environments().len() - 1,
-                    },
+                Ok(EnvironmentCreateKind::Bundled {
+                    document_path,
+                    original_source,
+                    bundled_index: self.workspace.environments().len() - 1,
                 })
             }
-            WorkspaceSource::Unbundled(root) => Ok(PreparedEnvironmentCreate {
-                environment,
-                kind: EnvironmentCreateKind::Unbundled { root: root.clone() },
-            }),
+            WorkspaceSource::Unbundled(root) => {
+                Ok(EnvironmentCreateKind::Unbundled { root: root.clone() })
+            }
+            WorkspaceSource::Memory => Err(SaveError::ReadOnlySource),
         }
     }
 
@@ -291,6 +327,11 @@ impl LoadedWorkspace {
     /// The in-memory workspace must already contain the updated variable. Preparing is
     /// in-memory only. [`PreparedEnvironmentSave::execute`] performs the conflict check
     /// and atomic filesystem write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the environment variable is missing or the workspace
+    /// has no persisted source document.
     pub fn prepare_environment_variable_save(
         &self,
         environment_name: &str,
@@ -322,6 +363,11 @@ impl LoadedWorkspace {
     }
 
     /// Replaces one environment in memory and atomically persists the OpenCollection document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the replacement is invalid, the workspace is read-only
+    /// or externally modified, or the document cannot be persisted.
     pub fn replace_environment(
         &mut self,
         original_name: &str,
@@ -338,11 +384,41 @@ impl LoadedWorkspace {
     /// Secret variables are retained from the source document. The replacement may edit
     /// the environment name, parent, and plain variables. Renaming a parent environment
     /// is rejected because it would require a multi-document transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the environment is missing or in use, the replacement
+    /// fails validation, or the workspace has no persisted source document.
     pub fn prepare_environment_replace(
         &self,
         original_name: &str,
         replacement: Environment,
     ) -> Result<PreparedEnvironmentReplace, SaveError> {
+        self.ensure_environment_rename_allowed(original_name, &replacement)?;
+        let original = self.environment_by_name(original_name)?;
+        let replacement = environment_replacement_with_retained_secrets(&original, replacement)?;
+        let mut candidate = self.workspace.environments().to_vec();
+        probe_core::replace_environment(&mut candidate, original_name, replacement.clone())
+            .map_err(SaveError::Environment)?;
+        let persistence = self
+            .environment_persistence
+            .get(original_name)
+            .cloned()
+            .ok_or(SaveError::ReadOnlySource)?;
+        let original_source = self.environment_source(&persistence.document_path)?;
+        Ok(PreparedEnvironmentReplace {
+            persistence,
+            original_source,
+            original_name: original_name.to_owned(),
+            replacement,
+        })
+    }
+
+    fn ensure_environment_rename_allowed(
+        &self,
+        original_name: &str,
+        replacement: &Environment,
+    ) -> Result<(), SaveError> {
         if replacement.name != original_name
             && self
                 .workspace
@@ -354,49 +430,46 @@ impl LoadedWorkspace {
                 EnvironmentResolutionError::EnvironmentInUse(original_name.to_owned()),
             ));
         }
-        let original = self
-            .workspace
+        Ok(())
+    }
+
+    fn environment_by_name(&self, name: &str) -> Result<Environment, SaveError> {
+        self.workspace
             .environments()
             .iter()
-            .find(|environment| environment.name == original_name)
+            .find(|environment| environment.name == name)
             .cloned()
             .ok_or_else(|| {
                 SaveError::Environment(EnvironmentResolutionError::EnvironmentNotFound(
-                    original_name.to_owned(),
+                    name.to_owned(),
                 ))
-            })?;
-        let replacement = environment_replacement_with_retained_secrets(&original, replacement)?;
-        let mut candidate = self.workspace.environments().to_vec();
-        probe_core::replace_environment(&mut candidate, original_name, replacement.clone())
-            .map_err(SaveError::Environment)?;
-        let persistence = self
-            .environment_persistence
-            .get(original_name)
-            .cloned()
-            .ok_or(SaveError::ReadOnlySource)?;
-        let original_source = self
-            .documents
-            .get(&persistence.document_path)
-            .expect("filesystem environment must retain its source document")
-            .original_source
-            .clone();
-        Ok(PreparedEnvironmentReplace {
-            persistence,
-            original_source,
-            original_name: original_name.to_owned(),
-            replacement,
-        })
+            })
+    }
+
+    fn environment_source(&self, document_path: &Path) -> Result<Vec<u8>, SaveError> {
+        self.documents
+            .get(document_path)
+            .map(|document| document.original_source.clone())
+            .ok_or_else(|| {
+                SaveError::InvalidDocument(
+                    "filesystem environment is missing its source document".to_owned(),
+                )
+            })
     }
 
     /// Applies a successfully persisted environment replacement to the in-memory workspace.
     pub fn complete_environment_replace(&mut self, saved: CompletedEnvironmentReplace) {
-        self.workspace
+        if self
+            .workspace
             .replace_environment(&saved.original_name, saved.replacement.clone())
-            .expect("prepared environment replacement must remain valid");
-        let mut persistence = self
-            .environment_persistence
-            .remove(&saved.original_name)
-            .expect("replaced environment must retain persistence metadata");
+            .is_err()
+        {
+            return;
+        }
+        let Some(mut persistence) = self.environment_persistence.remove(&saved.original_name)
+        else {
+            return;
+        };
         if persistence.document_path != saved.document_path {
             self.documents.remove(&persistence.document_path);
             persistence.document_path = saved.document_path.clone();
@@ -412,6 +485,11 @@ impl LoadedWorkspace {
     }
 
     /// Deletes an environment in memory and atomically persists the OpenCollection document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the environment is missing or in use, the workspace is
+    /// read-only or externally modified, or the document cannot be persisted.
     pub fn delete_environment(&mut self, name: &str) -> Result<(), SaveError> {
         let prepared = self.prepare_environment_delete(name)?;
         let saved = prepared.execute()?;
@@ -420,6 +498,11 @@ impl LoadedWorkspace {
     }
 
     /// Captures deletion of an environment that has no children.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the environment is missing or in use, or the workspace
+    /// has no persisted source document.
     pub fn prepare_environment_delete(
         &self,
         name: &str,
@@ -431,12 +514,7 @@ impl LoadedWorkspace {
             .get(name)
             .cloned()
             .ok_or(SaveError::ReadOnlySource)?;
-        let original_source = self
-            .documents
-            .get(&persistence.document_path)
-            .expect("filesystem environment must retain its source document")
-            .original_source
-            .clone();
+        let original_source = self.environment_source(&persistence.document_path)?;
         Ok(PreparedEnvironmentDelete {
             name: name.to_owned(),
             persistence,
@@ -446,9 +524,9 @@ impl LoadedWorkspace {
 
     /// Applies a successfully persisted environment deletion in memory.
     pub fn complete_environment_delete(&mut self, saved: CompletedEnvironmentDelete) {
-        self.workspace
-            .delete_environment(&saved.name)
-            .expect("prepared environment deletion must remain valid");
+        if self.workspace.delete_environment(&saved.name).is_err() {
+            return;
+        }
         self.environment_persistence.remove(&saved.name);
         if let Some(serialized_source) = saved.serialized_source {
             self.documents.insert(
@@ -458,19 +536,22 @@ impl LoadedWorkspace {
                 },
             );
             if let Some(removed_index) = saved.bundled_index {
-                for persistence in self.environment_persistence.values_mut() {
-                    if persistence.document_path == saved.document_path
-                        && persistence
-                            .bundled_index
-                            .is_some_and(|index| index > removed_index)
-                    {
-                        persistence.bundled_index =
-                            persistence.bundled_index.map(|index| index - 1);
-                    }
-                }
+                self.decrement_bundled_indices(&saved.document_path, removed_index);
             }
         } else {
             self.documents.remove(&saved.document_path);
+        }
+    }
+
+    fn decrement_bundled_indices(&mut self, document_path: &Path, removed_index: usize) {
+        for persistence in self.environment_persistence.values_mut() {
+            if persistence.document_path == document_path
+                && persistence
+                    .bundled_index
+                    .is_some_and(|index| index > removed_index)
+            {
+                persistence.bundled_index = persistence.bundled_index.map(|index| index - 1);
+            }
         }
     }
 
@@ -495,12 +576,7 @@ impl LoadedWorkspace {
             .get(environment_name)
             .cloned()
             .ok_or(SaveError::ReadOnlySource)?;
-        let original_source = self
-            .documents
-            .get(&persistence.document_path)
-            .expect("filesystem environment must retain its source document")
-            .original_source
-            .clone();
+        let original_source = self.environment_source(&persistence.document_path)?;
         Ok(PreparedEnvironmentSave {
             persistence,
             original_source,
@@ -546,7 +622,8 @@ impl LoadedWorkspace {
     pub fn request_key(&self, selector: &str) -> Option<RequestKey> {
         self.request_indices_by_selector
             .get(selector)
-            .map(|index| self.requests[*index].key)
+            .and_then(|index| self.requests.get(*index))
+            .map(|request| request.key)
     }
 
     /// Resolves a repository-backed selector to a folder key.
@@ -554,7 +631,8 @@ impl LoadedWorkspace {
     pub fn folder_key(&self, selector: &str) -> Option<FolderKey> {
         self.folder_indices_by_selector
             .get(selector)
-            .map(|index| self.folders[*index].key)
+            .and_then(|index| self.folders.get(*index))
+            .map(|folder| folder.key)
     }
 
     /// Returns the stable selector for a request key.
@@ -562,7 +640,8 @@ impl LoadedWorkspace {
     pub fn request_selector(&self, key: RequestKey) -> Option<&str> {
         self.request_indices_by_key
             .get(&key)
-            .map(|index| self.requests[*index].selector.as_str())
+            .and_then(|index| self.requests.get(*index))
+            .map(|request| request.selector.as_str())
     }
 
     /// Returns the stable selector for a folder key.
@@ -570,7 +649,8 @@ impl LoadedWorkspace {
     pub fn folder_selector(&self, key: FolderKey) -> Option<&str> {
         self.folder_indices_by_key
             .get(&key)
-            .map(|index| self.folders[*index].selector.as_str())
+            .and_then(|index| self.folders.get(*index))
+            .map(|folder| folder.selector.as_str())
     }
 
     /// Applies an update in memory and atomically persists its OpenCollection document.
@@ -578,6 +658,11 @@ impl LoadedWorkspace {
     /// The save is rejected if the source file no longer exactly matches the bytes
     /// loaded by this repository instance. On persistence failure, the in-memory
     /// request remains updated so callers can report or retry the dirty state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the selector is missing, the update is empty, the
+    /// workspace is read-only or externally modified, or the document cannot be saved.
     pub fn update_request(
         &mut self,
         selector: &str,
@@ -593,17 +678,22 @@ impl LoadedWorkspace {
             .find(|request| request.selector == selector)
             .cloned()
             .ok_or_else(|| SaveError::RequestNotFound(selector.to_owned()))?;
-        let request = self
-            .workspace
-            .request_mut(located.key)
-            .expect("repository request key must resolve");
+        let Some(request) = self.workspace.request_mut(located.key) else {
+            return Err(SaveError::InvalidDocument(
+                "repository request key does not resolve".to_owned(),
+            ));
+        };
         update.apply(request);
 
         let persistence = located.persistence.ok_or(SaveError::ReadOnlySource)?;
         let source = self
             .documents
             .get(&persistence.document_path)
-            .expect("filesystem request must retain its source document");
+            .ok_or_else(|| {
+                SaveError::InvalidDocument(
+                    "filesystem request is missing its source document".to_owned(),
+                )
+            })?;
         let serialized = mutate_existing_document(
             &persistence.document_path,
             &source.original_source,
@@ -626,6 +716,11 @@ impl LoadedWorkspace {
     ///
     /// Preparing is in-memory only. [`PreparedRequestSave::execute`] performs the
     /// conflict check and atomic filesystem write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the selector is missing, the update is empty, the
+    /// workspace is read-only, or the source document is not retained.
     pub fn prepare_request_save(
         &self,
         selector: &str,
@@ -645,9 +740,12 @@ impl LoadedWorkspace {
         let original_source = self
             .documents
             .get(&persistence.document_path)
-            .expect("filesystem request must retain its source document")
-            .original_source
-            .clone();
+            .map(|document| document.original_source.clone())
+            .ok_or_else(|| {
+                SaveError::InvalidDocument(
+                    "filesystem request is missing its source document".to_owned(),
+                )
+            })?;
         Ok(PreparedRequestSave {
             persistence,
             original_source,
@@ -676,6 +774,11 @@ pub struct PreparedRequestSave {
 
 impl PreparedRequestSave {
     /// Performs the exact-source check and atomic write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the source was modified, the retained document is
+    /// invalid, or the atomic write fails.
     pub fn execute(self) -> Result<CompletedRequestSave, SaveError> {
         let serialized = mutate_existing_document(
             &self.persistence.document_path,
@@ -709,6 +812,11 @@ pub struct PreparedEnvironmentSave {
 
 impl PreparedEnvironmentSave {
     /// Performs the exact-source check and atomic write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the source was modified, the retained document is
+    /// invalid, or the atomic write fails.
     pub fn execute(self) -> Result<CompletedEnvironmentSave, SaveError> {
         let serialized =
             persist_environment_yaml(&self.persistence, &self.original_source, &self.mutation)?;
@@ -737,6 +845,11 @@ pub struct PreparedEnvironmentReplace {
 
 impl PreparedEnvironmentReplace {
     /// Performs the exact-source check and atomic write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the source was modified, a rename destination exists,
+    /// the retained document is invalid, or the atomic write fails.
     pub fn execute(self) -> Result<CompletedEnvironmentReplace, SaveError> {
         let destination = unbundled_rename_destination(
             &self.persistence,
@@ -789,6 +902,11 @@ pub struct PreparedEnvironmentDelete {
 
 impl PreparedEnvironmentDelete {
     /// Performs the exact-source check and removes the environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the source was modified, the retained document is
+    /// invalid, or the deletion cannot be persisted.
     pub fn execute(self) -> Result<CompletedEnvironmentDelete, SaveError> {
         let document_path = self.persistence.document_path.clone();
         let (serialized_source, bundled_index) = match self.persistence.bundled_index {
@@ -848,6 +966,11 @@ impl PreparedEnvironmentCreate {
     }
 
     /// Performs the conflict check and atomic write for a new environment document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SaveError`] if the source was modified, the target already exists,
+    /// the retained document is invalid, or the atomic write fails.
     pub fn execute(self) -> Result<CompletedEnvironmentCreate, SaveError> {
         let name = self.environment.name.clone();
         let (document_path, serialized, bundled_index) = match self.kind {
@@ -938,59 +1061,88 @@ fn apply_request_update(document: &mut Value, update: &RequestUpdate) -> Result<
     let request = document.as_mapping_mut().ok_or_else(|| {
         SaveError::InvalidDocument("the request item is not a mapping".to_owned())
     })?;
-
-    if let Some(name) = &update.name {
-        let info = mapping_child(request, "info")?;
-        info.insert(
-            Value::String("name".to_owned()),
-            Value::String(name.clone()),
-        );
+    apply_request_name(request, update.name.as_deref())?;
+    if request_update_has_http_fields(update) {
+        apply_request_http(request, update)?;
     }
-    if update.method.is_some()
-        || update.url.is_some()
-        || update.headers.is_some()
-        || update.query_parameters.is_some()
+    Ok(())
+}
+
+fn apply_request_name(
+    request: &mut serde_yaml_ng::Mapping,
+    name: Option<&str>,
+) -> Result<(), SaveError> {
+    if let Some(name) = name {
+        let info = mapping_child(request, "info")?;
+        info.insert(string_key("name"), Value::String(name.to_owned()));
+    }
+    Ok(())
+}
+
+fn request_update_has_http_fields(update: &RequestUpdate) -> bool {
+    request_update_has_scalar_fields(update) || request_update_has_collection_fields(update)
+}
+
+fn request_update_has_scalar_fields(update: &RequestUpdate) -> bool {
+    update.method.is_some() || update.url.is_some() || update.headers.is_some()
+}
+
+fn request_update_has_collection_fields(update: &RequestUpdate) -> bool {
+    update.query_parameters.is_some()
         || update.path_parameters.is_some()
         || update.body.is_some()
         || update.authentication.is_some()
-    {
-        let http = mapping_child(request, "http")?;
-        if let Some(method) = &update.method {
-            http.insert(
-                Value::String("method".to_owned()),
-                Value::String(method.clone()),
-            );
-        }
-        if let Some(url) = &update.url {
-            http.insert(Value::String("url".to_owned()), Value::String(url.clone()));
-        }
-        if let Some(headers) = &update.headers {
-            merge_sequence_preserving(
-                http,
-                "headers",
-                headers.iter().map(header_value).collect(),
-                &[],
-            );
-        }
-        if update.query_parameters.is_some() || update.path_parameters.is_some() {
-            merge_parameters(
-                http,
-                update.query_parameters.as_deref(),
-                update.path_parameters.as_deref(),
-            );
-        }
-        if let Some(body) = &update.body {
-            set_optional_merged(http, "body", body.as_ref().map(request_body_value));
-        }
-        if let Some(authentication) = &update.authentication {
-            set_optional(
-                http,
-                "auth",
-                authentication.as_ref().map(authentication_value),
-            );
-        }
-    }
+}
+
+fn apply_request_http(
+    request: &mut serde_yaml_ng::Mapping,
+    update: &RequestUpdate,
+) -> Result<(), SaveError> {
+    let http = mapping_child(request, "http")?;
+    apply_http_scalar_fields(http, update);
+    apply_http_collection_fields(http, update);
+    apply_http_optional_fields(http, update);
     Ok(())
+}
+
+fn apply_http_scalar_fields(http: &mut serde_yaml_ng::Mapping, update: &RequestUpdate) {
+    if let Some(method) = &update.method {
+        http.insert(string_key("method"), Value::String(method.clone()));
+    }
+    if let Some(url) = &update.url {
+        http.insert(string_key("url"), Value::String(url.clone()));
+    }
+}
+
+fn apply_http_collection_fields(http: &mut serde_yaml_ng::Mapping, update: &RequestUpdate) {
+    if let Some(headers) = &update.headers {
+        merge_sequence_preserving(
+            http,
+            "headers",
+            headers.iter().map(header_value).collect(),
+            &[],
+        );
+    }
+    if update.query_parameters.is_some() || update.path_parameters.is_some() {
+        merge_parameters(
+            http,
+            update.query_parameters.as_deref(),
+            update.path_parameters.as_deref(),
+        );
+    }
+}
+
+fn apply_http_optional_fields(http: &mut serde_yaml_ng::Mapping, update: &RequestUpdate) {
+    if let Some(body) = &update.body {
+        set_optional_merged(http, "body", body.as_ref().map(request_body_value));
+    }
+    if let Some(authentication) = &update.authentication {
+        set_optional(
+            http,
+            "auth",
+            authentication.as_ref().map(authentication_value),
+        );
+    }
 }
 
 fn mapping_child<'a>(
@@ -1049,4 +1201,240 @@ pub(crate) fn atomic_write(
     }
     file.commit().map_err(map_io)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            Self(std::env::temp_dir().join(format!(
+                "probe-repository-test-{}-{stamp}-{name}",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            if self.0.is_dir() {
+                drop(fs::remove_dir_all(&self.0));
+            } else {
+                drop(fs::remove_file(&self.0));
+            }
+        }
+    }
+
+    fn fixture_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/opencollection")
+            .join(name)
+    }
+
+    fn loaded_fixture(name: &str, target: &str) -> Result<(TestFile, LoadedWorkspace), String> {
+        let file = TestFile::new(target);
+        fs::copy(fixture_path(name), &file.0).map_err(|error| error.to_string())?;
+        let loaded = load_workspace(&file.0).map_err(|error| error.to_string())?;
+        Ok((file, loaded))
+    }
+
+    #[test]
+    fn set_and_prepare_environment_variable_paths() {
+        let (_file, mut loaded) = loaded_fixture("phase4-environments.yml", "env-set.yml").unwrap();
+        loaded
+            .set_environment_variable("development", "host", "direct.example".to_owned())
+            .unwrap();
+        let resolved =
+            probe_core::resolve_environment(loaded.workspace().environments(), "development")
+                .unwrap();
+        assert_eq!(resolved.variable("host"), Some("direct.example"));
+        assert!(
+            loaded
+                .set_environment_variable("missing", "host", "x".to_owned())
+                .is_err()
+        );
+        let prepared = loaded
+            .prepare_environment_variable_save("development", "host")
+            .unwrap();
+        let completed = prepared.execute().unwrap();
+        loaded.complete_environment_save(completed);
+        let missing = loaded
+            .prepare_environment_variable_save("development", "absent")
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            SaveError::Environment(EnvironmentResolutionError::VariableNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn memory_source_and_prepared_kind_errors() {
+        let source = fs::read_to_string(fixture_path("phase1-bundled.yml")).unwrap();
+        let memory = load_workspace_from_str(&source).unwrap();
+        assert_eq!(memory.source_path(), None);
+        assert!(matches!(
+            memory.prepared_create_kind(),
+            Err(SaveError::ReadOnlySource)
+        ));
+    }
+
+    #[test]
+    fn missing_environment_and_source_document_errors() {
+        let (_file, loaded) = loaded_fixture("phase4-environments.yml", "env-missing.yml").unwrap();
+        let replacement = loaded.workspace().environments().first().unwrap().clone();
+        let missing_env = loaded
+            .prepare_environment_replace("missing", replacement.clone())
+            .unwrap_err();
+        assert!(matches!(
+            missing_env,
+            SaveError::Environment(EnvironmentResolutionError::EnvironmentNotFound(_))
+        ));
+        let (_file, mut no_source) =
+            loaded_fixture("phase4-environments.yml", "env-nosource.yml").unwrap();
+        no_source.documents.clear();
+        assert!(matches!(
+            no_source.prepare_environment_replace("base", replacement),
+            Err(SaveError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            no_source.prepare_environment_delete("development"),
+            Err(SaveError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            no_source.prepare_environment_create("new", None),
+            Err(SaveError::InvalidDocument(_))
+        ));
+    }
+
+    #[test]
+    fn complete_environment_mutations_ignore_invalid_state() {
+        let (_file, mut loaded) =
+            loaded_fixture("phase4-environments.yml", "env-complete.yml").unwrap();
+        let replacement = loaded.workspace().environments().first().unwrap().clone();
+        loaded.complete_environment_replace(CompletedEnvironmentReplace {
+            original_name: "missing".to_owned(),
+            replacement,
+            document_path: PathBuf::from("missing.yml"),
+            serialized_source: Vec::new(),
+        });
+        loaded.complete_environment_delete(CompletedEnvironmentDelete {
+            name: "missing".to_owned(),
+            document_path: PathBuf::from("missing.yml"),
+            serialized_source: None,
+            bundled_index: None,
+        });
+        assert_eq!(loaded.workspace().environments().len(), 2);
+    }
+
+    #[test]
+    fn bundled_delete_decrements_following_indices() {
+        let file = TestFile::new("multi-env.yml");
+        fs::write(
+            &file.0,
+            "opencollection: 1.0.0\ninfo: { name: Multi }\nbundled: true\nconfig:\n  environments:\n    - { name: first }\n    - { name: second }\n    - { name: third }\nitems: []\n",
+        )
+        .unwrap();
+        let mut loaded = load_workspace(&file.0).unwrap();
+        let prepared = loaded.prepare_environment_delete("first").unwrap();
+        let saved = prepared.execute().unwrap();
+        loaded.complete_environment_delete(saved);
+        let indices: Vec<_> = loaded
+            .environment_persistence
+            .values()
+            .filter_map(|persistence| persistence.bundled_index)
+            .collect();
+        assert_eq!(indices.len(), 2);
+        assert!(indices.contains(&0));
+        assert!(indices.contains(&1));
+    }
+
+    #[test]
+    fn request_source_document_errors_are_reported() {
+        let (_file, mut loaded) = loaded_fixture("phase1-bundled.yml", "req-nosource.yml").unwrap();
+        loaded.documents.clear();
+        let update = RequestUpdate {
+            name: Some("Renamed".to_owned()),
+            ..RequestUpdate::default()
+        };
+        assert!(matches!(
+            loaded.update_request("items/0/items/0", &update),
+            Err(SaveError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            loaded.prepare_request_save("items/0/items/0", update),
+            Err(SaveError::InvalidDocument(_))
+        ));
+    }
+
+    #[test]
+    fn request_document_navigation_reports_shape_errors() {
+        let mut scalar = Value::String("x".to_owned());
+        assert!(request_document_mut(&mut scalar, &[0]).is_err());
+        let mut wrong_items: Value = serde_yaml_ng::from_str("items: {}").unwrap();
+        assert!(request_document_mut(&mut wrong_items, &[0]).is_err());
+        let mut missing_items: Value = serde_yaml_ng::from_str("{}").unwrap();
+        assert!(request_document_mut(&mut missing_items, &[0]).is_err());
+        let mut valid: Value = serde_yaml_ng::from_str("items:\n  - info: {}\n").unwrap();
+        assert!(request_document_mut(&mut valid, &[0]).is_ok());
+        assert!(request_document_mut(&mut valid, &[9]).is_err());
+        assert!(request_document_mut(&mut valid, &[0, 0]).is_err());
+    }
+
+    #[test]
+    fn apply_request_update_reports_non_mapping_request_and_info() {
+        let mut scalar = Value::String("x".to_owned());
+        let update = RequestUpdate {
+            name: Some("Renamed".to_owned()),
+            ..RequestUpdate::default()
+        };
+        assert!(apply_request_update(&mut scalar, &update).is_err());
+        let mut bad_info: Value = serde_yaml_ng::from_str("info: not-a-map\nhttp: {}\n").unwrap();
+        assert!(apply_request_update(&mut bad_info, &update).is_err());
+        let mut bad_http: Value = serde_yaml_ng::from_str("http: not-a-map\n").unwrap();
+        let url_update = RequestUpdate {
+            url: Some("https://example.com".to_owned()),
+            ..RequestUpdate::default()
+        };
+        assert!(apply_request_update(&mut bad_http, &url_update).is_err());
+    }
+
+    #[test]
+    fn mutate_existing_document_reports_io_parse_and_conflict_errors() {
+        let file = TestFile::new("mutate.yml");
+        assert!(matches!(
+            mutate_existing_document(&file.0, b"", |_| Ok(())),
+            Err(SaveError::Io { .. })
+        ));
+        fs::write(&file.0, b"[").unwrap();
+        assert!(matches!(
+            mutate_existing_document(&file.0, b"[", |_| Ok(())),
+            Err(SaveError::InvalidDocument(_))
+        ));
+        fs::write(&file.0, b"items: []\n").unwrap();
+        assert!(matches!(
+            mutate_existing_document(&file.0, b"leaf: 1\n", |_| Ok(())),
+            Err(SaveError::ConcurrentModification(_))
+        ));
+        assert!(matches!(
+            mutate_existing_document(&file.0, b"items: []\n", |_| Err(SaveError::EmptyUpdate)),
+            Err(SaveError::EmptyUpdate)
+        ));
+        assert!(matches!(
+            atomic_write(&file.0, b"new", b"different"),
+            Err(SaveError::ConcurrentModification(_))
+        ));
+        let missing_parent = file.0.join("missing").join("target.yml");
+        assert!(matches!(
+            atomic_write(&missing_parent, b"new", b"old"),
+            Err(SaveError::Io { .. })
+        ));
+    }
 }

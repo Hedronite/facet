@@ -1,7 +1,8 @@
 use std::{io::Read, path::PathBuf};
 
 use probe_opencollection::{
-    LoadedWorkspace, create_bundled_workspace, create_bundled_workspace_from_collection,
+    LoadedWorkspace, ReplacePolicy, create_bundled_workspace,
+    create_bundled_workspace_from_collection,
 };
 use probe_postman::inspect_postman_source;
 use probe_yaak::inspect_yaak_source;
@@ -10,8 +11,8 @@ use serde_json::{Value, json};
 use crate::{CliError, CommandOutput, WorkspaceInput, error::import_diagnostic_json, load};
 
 pub(crate) fn create(path: PathBuf, name: Option<String>) -> Result<CommandOutput, CliError> {
-    let loaded =
-        create_bundled_workspace(&path, name.as_deref(), false).map_err(CliError::create)?;
+    let loaded = create_bundled_workspace(&path, name.as_deref(), ReplacePolicy::RefuseExisting)
+        .map_err(CliError::create)?;
     let workspace = loaded.workspace();
     let collection_name = workspace.metadata().name.as_deref().unwrap_or("<unnamed>");
     let created_path = source_path_or(loaded.source_path(), path);

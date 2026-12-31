@@ -1,8 +1,23 @@
-#![expect(
-    clippy::expect_used,
-    reason = "repository environment lookups are validated before mutation"
-)]
-use super::*;
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+use probe_core::{
+    Environment, EnvironmentResolutionError, EnvironmentVariable, Variable, VariableValue,
+    VariableValueSet, VariableValueVariant, validate_unique_variable_names,
+};
+use serde_yaml_ng::Value;
+
+use super::create::environment_value;
+use super::new_file::{NewFileError, write_new_file};
+use super::yaml::{map, string_key};
+use super::{
+    EnvironmentPersistence, EnvironmentYamlMutation, SaveError, SaveLock, mapping_child,
+    mutate_existing_document,
+};
 
 pub(super) fn persist_environment_yaml(
     persistence: &EnvironmentPersistence,
@@ -32,7 +47,11 @@ pub(super) fn persist_bundled_environment_create(
         let environments = config
             .get_mut(&key)
             .and_then(Value::as_sequence_mut)
-            .expect("environments sequence must exist after insertion");
+            .ok_or_else(|| {
+                SaveError::InvalidDocument(
+                    "collection config has no environments sequence".to_owned(),
+                )
+            })?;
         environments.push(environment_value(environment));
         Ok(())
     })
@@ -134,7 +153,7 @@ pub(super) fn persist_unbundled_environment_rename(
         .into_bytes();
     write_new_environment_file(new_path, &serialized)?;
     if let Err(error) = remove_unbundled_environment_file(old_path) {
-        let _ = fs::remove_file(new_path);
+        drop(fs::remove_file(new_path));
         return Err(error);
     }
     Ok((serialized, new_path.to_owned()))
@@ -176,7 +195,7 @@ pub(super) fn remove_unbundled_environment_file(document_path: &Path) -> Result<
         source,
     })?;
     if let Err(source) = fs::remove_file(&tombstone) {
-        let _ = fs::rename(&tombstone, document_path);
+        drop(fs::rename(&tombstone, document_path));
         return Err(SaveError::Io {
             path: tombstone,
             source,
@@ -243,54 +262,76 @@ pub(super) fn environment_replacement_with_retained_secrets(
     let mut merged = Vec::new();
     let mut seen = BTreeSet::new();
     for variable in &original.variables {
-        match variable {
-            EnvironmentVariable::Secret(secret) => {
-                if let Some(name) = secret.name.as_deref().filter(|name| !name.is_empty()) {
-                    if replacement.variables.iter().any(|variable| {
-                        matches!(
-                            variable,
-                            EnvironmentVariable::Plain(variable)
-                                if variable.name.as_deref() == Some(name)
-                        )
-                    }) {
-                        return Err(SaveError::Environment(
-                            EnvironmentResolutionError::DuplicateVariable {
-                                environment: replacement.name.clone(),
-                                variable: name.to_owned(),
-                            },
-                        ));
-                    }
-                    seen.insert(name.to_owned());
-                }
-                merged.push(variable.clone());
-            }
-            EnvironmentVariable::Plain(plain) => {
-                let Some(name) = plain.name.as_deref().filter(|name| !name.is_empty()) else {
-                    merged.push(variable.clone());
-                    continue;
-                };
-                let Some(updated) =
-                    replacement
-                        .variables
-                        .iter()
-                        .find_map(|variable| match variable {
-                            EnvironmentVariable::Plain(variable)
-                                if variable.name.as_deref() == Some(name) =>
-                            {
-                                Some(variable.clone())
-                            }
-                            _ => None,
-                        })
-                else {
-                    continue;
-                };
-                seen.insert(name.to_owned());
-                merged.push(EnvironmentVariable::Plain(updated));
-            }
-            _ => {}
+        retain_original_variable(
+            variable,
+            &replacement.variables,
+            &replacement.name,
+            &mut merged,
+            &mut seen,
+        )?;
+    }
+    merge_replacement_variables(replacement.variables, &mut merged, &mut seen);
+    replacement.variables = merged;
+    Ok(replacement)
+}
+
+fn retain_original_variable(
+    variable: &EnvironmentVariable,
+    replacement_variables: &[EnvironmentVariable],
+    replacement_name: &str,
+    merged: &mut Vec<EnvironmentVariable>,
+    seen: &mut BTreeSet<String>,
+) -> Result<(), SaveError> {
+    if let EnvironmentVariable::Secret(secret) = variable {
+        let Some(name) = secret.name.as_deref().filter(|name| !name.is_empty()) else {
+            merged.push(variable.clone());
+            return Ok(());
+        };
+        if find_replacement_plain(replacement_variables, name).is_some() {
+            return Err(SaveError::Environment(
+                EnvironmentResolutionError::DuplicateVariable {
+                    environment: replacement_name.to_owned(),
+                    variable: name.to_owned(),
+                },
+            ));
+        }
+        seen.insert(name.to_owned());
+        merged.push(variable.clone());
+        return Ok(());
+    }
+    if let EnvironmentVariable::Plain(plain) = variable {
+        let Some(name) = plain.name.as_deref().filter(|name| !name.is_empty()) else {
+            merged.push(variable.clone());
+            return Ok(());
+        };
+        if let Some(updated) = find_replacement_plain(replacement_variables, name) {
+            seen.insert(name.to_owned());
+            merged.push(EnvironmentVariable::Plain(updated.clone()));
         }
     }
-    for variable in replacement.variables {
+    Ok(())
+}
+
+fn find_replacement_plain<'a>(
+    variables: &'a [EnvironmentVariable],
+    name: &str,
+) -> Option<&'a Variable> {
+    variables.iter().find_map(|variable| {
+        if let EnvironmentVariable::Plain(plain) = variable
+            && plain.name.as_deref() == Some(name)
+        {
+            return Some(plain);
+        }
+        None
+    })
+}
+
+fn merge_replacement_variables(
+    variables: Vec<EnvironmentVariable>,
+    merged: &mut Vec<EnvironmentVariable>,
+    seen: &mut BTreeSet<String>,
+) {
+    for variable in variables {
         let EnvironmentVariable::Plain(plain) = &variable else {
             continue;
         };
@@ -298,33 +339,19 @@ pub(super) fn environment_replacement_with_retained_secrets(
             merged.push(variable);
             continue;
         };
-        if seen.contains(name) {
-            continue;
+        if seen.insert(name.to_owned()) {
+            merged.push(variable);
         }
-        seen.insert(name.to_owned());
-        merged.push(variable);
     }
-    replacement.variables = merged;
-    Ok(replacement)
 }
 
 pub(super) fn apply_environment_replace(
     environment: &mut Value,
     replacement: &Environment,
 ) -> Result<(), SaveError> {
-    let mapping = environment.as_mapping_mut().ok_or_else(|| {
-        SaveError::InvalidDocument("the environment document is not a mapping".to_owned())
-    })?;
+    let mapping = environment_mapping_mut(environment)?;
     mapping.insert(string_key("name"), Value::String(replacement.name.clone()));
-    match &replacement.extends {
-        Some(parent) => {
-            mapping.insert(string_key("extends"), Value::String(parent.clone()));
-        }
-        None => {
-            mapping.remove(string_key("extends"));
-        }
-    }
-
+    apply_extends_field(mapping, replacement.extends.as_deref());
     let variables = sequence_child(mapping, "variables")?;
     let plain = replacement
         .variables
@@ -334,30 +361,68 @@ pub(super) fn apply_environment_replace(
             _ => None,
         })
         .collect::<Vec<_>>();
-    let mut retained = Vec::new();
-    for mut entry in std::mem::take(variables) {
-        let Some(existing) = entry.as_mapping_mut() else {
-            retained.push(entry);
-            continue;
-        };
-        if yaml_bool_field(existing, "secret") == Some(true) {
-            retained.push(entry);
-            continue;
-        }
-        let Some(name) = yaml_string_field(existing, "name").map(str::to_owned) else {
-            retained.push(entry);
-            continue;
-        };
-        let Some(variable) = plain
-            .iter()
-            .find(|variable| variable.name.as_deref() == Some(name.as_str()))
-        else {
-            continue;
-        };
-        existing.insert(string_key("disabled"), Value::Bool(variable.disabled));
-        merge_environment_variable_value(existing, variable);
-        retained.push(entry);
+    let mut retained = retain_existing_variable_entries(std::mem::take(variables), &plain);
+    append_new_variable_entries(&mut retained, &plain);
+    *variables = retained;
+    Ok(())
+}
+
+fn environment_mapping_mut(
+    environment: &mut Value,
+) -> Result<&mut serde_yaml_ng::Mapping, SaveError> {
+    environment.as_mapping_mut().ok_or_else(|| {
+        SaveError::InvalidDocument("the environment document is not a mapping".to_owned())
+    })
+}
+
+fn apply_extends_field(mapping: &mut serde_yaml_ng::Mapping, extends: Option<&str>) {
+    if let Some(parent) = extends {
+        mapping.insert(string_key("extends"), Value::String(parent.to_owned()));
+    } else {
+        mapping.remove(string_key("extends"));
     }
+}
+
+enum ExistingEntry {
+    Retain,
+    Update(String),
+}
+
+fn retain_existing_variable_entries(entries: Vec<Value>, plain: &[&Variable]) -> Vec<Value> {
+    let mut retained = Vec::new();
+    for mut entry in entries {
+        match classify_existing_entry(&entry) {
+            ExistingEntry::Retain => retained.push(entry),
+            ExistingEntry::Update(name) => {
+                if let Some(variable) = plain
+                    .iter()
+                    .find(|variable| variable.name.as_deref() == Some(name.as_str()))
+                    && let Some(existing) = entry.as_mapping_mut()
+                {
+                    existing.insert(string_key("disabled"), Value::Bool(variable.disabled));
+                    merge_environment_variable_value(existing, variable);
+                    retained.push(entry);
+                }
+            }
+        }
+    }
+    retained
+}
+
+fn classify_existing_entry(entry: &Value) -> ExistingEntry {
+    let Some(existing) = entry.as_mapping() else {
+        return ExistingEntry::Retain;
+    };
+    if yaml_bool_field(existing, "secret") == Some(true) {
+        return ExistingEntry::Retain;
+    }
+    let Some(name) = yaml_string_field(existing, "name") else {
+        return ExistingEntry::Retain;
+    };
+    ExistingEntry::Update(name.to_owned())
+}
+
+fn append_new_variable_entries(retained: &mut Vec<Value>, plain: &[&Variable]) {
     for variable in plain {
         let name = variable.name.as_deref();
         let already_retained = retained.iter().any(|entry| {
@@ -369,8 +434,6 @@ pub(super) fn apply_environment_replace(
             retained.push(new_environment_variable_value(variable));
         }
     }
-    *variables = retained;
-    Ok(())
 }
 
 pub(super) fn apply_environment_variable_set(
@@ -380,9 +443,7 @@ pub(super) fn apply_environment_variable_set(
     let name = variable.name.as_deref().ok_or_else(|| {
         SaveError::InvalidDocument("updated environment variable has no name".to_owned())
     })?;
-    let mapping = environment.as_mapping_mut().ok_or_else(|| {
-        SaveError::InvalidDocument("the environment document is not a mapping".to_owned())
-    })?;
+    let mapping = environment_mapping_mut(environment)?;
     let variables = sequence_child(mapping, "variables")?;
     if let Some(existing) = variables.iter_mut().find_map(|entry| {
         let mapping = entry.as_mapping_mut()?;
@@ -405,9 +466,7 @@ pub(super) fn apply_environment_variable_unset(
     environment: &mut Value,
     name: &str,
 ) -> Result<(), SaveError> {
-    let mapping = environment.as_mapping_mut().ok_or_else(|| {
-        SaveError::InvalidDocument("the environment document is not a mapping".to_owned())
-    })?;
+    let mapping = environment_mapping_mut(environment)?;
     let variables = sequence_child(mapping, "variables")?;
     let Some(index) = variables.iter().position(|entry| {
         entry
@@ -418,10 +477,11 @@ pub(super) fn apply_environment_variable_unset(
             "variable '{name}' is missing from the retained environment document"
         )));
     };
-    if variables[index]
-        .as_mapping()
-        .is_some_and(|mapping| yaml_bool_field(mapping, "secret") == Some(true))
-    {
+    let secret = variables
+        .get(index)
+        .and_then(Value::as_mapping)
+        .is_some_and(|mapping| yaml_bool_field(mapping, "secret") == Some(true));
+    if secret {
         return Err(SaveError::InvalidDocument(format!(
             "cannot unset secret variable '{name}'"
         )));
@@ -471,19 +531,19 @@ pub(super) fn merge_variable_variants(existing: &mut [Value], variants: &[Variab
 }
 
 pub(super) fn merge_yaml_variable_value(existing: &mut Value, value: &VariableValueSet) {
-    match (existing, value) {
-        (Value::Mapping(existing), VariableValueSet::Single(VariableValue::Typed { data, .. }))
-            if existing.contains_key(string_key("data")) =>
-        {
-            existing.insert(string_key("data"), Value::String(data.clone()));
+    if let Value::Mapping(mapping) = existing {
+        match value {
+            VariableValueSet::Single(VariableValue::Typed { data, .. })
+            | VariableValueSet::Single(VariableValue::String(data))
+                if mapping.contains_key(string_key("data")) =>
+            {
+                mapping.insert(string_key("data"), Value::String(data.clone()));
+                return;
+            }
+            _ => {}
         }
-        (Value::Mapping(existing), VariableValueSet::Single(VariableValue::String(data)))
-            if existing.contains_key(string_key("data")) =>
-        {
-            existing.insert(string_key("data"), Value::String(data.clone()));
-        }
-        (existing, value) => *existing = variable_value_set_yaml(value),
     }
+    *existing = variable_value_set_yaml(value);
 }
 
 pub(super) fn new_environment_variable_value(variable: &Variable) -> Value {
@@ -560,6 +620,22 @@ mod tests {
     use super::*;
     use probe_core::{SecretVariable, VariableValueType};
 
+    fn plain_var(name: Option<&str>, value: Option<&str>) -> EnvironmentVariable {
+        EnvironmentVariable::Plain(Variable {
+            name: name.map(str::to_owned),
+            value: value.map(|v| VariableValueSet::Single(VariableValue::String(v.to_owned()))),
+            disabled: false,
+        })
+    }
+
+    fn secret_var(name: Option<&str>) -> EnvironmentVariable {
+        EnvironmentVariable::Secret(SecretVariable {
+            name: name.map(str::to_owned),
+            value_type: Some(VariableValueType::String),
+            disabled: true,
+        })
+    }
+
     #[test]
     fn variable_value_set_yaml_covers_single_typed_and_variants() {
         let single = variable_value_set_yaml(&VariableValueSet::Single(VariableValue::String(
@@ -578,14 +654,24 @@ mod tests {
                 value: VariableValue::String("1".to_owned()),
             }]));
         assert!(variants.is_sequence());
-    }
-
-    fn plain_var(name: Option<&str>, value: Option<&str>) -> EnvironmentVariable {
-        EnvironmentVariable::Plain(Variable {
-            name: name.map(str::to_owned),
-            value: value.map(|v| VariableValueSet::Single(VariableValue::String(v.to_owned()))),
+        let variable = Variable {
+            name: Some("x".to_owned()),
+            value: Some(VariableValueSet::Single(VariableValue::String(
+                "1".to_owned(),
+            ))),
+            disabled: true,
+        };
+        let rendered = new_environment_variable_value(&variable);
+        assert_eq!(
+            rendered.get("disabled").and_then(Value::as_bool),
+            Some(true)
+        );
+        let unnamed = Variable {
+            name: None,
+            value: None,
             disabled: false,
-        })
+        };
+        assert!(new_environment_variable_value(&unnamed).is_mapping());
     }
 
     #[test]
@@ -596,11 +682,8 @@ mod tests {
             extends: None,
             dot_env_file_path: None,
             variables: vec![
-                EnvironmentVariable::Secret(SecretVariable {
-                    name: Some("tok".to_owned()),
-                    value_type: None,
-                    disabled: false,
-                }),
+                secret_var(Some("tok")),
+                secret_var(None),
                 plain_var(None, None),
                 plain_var(Some("drop"), None),
                 plain_var(Some("keep"), Some("old")),
@@ -617,7 +700,8 @@ mod tests {
                 plain_var(Some("added"), None),
             ],
         };
-        assert!(environment_replacement_with_retained_secrets(&original, replacement).is_ok());
+        let merged = environment_replacement_with_retained_secrets(&original, replacement).unwrap();
+        assert_eq!(merged.variables.len(), 6);
         let conflict = Environment {
             name: "dev".to_owned(),
             color: None,
@@ -626,5 +710,528 @@ mod tests {
             variables: vec![plain_var(Some("tok"), None)],
         };
         assert!(environment_replacement_with_retained_secrets(&original, conflict).is_err());
+    }
+
+    fn replacement_env() -> Environment {
+        Environment {
+            name: "new".to_owned(),
+            color: None,
+            extends: Some("base".to_owned()),
+            dot_env_file_path: None,
+            variables: vec![
+                EnvironmentVariable::Plain(Variable {
+                    name: Some("host".to_owned()),
+                    value: Some(VariableValueSet::Single(VariableValue::Typed {
+                        kind: VariableValueType::String,
+                        data: "new".to_owned(),
+                    })),
+                    disabled: true,
+                }),
+                EnvironmentVariable::Plain(Variable {
+                    name: Some("added".to_owned()),
+                    value: None,
+                    disabled: false,
+                }),
+            ],
+        }
+    }
+
+    #[test]
+    fn apply_environment_replace_updates_known_and_retains_unknown_entries() {
+        let mut document = map([("name", Value::String("old".to_owned()))]);
+        let replacement = replacement_env();
+        let doc_map = document.as_mapping_mut().unwrap();
+        doc_map.insert(
+            string_key("variables"),
+            Value::Sequence(vec![
+                map([
+                    ("name", Value::String("host".to_owned())),
+                    ("data", Value::String("old".to_owned())),
+                ]),
+                map([
+                    ("name", Value::String("token".to_owned())),
+                    ("secret", Value::Bool(true)),
+                ]),
+                Value::String("opaque".to_owned()),
+            ]),
+        );
+        apply_environment_replace(&mut document, &replacement).unwrap();
+        let text = serde_yaml_ng::to_string(&document).unwrap();
+        assert!(text.contains("new"));
+        assert!(text.contains("token"));
+        assert!(text.contains("opaque"));
+        assert_eq!(
+            document.get("extends").and_then(Value::as_str),
+            Some("base")
+        );
+        let mut no_parent = replacement.clone();
+        no_parent.extends = None;
+        apply_environment_replace(&mut document, &no_parent).unwrap();
+        assert!(document.get("extends").is_none());
+        let mut invalid = Value::String("not-a-map".to_owned());
+        assert!(apply_environment_replace(&mut invalid, &replacement).is_err());
+    }
+
+    fn variables_document() -> Value {
+        map([(
+            "variables",
+            Value::Sequence(vec![
+                map([
+                    ("name", Value::String("host".to_owned())),
+                    ("value", Value::String("old".to_owned())),
+                ]),
+                map([
+                    ("name", Value::String("token".to_owned())),
+                    ("secret", Value::Bool(true)),
+                ]),
+            ]),
+        )])
+    }
+
+    #[test]
+    fn apply_environment_variable_set_handles_errors_and_updates() {
+        let mut document = variables_document();
+        let updated = Variable {
+            name: Some("host".to_owned()),
+            value: Some(VariableValueSet::Single(VariableValue::String(
+                "new".to_owned(),
+            ))),
+            disabled: true,
+        };
+        apply_environment_variable_set(&mut document, &updated).unwrap();
+        let missing_name = Variable {
+            name: None,
+            value: None,
+            disabled: false,
+        };
+        assert!(apply_environment_variable_set(&mut document, &missing_name).is_err());
+        let secret = Variable {
+            name: Some("token".to_owned()),
+            value: None,
+            disabled: false,
+        };
+        assert!(apply_environment_variable_set(&mut document, &secret).is_err());
+        let added = Variable {
+            name: Some("extra".to_owned()),
+            value: None,
+            disabled: false,
+        };
+        apply_environment_variable_set(&mut document, &added).unwrap();
+        assert!(document.get("variables").is_some());
+        let mut invalid = Value::String("not-a-map".to_owned());
+        assert!(apply_environment_variable_set(&mut invalid, &updated).is_err());
+    }
+
+    #[test]
+    fn apply_environment_variable_unset_handles_errors_and_updates() {
+        let mut document = variables_document();
+        apply_environment_variable_unset(&mut document, "host").unwrap();
+        assert!(apply_environment_variable_unset(&mut document, "missing").is_err());
+        assert!(apply_environment_variable_unset(&mut document, "token").is_err());
+        let mut invalid = Value::String("not-a-map".to_owned());
+        assert!(apply_environment_variable_unset(&mut invalid, "x").is_err());
+        let mut not_sequence = map([("variables", Value::String("bad".to_owned()))]);
+        assert!(apply_environment_variable_unset(&mut not_sequence, "x").is_err());
+    }
+
+    #[test]
+    fn merge_helpers_cover_typed_string_and_scalar_values() {
+        let mut existing = map([
+            ("data", Value::String("old".to_owned())),
+            ("note", Value::Bool(true)),
+        ]);
+        merge_yaml_variable_value(
+            &mut existing,
+            &VariableValueSet::Single(VariableValue::Typed {
+                kind: VariableValueType::String,
+                data: "typed".to_owned(),
+            }),
+        );
+        assert_eq!(existing.get("data").and_then(Value::as_str), Some("typed"));
+        merge_yaml_variable_value(
+            &mut existing,
+            &VariableValueSet::Single(VariableValue::String("plain".to_owned())),
+        );
+        assert_eq!(existing.get("data").and_then(Value::as_str), Some("plain"));
+        let mut scalar = Value::String("old".to_owned());
+        merge_yaml_variable_value(
+            &mut scalar,
+            &VariableValueSet::Single(VariableValue::String("new".to_owned())),
+        );
+        assert_eq!(scalar.as_str(), Some("new"));
+    }
+
+    #[test]
+    fn merge_helpers_cover_missing_variable_entries() {
+        let mut existing_map = serde_yaml_ng::Mapping::new();
+        existing_map.insert(string_key("value"), Value::String("old".to_owned()));
+        merge_environment_variable_value(
+            &mut existing_map,
+            &Variable {
+                name: Some("x".to_owned()),
+                value: None,
+                disabled: false,
+            },
+        );
+        assert!(existing_map.get("value").is_none());
+        merge_environment_variable_value(
+            &mut existing_map,
+            &Variable {
+                name: Some("x".to_owned()),
+                value: Some(VariableValueSet::Single(VariableValue::String(
+                    "new".to_owned(),
+                ))),
+                disabled: false,
+            },
+        );
+        assert!(existing_map.get("value").is_some());
+        let mut no_value = serde_yaml_ng::Mapping::new();
+        no_value.insert(string_key("name"), Value::String("x".to_owned()));
+        merge_environment_variable_value(
+            &mut no_value,
+            &Variable {
+                name: Some("x".to_owned()),
+                value: Some(VariableValueSet::Variants(vec![VariableValueVariant {
+                    title: "t".to_owned(),
+                    selected: true,
+                    value: VariableValue::String("v".to_owned()),
+                }])),
+                disabled: false,
+            },
+        );
+    }
+
+    #[test]
+    fn merge_helpers_cover_variant_entries() {
+        let mut variants = vec![
+            map([("selected", Value::Bool(false))]),
+            Value::String("ignored".to_owned()),
+        ];
+        merge_variable_variants(
+            &mut variants,
+            &[VariableValueVariant {
+                title: "t".to_owned(),
+                selected: true,
+                value: VariableValue::String("v".to_owned()),
+            }],
+        );
+        assert!(variants.first().unwrap().get("value").is_some());
+    }
+
+    #[test]
+    fn environment_document_mut_handles_bundled_and_unbundled_indexes() {
+        let unbundled = EnvironmentPersistence {
+            document_path: PathBuf::from("x.yml"),
+            bundled_index: None,
+        };
+        let mut document = map([("name", Value::String("dev".to_owned()))]);
+        assert!(environment_document_mut(&mut document, &unbundled).is_ok());
+        let bundled = EnvironmentPersistence {
+            document_path: PathBuf::from("x.yml"),
+            bundled_index: Some(0),
+        };
+        let mut root = serde_yaml_ng::Mapping::new();
+        root.insert(
+            string_key("config"),
+            map([(
+                "environments",
+                Value::Sequence(vec![map([("name", Value::String("dev".to_owned()))])]),
+            )]),
+        );
+        let mut root_value = Value::Mapping(root);
+        assert!(environment_document_mut(&mut root_value, &bundled).is_ok());
+        let missing = EnvironmentPersistence {
+            document_path: PathBuf::from("x.yml"),
+            bundled_index: Some(3),
+        };
+        assert!(environment_document_mut(&mut root_value, &missing).is_err());
+        let mut missing_config = map([]);
+        assert!(environment_document_mut(&mut missing_config, &bundled).is_err());
+    }
+
+    #[test]
+    fn write_and_rename_helpers_cover_edge_cases() {
+        let root = std::env::temp_dir().join(format!(
+            "probe-env-write-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("env.yml");
+        write_new_environment_file(&path, b"name: test\n").unwrap();
+        assert!(matches!(
+            write_new_environment_file(&path, b"x"),
+            Err(SaveError::ConcurrentModification(_))
+        ));
+        let blocker = root.join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        assert!(matches!(
+            write_new_environment_file(&blocker.join("child.yml"), b"x"),
+            Err(SaveError::Io { .. })
+        ));
+        let unbundled = EnvironmentPersistence {
+            document_path: PathBuf::from("x.yml"),
+            bundled_index: None,
+        };
+        let bundled = EnvironmentPersistence {
+            document_path: PathBuf::from("x.yml"),
+            bundled_index: Some(0),
+        };
+        assert!(unbundled_rename_destination(&unbundled, "dev", "dev").is_none());
+        let renamed = unbundled_rename_destination(&unbundled, "dev", "staging");
+        assert_eq!(renamed, Some(PathBuf::from("staging.yml")));
+        assert!(unbundled_rename_destination(&bundled, "dev", "staging").is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn plain_var(name: Option<&str>, value: Option<&str>) -> EnvironmentVariable {
+        EnvironmentVariable::Plain(Variable {
+            name: name.map(str::to_owned),
+            value: value.map(|v| VariableValueSet::Single(VariableValue::String(v.to_owned()))),
+            disabled: false,
+        })
+    }
+
+    fn secret_var(name: Option<&str>) -> EnvironmentVariable {
+        EnvironmentVariable::Secret(probe_core::SecretVariable {
+            name: name.map(str::to_owned),
+            value_type: Some(probe_core::VariableValueType::String),
+            disabled: true,
+        })
+    }
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            Self(std::env::temp_dir().join(format!(
+                "probe-env-persist-{}-{stamp}-{name}",
+                std::process::id()
+            )))
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            if self.0.is_dir() {
+                drop(fs::remove_dir_all(&self.0));
+            } else {
+                drop(fs::remove_file(&self.0));
+            }
+        }
+    }
+
+    fn sample_environment() -> Environment {
+        Environment {
+            name: "added".to_owned(),
+            color: None,
+            extends: None,
+            dot_env_file_path: None,
+            variables: Vec::new(),
+        }
+    }
+
+    fn write_and_call(
+        contents: &str,
+        call: impl FnOnce(&Path, &[u8]) -> Result<Vec<u8>, SaveError>,
+    ) -> Result<Vec<u8>, SaveError> {
+        let file = TestFile::new("document.yml");
+        fs::write(&file.0, contents).map_err(|source| SaveError::Io {
+            path: file.0.clone(),
+            source,
+        })?;
+        call(&file.0, contents.as_bytes())
+    }
+
+    #[test]
+    fn bundled_environment_create_reports_invalid_documents() {
+        let environment = sample_environment();
+        let scalar = write_and_call("just-a-scalar\n", |path, source| {
+            persist_bundled_environment_create(path, source, &environment)
+        });
+        assert!(matches!(scalar, Err(SaveError::InvalidDocument(_))));
+        let bad_config = write_and_call("config: not-a-map\n", |path, source| {
+            persist_bundled_environment_create(path, source, &environment)
+        });
+        assert!(matches!(bad_config, Err(SaveError::InvalidDocument(_))));
+        let created = write_and_call("config: {}\n", |path, source| {
+            persist_bundled_environment_create(path, source, &environment)
+        });
+        assert!(created.is_ok());
+    }
+
+    #[test]
+    fn unbundled_environment_create_reports_io_and_existing_documents() {
+        let root = TestFile::new("env-root");
+        fs::create_dir_all(&root.0).unwrap();
+        let (path, bytes) =
+            persist_unbundled_environment_create(&root.0, &sample_environment()).unwrap();
+        assert!(path.is_file());
+        assert!(!bytes.is_empty());
+        let existing =
+            persist_unbundled_environment_create(&root.0, &sample_environment()).unwrap_err();
+        assert!(matches!(existing, SaveError::ConcurrentModification(_)));
+        let blocker = root.0.join("blocker");
+        fs::write(&blocker, b"file").unwrap();
+        let io_error =
+            persist_unbundled_environment_create(&blocker, &sample_environment()).unwrap_err();
+        assert!(matches!(io_error, SaveError::Io { .. }));
+    }
+
+    #[test]
+    fn bundled_environment_delete_reports_shape_and_index_errors() {
+        let scalar = write_and_call("just-a-scalar\n", |path, source| {
+            persist_bundled_environment_delete(path, source, 0)
+        });
+        assert!(matches!(scalar, Err(SaveError::InvalidDocument(_))));
+        let bad_config = write_and_call("config: not-a-map\n", |path, source| {
+            persist_bundled_environment_delete(path, source, 0)
+        });
+        assert!(matches!(bad_config, Err(SaveError::InvalidDocument(_))));
+        let missing_sequence = write_and_call("config: {}\n", |path, source| {
+            persist_bundled_environment_delete(path, source, 0)
+        });
+        assert!(matches!(
+            missing_sequence,
+            Err(SaveError::InvalidDocument(_))
+        ));
+        let out_of_bounds = write_and_call("config: { environments: [] }\n", |path, source| {
+            persist_bundled_environment_delete(path, source, 1)
+        });
+        assert!(matches!(out_of_bounds, Err(SaveError::InvalidDocument(_))));
+        let deleted = write_and_call(
+            "config: { environments: [ { name: one } ] }\n",
+            |path, source| persist_bundled_environment_delete(path, source, 0),
+        );
+        assert!(deleted.is_ok());
+    }
+
+    #[test]
+    fn unbundled_environment_rename_reports_conflicts() {
+        let directory = TestFile::new("env-rename");
+        fs::create_dir_all(&directory.0).unwrap();
+        let missing_old = directory.0.join("missing.yml");
+        let new_path = directory.0.join("new.yml");
+        let environment = sample_environment();
+        let error = persist_unbundled_environment_rename(
+            &missing_old,
+            &new_path,
+            b"name: old\n",
+            &environment,
+        )
+        .unwrap_err();
+        assert!(matches!(error, SaveError::Io { .. }));
+        let old_path = directory.0.join("old.yml");
+        fs::write(&old_path, b"name: old\n").unwrap();
+        let conflict = persist_unbundled_environment_rename(
+            &old_path,
+            &new_path,
+            b"name: different\n",
+            &environment,
+        )
+        .unwrap_err();
+        assert!(matches!(conflict, SaveError::ConcurrentModification(_)));
+        fs::write(&old_path, b"[").unwrap();
+        let invalid =
+            persist_unbundled_environment_rename(&old_path, &new_path, b"[", &environment)
+                .unwrap_err();
+        assert!(matches!(invalid, SaveError::InvalidDocument(_)));
+        fs::write(&old_path, b"name: old\n").unwrap();
+        let renamed = persist_unbundled_environment_rename(
+            &old_path,
+            &new_path,
+            b"name: old\n",
+            &environment,
+        )
+        .unwrap();
+        assert!(!renamed.0.is_empty());
+        assert!(!old_path.exists());
+    }
+
+    #[test]
+    fn unbundled_environment_delete_reports_conflicts() {
+        let directory = TestFile::new("env-delete-conflict");
+        fs::create_dir_all(&directory.0).unwrap();
+        let delete_old = directory.0.join("delete.yml");
+        let missing_delete = persist_unbundled_environment_delete(&delete_old, b"x").unwrap_err();
+        assert!(matches!(missing_delete, SaveError::Io { .. }));
+        fs::write(&delete_old, b"name: delete\n").unwrap();
+        let stale = persist_unbundled_environment_delete(&delete_old, b"different").unwrap_err();
+        assert!(matches!(stale, SaveError::ConcurrentModification(_)));
+        persist_unbundled_environment_delete(&delete_old, b"name: delete\n").unwrap();
+        assert!(!delete_old.exists());
+    }
+
+    #[test]
+    fn remove_environment_file_handles_missing_and_directory_targets() {
+        let directory = TestFile::new("env-remove");
+        fs::create_dir_all(&directory.0).unwrap();
+        let missing = directory.0.join("missing.yml");
+        assert!(matches!(
+            remove_unbundled_environment_file(&missing),
+            Err(SaveError::Io { .. })
+        ));
+        let folder = directory.0.join("folder.yml");
+        fs::create_dir(&folder).unwrap();
+        assert!(matches!(
+            remove_unbundled_environment_file(&folder),
+            Err(SaveError::Io { .. })
+        ));
+        assert!(folder.is_dir());
+        let file = directory.0.join("file.yml");
+        fs::write(&file, b"name: x\n").unwrap();
+        remove_unbundled_environment_file(&file).unwrap();
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn environment_document_mut_reports_scalar_and_missing_config() {
+        let bundled = EnvironmentPersistence {
+            document_path: PathBuf::from("x.yml"),
+            bundled_index: Some(0),
+        };
+        let mut scalar = Value::String("scalar".to_owned());
+        assert!(environment_document_mut(&mut scalar, &bundled).is_err());
+        let mut no_envs: Value = serde_yaml_ng::from_str("config: {}\n").unwrap();
+        assert!(environment_document_mut(&mut no_envs, &bundled).is_err());
+    }
+
+    #[test]
+    fn environment_replacement_keeps_opaque_secret_and_unnamed_entries() {
+        let original = Environment {
+            name: "dev".to_owned(),
+            color: None,
+            extends: None,
+            dot_env_file_path: None,
+            variables: vec![plain_var(Some("keep"), Some("old"))],
+        };
+        let replacement = Environment {
+            name: "dev".to_owned(),
+            color: None,
+            extends: None,
+            dot_env_file_path: None,
+            variables: vec![
+                secret_var(Some("tok")),
+                plain_var(Some("keep"), Some("new")),
+            ],
+        };
+        let merged = environment_replacement_with_retained_secrets(&original, replacement).unwrap();
+        assert_eq!(merged.variables.len(), 1);
+        let mut document: Value =
+            serde_yaml_ng::from_str("variables:\n  - secret: true\n  - name: keep\n  - opaque\n")
+                .unwrap();
+        assert!(apply_environment_replace(&mut document, &merged).is_ok());
     }
 }

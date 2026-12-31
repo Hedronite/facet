@@ -18,7 +18,7 @@ pub(crate) fn edit(
 ) -> Result<CommandOutput, CliError> {
     let mut loaded = load(input, stdin)?;
     let result = loaded
-        .apply_structure(operation)
+        .apply_structure(&operation)
         .map_err(CliError::structure)?;
     Ok(output(operation_name, &result))
 }

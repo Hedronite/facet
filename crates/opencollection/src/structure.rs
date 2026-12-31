@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "structure indices and parent links are validated by the loading invariants"
-)]
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -22,12 +18,13 @@ mod errors;
 mod filesystem;
 mod unbundled;
 
-use bundled::*;
+use bundled::mutate_bundled;
 pub use errors::StructureError;
-use filesystem::*;
-use unbundled::*;
+use filesystem::discover_documents;
+use unbundled::mutate_unbundled;
 
 /// The kind of collection item affected by a structural operation.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ItemKind {
     /// An HTTP request.
@@ -48,6 +45,7 @@ impl ItemKind {
 }
 
 /// A repository-owned structural workspace operation.
+#[non_exhaustive]
 #[derive(Clone, Debug, PartialEq)]
 pub enum StructureOperation {
     /// Creates an HTTP request.
@@ -73,31 +71,66 @@ pub enum StructureOperation {
         name: String,
     },
     /// Renames a request, including its path in an unbundled workspace.
-    RenameRequest { selector: String, name: String },
+    RenameRequest {
+        /// Selector of the request to rename.
+        selector: String,
+        /// New request name.
+        name: String,
+    },
     /// Renames a folder, including its path in an unbundled workspace.
-    RenameFolder { selector: String, name: String },
+    RenameFolder {
+        /// Selector of the folder to rename.
+        selector: String,
+        /// New folder name.
+        name: String,
+    },
     /// Deletes a request.
-    DeleteRequest { selector: String },
+    DeleteRequest {
+        /// Selector of the request to delete.
+        selector: String,
+    },
     /// Duplicates a request after the original sibling.
-    DuplicateRequest { selector: String },
+    DuplicateRequest {
+        /// Selector of the request to duplicate.
+        selector: String,
+    },
     /// Deletes a folder and its descendants.
-    DeleteFolder { selector: String },
+    DeleteFolder {
+        /// Selector of the folder to delete.
+        selector: String,
+    },
     /// Moves or reorders a request.
     MoveRequest {
+        /// Selector of the request to move.
         selector: String,
+        /// Destination folder selector, or `None` for the root.
         parent: Option<String>,
+        /// Destination index, or `None` to append.
         index: Option<usize>,
     },
     /// Moves or reorders a folder.
     MoveFolder {
+        /// Selector of the folder to move.
         selector: String,
+        /// Destination folder selector, or `None` for the root.
         parent: Option<String>,
+        /// Destination index, or `None` to append.
         index: Option<usize>,
     },
     /// Reorders a request within its current parent.
-    ReorderRequest { selector: String, index: usize },
+    ReorderRequest {
+        /// Selector of the request to reorder.
+        selector: String,
+        /// New zero-based index within the parent.
+        index: usize,
+    },
     /// Reorders a folder within its current parent.
-    ReorderFolder { selector: String, index: usize },
+    ReorderFolder {
+        /// Selector of the folder to reorder.
+        selector: String,
+        /// New zero-based index within the parent.
+        index: usize,
+    },
 }
 
 impl StructureOperation {
@@ -179,27 +212,54 @@ pub struct StructureResult {
 
 impl LoadedWorkspace {
     /// Applies a structural edit and refreshes all runtime keys and repository selectors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StructureError`] if the workspace is read-only, the operation or
+    /// destination is invalid, a source file was modified, or persistence or reload fails.
     pub fn apply_structure(
         &mut self,
-        operation: StructureOperation,
+        operation: &StructureOperation,
     ) -> Result<StructureResult, StructureError> {
-        validate_operation_selectors(self, &operation)?;
+        validate_operation_selectors(self, operation)?;
         let source = self.source.clone();
-        let request_snapshots = self
-            .requests()
+        let request_snapshots = self.request_snapshots();
+        let old_items = self.item_kinds();
+        let (path, mut result) = match &source {
+            WorkspaceSource::Bundled(path) => (path.clone(), self.apply_bundled(path, operation)?),
+            WorkspaceSource::Unbundled(root) => {
+                (root.clone(), self.apply_unbundled(root, operation)?)
+            }
+            WorkspaceSource::Memory => return Err(StructureError::ReadOnlySource),
+        };
+        result.selector_remaps = build_selector_remaps(&source, operation, &result, &old_items)?;
+        let mut fresh = reload_committed_workspace(path, &result, |path| {
+            load_workspace(path).map_err(|error| error.to_string())
+        })?;
+        restore_request_snapshots(
+            &mut fresh,
+            request_snapshots,
+            operation,
+            &result.selector_remaps,
+        );
+        *self = fresh;
+        Ok(result)
+    }
+
+    fn request_snapshots(&self) -> Vec<(String, probe_core::HttpRequest)> {
+        self.requests()
             .iter()
-            .map(|located| {
-                (
-                    located.selector().to_owned(),
-                    self.workspace()
-                        .request(located.key())
-                        .expect("repository request key must resolve")
-                        .clone(),
-                )
+            .filter_map(|located| {
+                self.workspace()
+                    .request(located.key())
+                    .cloned()
+                    .map(|request| (located.selector().to_owned(), request))
             })
-            .collect::<Vec<_>>();
-        let old_items = self
-            .requests()
+            .collect()
+    }
+
+    fn item_kinds(&self) -> Vec<(String, ItemKind)> {
+        self.requests()
             .iter()
             .map(|located| (located.selector().to_owned(), ItemKind::Request))
             .chain(
@@ -207,45 +267,13 @@ impl LoadedWorkspace {
                     .iter()
                     .map(|located| (located.selector().to_owned(), ItemKind::Folder)),
             )
-            .collect::<Vec<_>>();
-        let mut result = match &source {
-            WorkspaceSource::Bundled(path) => self.apply_bundled(path, operation.clone())?,
-            WorkspaceSource::Unbundled(root) => self.apply_unbundled(root, operation.clone())?,
-            WorkspaceSource::Memory => return Err(StructureError::ReadOnlySource),
-        };
-        result.selector_remaps = build_selector_remaps(&source, &operation, &result, &old_items)?;
-        let path = match source {
-            WorkspaceSource::Bundled(path) | WorkspaceSource::Unbundled(path) => path,
-            WorkspaceSource::Memory => unreachable!(),
-        };
-        let mut fresh = reload_committed_workspace(path, &result, |path| {
-            load_workspace(path).map_err(|error| error.to_string())
-        })?;
-        for (old_selector, mut request) in request_snapshots {
-            let Some(new_selector) = result.selector_remaps.get(&old_selector) else {
-                continue;
-            };
-            if let StructureOperation::RenameRequest { selector, name } = &operation
-                && selector == &old_selector
-            {
-                request.metadata.name = Some(name.clone());
-            }
-            if let Some(key) = fresh.request_key(new_selector) {
-                let fresh_request = fresh
-                    .request_mut(key)
-                    .expect("fresh repository request key must resolve");
-                request.metadata.sequence = fresh_request.metadata.sequence;
-                *fresh_request = request;
-            }
-        }
-        *self = fresh;
-        Ok(result)
+            .collect()
     }
 
     fn apply_bundled(
         &self,
         path: &Path,
-        operation: StructureOperation,
+        operation: &StructureOperation,
     ) -> Result<StructureResult, StructureError> {
         let baseline = self
             .documents
@@ -267,7 +295,7 @@ impl LoadedWorkspace {
     fn apply_unbundled(
         &self,
         root: &Path,
-        operation: StructureOperation,
+        operation: &StructureOperation,
     ) -> Result<StructureResult, StructureError> {
         let root_config = root.join("opencollection.yml");
         let lock_path = if root_config.exists() {
@@ -278,18 +306,41 @@ impl LoadedWorkspace {
         let _lock = SaveLock::acquire(&lock_path)?;
         let expected_paths: BTreeSet<_> = self.documents.keys().cloned().collect();
         let current_paths = discover_documents(root)?;
-        if expected_paths != current_paths {
-            let changed = expected_paths
-                .symmetric_difference(&current_paths)
-                .next()
-                .expect("different sets have a symmetric difference")
-                .clone();
-            return Err(StructureError::ConcurrentModification(changed));
+        if expected_paths != current_paths
+            && let Some(changed) = expected_paths.symmetric_difference(&current_paths).next()
+        {
+            return Err(StructureError::ConcurrentModification(changed.clone()));
         }
         for (path, document) in &self.documents {
             verify_source(path, &document.original_source)?;
         }
         mutate_unbundled(root, operation)
+    }
+}
+
+fn restore_request_snapshots(
+    fresh: &mut LoadedWorkspace,
+    snapshots: Vec<(String, probe_core::HttpRequest)>,
+    operation: &StructureOperation,
+    remaps: &BTreeMap<String, String>,
+) {
+    for (old_selector, mut request) in snapshots {
+        let Some(new_selector) = remaps.get(&old_selector) else {
+            continue;
+        };
+        if let StructureOperation::RenameRequest { selector, name } = operation
+            && selector == &old_selector
+        {
+            request.metadata.name = Some(name.clone());
+        }
+        let Some(key) = fresh.request_key(new_selector) else {
+            continue;
+        };
+        let Some(fresh_request) = fresh.request_mut(key) else {
+            continue;
+        };
+        request.metadata.sequence = fresh_request.metadata.sequence;
+        *fresh_request = request;
     }
 }
 
@@ -309,18 +360,35 @@ fn validate_operation_selectors(
     operation: &StructureOperation,
 ) -> Result<(), StructureError> {
     if let Some((selector, kind)) = operation.selected_item() {
-        let exists = match kind {
-            ItemKind::Request => workspace.request_key(selector).is_some(),
-            ItemKind::Folder => workspace.folder_key(selector).is_some(),
-        };
-        if !exists {
-            return Err(StructureError::ItemNotFound {
-                kind,
-                selector: selector.to_owned(),
-            });
-        }
+        ensure_selected_item_exists(workspace, selector, kind)?;
     }
-    if let Some(parent) = operation.destination_parent()
+    ensure_destination_parent_exists(workspace, operation.destination_parent())
+}
+
+fn ensure_selected_item_exists(
+    workspace: &LoadedWorkspace,
+    selector: &str,
+    kind: ItemKind,
+) -> Result<(), StructureError> {
+    let exists = match kind {
+        ItemKind::Request => workspace.request_key(selector).is_some(),
+        ItemKind::Folder => workspace.folder_key(selector).is_some(),
+    };
+    if exists {
+        Ok(())
+    } else {
+        Err(StructureError::ItemNotFound {
+            kind,
+            selector: selector.to_owned(),
+        })
+    }
+}
+
+fn ensure_destination_parent_exists(
+    workspace: &LoadedWorkspace,
+    parent: Option<&str>,
+) -> Result<(), StructureError> {
+    if let Some(parent) = parent
         && workspace.folder_key(parent).is_none()
     {
         return Err(StructureError::DestinationNotFound(parent.to_owned()));
@@ -343,38 +411,60 @@ fn build_selector_remaps(
     }
 }
 
+#[derive(Clone, Copy)]
+enum RemapMode {
+    Keep,
+    Delete,
+}
+
 fn unbundled_selector_remaps(
     operation: &StructureOperation,
     result: &StructureResult,
     old_items: &[(String, ItemKind)],
 ) -> BTreeMap<String, String> {
     let source = operation.source();
-    let deleted = matches!(
+    let mode = if matches!(
         operation,
         StructureOperation::DeleteRequest { .. } | StructureOperation::DeleteFolder { .. }
-    );
+    ) {
+        RemapMode::Delete
+    } else {
+        RemapMode::Keep
+    };
     old_items
         .iter()
-        .filter_map(|(selector, _)| {
-            let Some((source_selector, source_kind)) = source else {
-                return Some((selector.clone(), selector.clone()));
-            };
-            let affected = selector == source_selector
-                || (source_kind == ItemKind::Folder
-                    && selector.starts_with(&(source_selector.to_owned() + "/")));
-            if !affected {
-                return Some((selector.clone(), selector.clone()));
-            }
-            if deleted {
-                return None;
-            }
-            let target = result.selector.as_deref()?;
-            Some((
-                selector.clone(),
-                format!("{target}{}", &selector[source_selector.len()..]),
-            ))
-        })
+        .filter_map(|(selector, _)| unbundled_remap_selector(selector, source, mode, result))
         .collect()
+}
+
+fn unbundled_remap_selector(
+    selector: &str,
+    source: Option<(&str, ItemKind)>,
+    mode: RemapMode,
+    result: &StructureResult,
+) -> Option<(String, String)> {
+    let Some((source_selector, source_kind)) = source else {
+        return Some((selector.to_owned(), selector.to_owned()));
+    };
+    let descendant_prefix = format!("{source_selector}/");
+    let affected = selector == source_selector
+        || (source_kind == ItemKind::Folder && selector.starts_with(&descendant_prefix));
+    if !affected {
+        return Some((selector.to_owned(), selector.to_owned()));
+    }
+    if matches!(mode, RemapMode::Delete) {
+        return None;
+    }
+    let target = result.selector.as_deref()?;
+    let remainder = selector.strip_prefix(source_selector).unwrap_or_default();
+    Some((selector.to_owned(), format!("{target}{remainder}")))
+}
+
+struct BundledRemapContext<'a> {
+    source_path: Option<&'a [usize]>,
+    insertion_path: Option<&'a [usize]>,
+    removes_source: bool,
+    moved_source: bool,
 }
 
 fn bundled_selector_remaps(
@@ -387,69 +477,95 @@ fn bundled_selector_remaps(
         .map(|(selector, _)| parse_selector(selector))
         .transpose()?;
     let removes_source = operation.removes_source();
-    let inserts_item = operation.inserts_item();
-    let insertion_path = if inserts_item {
+    let insertion_path = if operation.inserts_item() {
         result.selector.as_deref().map(parse_selector).transpose()?
     } else {
         None
     };
-    let moved_source = removes_source && inserts_item;
+    let context = BundledRemapContext {
+        source_path: source_path.as_deref(),
+        insertion_path: insertion_path.as_deref(),
+        removes_source,
+        moved_source: removes_source && operation.inserts_item(),
+    };
     let mut remaps = BTreeMap::new();
     for (selector, _) in old_items {
-        let mut path = parse_selector(selector)?;
-        if removes_source
-            && let Some(source_path) = &source_path
-            && path.starts_with(source_path)
-        {
-            if !moved_source {
-                continue;
-            }
-            let target = insertion_path
-                .as_ref()
-                .expect("move result must contain a selector");
-            let mut moved = target.clone();
-            moved.extend_from_slice(&path[source_path.len()..]);
-            remaps.insert(selector.clone(), selector_from_full_path(&moved));
-            continue;
+        if let Some(remapped) = map_bundled_selector(selector, &context)? {
+            remaps.insert(selector.clone(), remapped);
         }
-        if removes_source {
-            shift_after_removal(
-                &mut path,
-                source_path
-                    .as_ref()
-                    .expect("removing operation must have a source"),
-            );
-        }
-        if let Some(insertion_path) = &insertion_path {
-            shift_after_insertion(&mut path, insertion_path);
-        }
-        remaps.insert(selector.clone(), selector_from_full_path(&path));
     }
     Ok(remaps)
 }
 
-fn shift_after_removal(path: &mut [usize], removed: &[usize]) {
-    let parent_len = removed.len() - 1;
-    if path.len() > parent_len
-        && path[..parent_len] == removed[..parent_len]
-        && path[parent_len] > removed[parent_len]
+fn map_bundled_selector(
+    selector: &str,
+    context: &BundledRemapContext<'_>,
+) -> Result<Option<String>, StructureError> {
+    let mut path = parse_selector(selector)?;
+    if context.removes_source
+        && let Some(source_path) = context.source_path
+        && path.starts_with(source_path)
     {
-        path[parent_len] -= 1;
+        return map_moved_bundled_selector(&path, source_path, context);
+    }
+    if context.removes_source {
+        let source_path = context.source_path.ok_or_else(|| {
+            StructureError::InvalidDocument("removing operation has no source selector".to_owned())
+        })?;
+        shift_after_removal(&mut path, source_path);
+    }
+    if let Some(insertion_path) = context.insertion_path {
+        shift_after_insertion(&mut path, insertion_path);
+    }
+    Ok(Some(selector_from_full_path(&path)))
+}
+
+fn map_moved_bundled_selector(
+    path: &[usize],
+    source_path: &[usize],
+    context: &BundledRemapContext<'_>,
+) -> Result<Option<String>, StructureError> {
+    if !context.moved_source {
+        return Ok(None);
+    }
+    let target = context.insertion_path.ok_or_else(|| {
+        StructureError::InvalidDocument("move result has no destination selector".to_owned())
+    })?;
+    let remainder = path.get(source_path.len()..).unwrap_or_default();
+    let mut moved = target.to_vec();
+    moved.extend_from_slice(remainder);
+    Ok(Some(selector_from_full_path(&moved)))
+}
+
+fn shift_after_removal(path: &mut [usize], removed: &[usize]) {
+    let Some((&removed_index, removed_parent)) = removed.split_last() else {
+        return;
+    };
+    let prefix_matches = path.get(..removed_parent.len()) == Some(removed_parent);
+    let Some(target) = path.get_mut(removed_parent.len()) else {
+        return;
+    };
+    if prefix_matches && *target > removed_index {
+        *target -= 1;
     }
 }
 
 fn shift_after_insertion(path: &mut [usize], inserted: &[usize]) {
-    let parent_len = inserted.len() - 1;
-    if path.len() > parent_len
-        && path[..parent_len] == inserted[..parent_len]
-        && path[parent_len] >= inserted[parent_len]
-    {
-        path[parent_len] += 1;
+    let Some((&inserted_index, inserted_parent)) = inserted.split_last() else {
+        return;
+    };
+    let prefix_matches = path.get(..inserted_parent.len()) == Some(inserted_parent);
+    let Some(target) = path.get_mut(inserted_parent.len()) else {
+        return;
+    };
+    if prefix_matches && *target >= inserted_index {
+        *target += 1;
     }
 }
 
 fn selector_from_full_path(path: &[usize]) -> String {
-    selector_for(&path[..path.len() - 1], path[path.len() - 1])
+    path.split_last()
+        .map_or_else(String::new, |(&index, parent)| selector_for(parent, index))
 }
 
 fn request_value(name: &str, method: Option<String>, url: Option<String>) -> Value {
@@ -465,13 +581,12 @@ fn request_value(name: &str, method: Option<String>, url: Option<String>) -> Val
 
 fn folder_value(name: &str) -> Value {
     let mut value = item_value(name, "folder", None);
-    value
-        .as_mapping_mut()
-        .expect("new folder is a mapping")
-        .insert(
+    if let Some(mapping) = value.as_mapping_mut() {
+        mapping.insert(
             Value::String("items".to_owned()),
             Value::Sequence(Vec::new()),
         );
+    }
     value
 }
 
@@ -551,23 +666,26 @@ fn items_mut<'a>(
         .ok_or_else(|| StructureError::InvalidDocument("items is not a sequence".to_owned()))
 }
 
+fn invalid_selector(selector: &str) -> StructureError {
+    StructureError::InvalidDestination(format!("invalid bundled selector: {selector}"))
+}
+
 fn parse_selector(selector: &str) -> Result<Vec<usize>, StructureError> {
     let parts: Vec<_> = selector.split('/').collect();
     if parts.len() < 2 || parts.len() % 2 != 0 {
-        return Err(StructureError::InvalidDestination(format!(
-            "invalid bundled selector: {selector}"
-        )));
+        return Err(invalid_selector(selector));
     }
     let mut path = Vec::with_capacity(parts.len() / 2);
     for pair in parts.as_chunks::<2>().0 {
-        if pair[0] != "items" {
-            return Err(StructureError::InvalidDestination(format!(
-                "invalid bundled selector: {selector}"
-            )));
+        let [tag, index] = *pair;
+        if tag != "items" {
+            return Err(invalid_selector(selector));
         }
-        path.push(pair[1].parse::<usize>().map_err(|_| {
-            StructureError::InvalidDestination(format!("invalid bundled selector: {selector}"))
-        })?);
+        path.push(
+            index
+                .parse::<usize>()
+                .map_err(|_| invalid_selector(selector))?,
+        );
     }
     Ok(path)
 }
@@ -582,16 +700,14 @@ fn selector_for(parent_path: &[usize], index: usize) -> String {
 }
 
 fn selector_from_path(path: &[usize]) -> Option<String> {
-    path.last()
-        .map(|index| selector_for(&path[..path.len() - 1], *index))
+    path.split_last()
+        .map(|(&index, parent)| selector_for(parent, index))
 }
 
 fn selector_parent(selector: &str) -> Result<(Option<String>, usize), StructureError> {
     let mut path = parse_selector(selector)?;
-    let index = path.pop().expect("parsed selector is nonempty");
-    let parent =
-        (!path.is_empty()).then(|| selector_for(&path[..path.len() - 1], path[path.len() - 1]));
-    Ok((parent, index))
+    let index = path.pop().ok_or_else(|| invalid_selector(selector))?;
+    Ok((selector_from_path(&path), index))
 }
 
 fn set_info_field(value: &mut Value, name: &str, field: Value) -> Result<(), StructureError> {
@@ -648,28 +764,32 @@ fn slug(name: &str) -> Result<String, StructureError> {
     }
 }
 
+fn has_folder_config(path: &Path) -> bool {
+    path.is_dir() && (path.join("folder.yml").is_file() || path.join("folder.yaml").is_file())
+}
+
 fn destination_directory(root: &Path, parent: Option<&str>) -> Result<PathBuf, StructureError> {
     let Some(parent) = parent else {
         return Ok(root.to_owned());
     };
     let path = safe_join(root, parent)?;
-    if path.is_dir() && (path.join("folder.yml").is_file() || path.join("folder.yaml").is_file()) {
+    if has_folder_config(&path) {
         Ok(path)
     } else {
         Err(StructureError::DestinationNotFound(parent.to_owned()))
     }
 }
 
+fn valid_item_path(path: &Path, kind: ItemKind) -> bool {
+    match kind {
+        ItemKind::Request => path.is_file(),
+        ItemKind::Folder => has_folder_config(path),
+    }
+}
+
 fn existing_path(root: &Path, selector: &str, kind: ItemKind) -> Result<PathBuf, StructureError> {
     let path = safe_join(root, selector)?;
-    let valid = match kind {
-        ItemKind::Request => path.is_file(),
-        ItemKind::Folder => {
-            path.is_dir()
-                && (path.join("folder.yml").is_file() || path.join("folder.yaml").is_file())
-        }
-    };
-    if valid {
+    if valid_item_path(&path, kind) {
         Ok(path)
     } else {
         Err(StructureError::ItemNotFound {
@@ -727,7 +847,9 @@ fn unbundled_result(
         kind,
         previous_selector,
         selector: Some(relative_selector(root, path)),
-        parent: relative_parent(root, path.parent().expect("item must have parent")),
+        parent: path
+            .parent()
+            .and_then(|parent| relative_parent(root, parent)),
         index: Some(index),
         selector_remaps: BTreeMap::new(),
     }
@@ -773,28 +895,40 @@ fn unique_suffix() -> String {
 
     static NEXT_SUFFIX: AtomicU64 = AtomicU64::new(0);
 
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos()
-        .to_string()
-        + "-"
-        + &std::process::id().to_string()
-        + "-"
-        + &NEXT_SUFFIX.fetch_add(1, Ordering::Relaxed).to_string()
+    format!(
+        "{}-{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id(),
+        NEXT_SUFFIX.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::structure::filesystem::write_transaction_with;
+    use crate::structure::unbundled::{finish_deletion, path_rollback_error, rename_unbundled};
+
+    fn temp_path(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            unique_suffix()
+        ))
+    }
+
+    fn directory_paths(path: &Path) -> io::Result<Vec<PathBuf>> {
+        fs::read_dir(path)?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect()
+    }
 
     #[test]
     fn transaction_reports_a_failed_rollback() {
-        let root = std::env::temp_dir().join(format!(
-            "probe-transaction-test-{}-{}",
-            std::process::id(),
-            unique_suffix()
-        ));
+        let root = temp_path("probe-transaction-test");
         fs::create_dir(&root).unwrap();
         let mut updates = BTreeMap::new();
         updates.insert(root.join("a.yml"), (b"first".to_vec(), b"changed".to_vec()));
@@ -803,8 +937,7 @@ mod tests {
             (b"second".to_vec(), b"changed".to_vec()),
         );
         let mut calls = 0;
-
-        let error = write_transaction_with(updates, |path, _, _| {
+        let error = write_transaction_with(&updates, |path, _, _| {
             calls += 1;
             match calls {
                 1 => Ok(()),
@@ -817,33 +950,23 @@ mod tests {
             }
         })
         .unwrap_err();
-
         assert!(matches!(error, StructureError::RecoveryRequired(_)));
         assert_eq!(calls, 3);
-        let snapshots = fs::read_dir(&root)
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
+        let snapshots = directory_paths(&root).unwrap();
         assert_eq!(snapshots.len(), 1);
-        assert!(snapshots[0].is_dir());
-        let recovery_files = fs::read_dir(&snapshots[0])
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
+        let snapshot = snapshots.first().unwrap();
+        assert!(snapshot.is_dir());
+        let recovery_files = directory_paths(snapshot).unwrap();
+        let backups = recovery_files
+            .iter()
+            .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("bak"));
         assert!(
-            recovery_files
-                .iter()
-                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("bak"))
-                .all(|path| matches!(fs::read(path).unwrap().as_slice(), b"first" | b"second"))
+            backups
+                .clone()
+                .all(|path| { matches!(fs::read(path).unwrap().as_slice(), b"first" | b"second") })
         );
-        assert_eq!(
-            recovery_files
-                .iter()
-                .filter(|path| path.extension().and_then(|value| value.to_str()) == Some("bak"))
-                .count(),
-            2
-        );
-        assert!(snapshots[0].join("manifest.txt").is_file());
+        assert_eq!(backups.count(), 2);
+        assert!(snapshot.join("manifest.txt").is_file());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -951,5 +1074,259 @@ mod tests {
         let suffixes = (0..1_000).map(|_| unique_suffix()).collect::<BTreeSet<_>>();
 
         assert_eq!(suffixes.len(), 1_000);
+    }
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use crate::load_workspace_from_str;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> std::io::Result<Self> {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "probe-structure-test-{}-{stamp}-{name}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path)?;
+            Ok(Self(path))
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            drop(fs::remove_dir_all(&self.0));
+        }
+    }
+
+    fn write(root: &Path, relative: &str, contents: &str) -> std::io::Result<()> {
+        let path = root.join(relative);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(path, contents)
+    }
+
+    #[test]
+    fn memory_workspaces_reject_structural_edits() {
+        let source = "opencollection: 1.0.0\ninfo: { name: Memory }\nbundled: true\nitems: []\n";
+        let mut workspace = load_workspace_from_str(source).unwrap();
+        let operation = StructureOperation::CreateRequest {
+            parent: None,
+            index: None,
+            name: "New".to_owned(),
+            method: None,
+            url: None,
+        };
+        let error = workspace.apply_structure(&operation).unwrap_err();
+        assert!(matches!(error, StructureError::ReadOnlySource));
+    }
+
+    #[test]
+    fn unbundled_yaml_root_fallback_supports_structural_edits() {
+        let root = TempDir::new("yaml-root").unwrap();
+        write(
+            &root.0,
+            "opencollection.yaml",
+            "opencollection: 1.0.0\ninfo: { name: Yaml Root }\nbundled: false\n",
+        )
+        .unwrap();
+        let mut workspace = load_workspace(&root.0).unwrap();
+        let result = workspace
+            .apply_structure(&StructureOperation::CreateRequest {
+                parent: None,
+                index: None,
+                name: "Created".to_owned(),
+                method: Some("GET".to_owned()),
+                url: None,
+            })
+            .unwrap();
+        assert_eq!(result.selector.as_deref(), Some("created.yml"));
+        assert!(root.0.join("created.yml").is_file());
+    }
+
+    #[test]
+    fn selector_validation_and_parse_errors_are_reported() {
+        let (_path, mut workspace) =
+            load_bundled_for_test("phase16-bundled.yml", "selector-errors.yml").unwrap();
+        let missing_folder = workspace
+            .apply_structure(&StructureOperation::DeleteFolder {
+                selector: "items/9".to_owned(),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            missing_folder,
+            StructureError::ItemNotFound {
+                kind: ItemKind::Folder,
+                ..
+            }
+        ));
+        for invalid in [
+            "",
+            "items",
+            "items/0/x",
+            "bad/0",
+            "items/a",
+            "items/0/items",
+        ] {
+            assert!(parse_selector(invalid).is_err(), "accepted {invalid}");
+        }
+        assert_eq!(parse_selector("items/0/items/1").unwrap(), vec![0, 1]);
+        assert_eq!(parse_selector("items/12").unwrap(), vec![12]);
+    }
+
+    fn load_bundled_for_test(
+        name: &str,
+        target: &str,
+    ) -> Result<(TempDir, LoadedWorkspace), String> {
+        let root = TempDir::new(target).map_err(|error| error.to_string())?;
+        let path = root.0.join("collection.yml");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/opencollection")
+            .join(name);
+        fs::copy(fixture, &path).map_err(|error| error.to_string())?;
+        let loaded = load_workspace(&path).map_err(|error| error.to_string())?;
+        Ok((root, loaded))
+    }
+
+    #[test]
+    fn item_tree_helpers_report_invalid_shapes() {
+        let mut scalar = Value::String("x".to_owned());
+        assert!(items_mut(&mut scalar, &[]).is_err());
+        let mut root: Value = serde_yaml_ng::from_str("items:\n  - scalar\n").unwrap();
+        assert!(items_mut(&mut root, &[0]).is_err());
+        let mut wrong: Value = serde_yaml_ng::from_str("items: bad\n").unwrap();
+        assert!(items_mut(&mut wrong, &[]).is_err());
+        let mut empty = Value::Mapping(Mapping::new());
+        let inserted = items_mut(&mut empty, &[]).unwrap();
+        assert!(inserted.is_empty());
+        let mut item_not_mapping: Value = serde_yaml_ng::from_str("items: [{}]\n").unwrap();
+        assert!(item_mut(&mut item_not_mapping, &[0]).is_some());
+        assert!(set_info_field(&mut scalar, "name", Value::Null).is_err());
+        let mut no_info: Value = serde_yaml_ng::from_str("{}\n").unwrap();
+        assert!(set_info_field(&mut no_info, "name", Value::Null).is_err());
+        let mut bad_info: Value = serde_yaml_ng::from_str("info: [1]\n").unwrap();
+        assert!(set_info_field(&mut bad_info, "name", Value::Null).is_err());
+    }
+
+    #[test]
+    fn kind_index_name_and_slug_validators_cover_errors() {
+        let folder: Value = serde_yaml_ng::from_str("info: { type: folder }\n").unwrap();
+        assert!(ensure_kind(&folder, ItemKind::Request, "items/0").is_err());
+        assert!(ensure_kind(&folder, ItemKind::Folder, "items/0").is_ok());
+        assert!(matches!(
+            checked_index(Some(5), 2),
+            Err(StructureError::InvalidIndex { .. })
+        ));
+        assert_eq!(checked_index(None, 2).unwrap(), 2);
+        assert!(validate_name(" ").is_err());
+        assert!(validate_name("Name").is_ok());
+        assert!(slug("!!!").is_err());
+        assert_eq!(slug(" Hello World ").unwrap(), "hello-world");
+        assert_eq!(slug("a--b__c").unwrap(), "a-b-c");
+        assert_eq!(slug("a ").unwrap(), "a");
+    }
+
+    #[test]
+    fn path_helpers_reject_traversal_and_report_missing_items() {
+        let root = TempDir::new("path-helpers").unwrap();
+        assert!(safe_join(&root.0, "../escape").is_err());
+        assert!(safe_join(&root.0, "/absolute").is_err());
+        assert!(safe_join(&root.0, "a/../b").is_err());
+        assert_eq!(
+            safe_join(&root.0, "a/b.yml").unwrap(),
+            root.0.join("a/b.yml")
+        );
+        assert!(matches!(
+            destination_directory(&root.0, Some("missing")),
+            Err(StructureError::DestinationNotFound(_))
+        ));
+        assert_eq!(destination_directory(&root.0, None).unwrap(), root.0);
+        assert!(matches!(
+            existing_path(&root.0, "missing.yml", ItemKind::Request),
+            Err(StructureError::ItemNotFound { .. })
+        ));
+        fs::create_dir(root.0.join("folder")).unwrap();
+        fs::write(
+            root.0.join("folder/folder.yaml"),
+            "info: { type: folder }\n",
+        )
+        .unwrap();
+        assert!(existing_path(&root.0, "folder", ItemKind::Folder).is_ok());
+        assert_eq!(
+            item_config(&root.0.join("folder"), ItemKind::Folder),
+            root.0.join("folder/folder.yaml")
+        );
+        assert!(root.0.join("folder").exists());
+    }
+
+    #[test]
+    fn verify_source_reports_missing_and_unreadable_paths() {
+        let root = TempDir::new("verify").unwrap();
+        let missing = root.0.join("missing.yml");
+        assert!(matches!(
+            verify_source(&missing, b"x"),
+            Err(StructureError::ConcurrentModification(_))
+        ));
+        assert!(matches!(
+            verify_source(&root.0, b"x"),
+            Err(StructureError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn remap_helpers_cover_memory_and_selector_edges() {
+        let memory = WorkspaceSource::Memory;
+        let operation = StructureOperation::CreateRequest {
+            parent: None,
+            index: None,
+            name: "x".to_owned(),
+            method: None,
+            url: None,
+        };
+        let result = StructureResult {
+            kind: ItemKind::Request,
+            previous_selector: None,
+            selector: None,
+            parent: None,
+            index: None,
+            selector_remaps: BTreeMap::new(),
+        };
+        assert!(
+            build_selector_remaps(&memory, &operation, &result, &[])
+                .unwrap()
+                .is_empty()
+        );
+        let mut path = vec![1usize];
+        shift_after_removal(&mut path, &[]);
+        shift_after_insertion(&mut path, &[]);
+        assert_eq!(path, vec![1]);
+        assert_eq!(selector_from_full_path(&[]), "");
+        assert!(selector_from_path(&[]).is_none());
+    }
+
+    #[test]
+    fn remap_helpers_cover_absent_source_and_insertion_paths() {
+        let context = BundledRemapContext {
+            source_path: None,
+            insertion_path: None,
+            removes_source: true,
+            moved_source: false,
+        };
+        assert!(map_bundled_selector("items/0", &context).is_err());
+        let moved_context = BundledRemapContext {
+            source_path: Some(&[0]),
+            insertion_path: None,
+            removes_source: true,
+            moved_source: true,
+        };
+        assert!(map_bundled_selector("items/0", &moved_context).is_err());
     }
 }

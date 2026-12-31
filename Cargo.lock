@@ -2771,6 +2771,7 @@ dependencies = [
  "atomic-write-file",
  "fs4",
  "probe-core",
+ "proptest",
  "serde",
  "serde_yaml_ng",
 ]
