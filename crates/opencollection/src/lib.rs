@@ -756,31 +756,23 @@ fn inherit_authentication_kind(value: String) -> AuthenticationKind {
     }
 }
 
+const BUILTIN_AUTHENTICATION_KINDS: &[(&str, AuthenticationKind)] = &[
+    ("awsv4", AuthenticationKind::AwsV4),
+    ("basic", AuthenticationKind::Basic),
+    ("wsse", AuthenticationKind::Wsse),
+    ("bearer", AuthenticationKind::Bearer),
+    ("digest", AuthenticationKind::Digest),
+    ("ntlm", AuthenticationKind::Ntlm),
+    ("apikey", AuthenticationKind::ApiKey),
+    ("oauth1", AuthenticationKind::OAuth1),
+    ("oauth2", AuthenticationKind::OAuth2),
+];
+
 fn authentication_kind(value: &str) -> AuthenticationKind {
-    match value {
-        "awsv4" => AuthenticationKind::AwsV4,
-        "basic" => AuthenticationKind::Basic,
-        "wsse" => AuthenticationKind::Wsse,
-        other => authentication_kind_second(other),
-    }
-}
-
-fn authentication_kind_second(value: &str) -> AuthenticationKind {
-    match value {
-        "bearer" => AuthenticationKind::Bearer,
-        "digest" => AuthenticationKind::Digest,
-        "ntlm" => AuthenticationKind::Ntlm,
-        other => authentication_kind_third(other),
-    }
-}
-
-fn authentication_kind_third(value: &str) -> AuthenticationKind {
-    match value {
-        "apikey" => AuthenticationKind::ApiKey,
-        "oauth1" => AuthenticationKind::OAuth1,
-        "oauth2" => AuthenticationKind::OAuth2,
-        other => AuthenticationKind::Other(other.to_owned()),
-    }
+    BUILTIN_AUTHENTICATION_KINDS
+        .iter()
+        .find_map(|(name, kind)| (*name == value).then(|| kind.clone()))
+        .unwrap_or_else(|| AuthenticationKind::Other(value.to_owned()))
 }
 
 fn authentication_value(value: Value) -> AuthenticationValue {
