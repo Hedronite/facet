@@ -198,9 +198,7 @@ impl CliError {
                 unsupported_import("Yaak workspace", diagnostics)
             }
             YaakImportError::Invalid(message) => invalid_import(message),
-            YaakImportError::Io { path, source } => {
-                invalid_import(format!("cannot read {}: {source}", path.display()))
-            }
+            other => invalid_import(other.to_string()),
         }
     }
 

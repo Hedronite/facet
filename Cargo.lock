@@ -2792,6 +2792,7 @@ name = "probe-yaak"
 version = "0.5.9"
 dependencies = [
  "probe-core",
+ "proptest",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -5,7 +5,7 @@ use probe_opencollection::{
     create_bundled_workspace_from_collection,
 };
 use probe_postman::{ImportMode, inspect_postman_source};
-use probe_yaak::inspect_yaak_source;
+use probe_yaak::{ImportMode as YaakImportMode, inspect_yaak_source};
 use serde_json::{Value, json};
 
 use crate::{CliError, CommandOutput, WorkspaceInput, error::import_diagnostic_json, load};
@@ -38,8 +38,13 @@ pub(crate) fn import_yaak(
 ) -> Result<CommandOutput, CliError> {
     let preview = inspect_yaak_source(&source).map_err(CliError::yaak)?;
     let source_format = preview.format();
+    let mode = if allow_partial {
+        YaakImportMode::AllowPartial
+    } else {
+        YaakImportMode::Strict
+    };
     let imported = preview
-        .convert(workspace_id, allow_partial)
+        .convert(workspace_id, mode)
         .map_err(CliError::yaak)?;
     let loaded = create_bundled_workspace_from_collection(&destination, &imported.collection)
         .map_err(CliError::create)?;
