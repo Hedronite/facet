@@ -1317,6 +1317,7 @@ fn inspect_yaak_json_and_yaml_is_total_over_fixed_seed_corpus() {
             "Yaak JSON inspect panicked for corpus case {index}"
         );
         fs::write(&yaml_path, &source).unwrap();
+        // Totality boundary: arbitrary malformed YAML input must return an error, never panic.
         let yaml_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             drop(inspect_yaak_source(sync.path()));
         }));
