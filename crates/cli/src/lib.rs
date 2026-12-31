@@ -376,7 +376,7 @@ fn execute(command: Command, stdin: &mut impl Read) -> Result<CommandOutput, Cli
             input,
             operation_name,
             operation,
-        } => structure::edit(&input, operation_name, operation, stdin),
+        } => structure::edit(&input, operation_name, &operation, stdin),
         Command::EnvironmentSet {
             input,
             environment,
