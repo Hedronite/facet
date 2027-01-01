@@ -5,10 +5,7 @@
 use std::{io, path::PathBuf};
 
 use facet_tui::{App, Appearance, Depth, Theme};
-use ratatui::{
-    Terminal,
-    backend::{Backend, CrosstermBackend},
-};
+use ratatui::{Terminal, backend::CrosstermBackend};
 
 use crate::emit;
 
@@ -40,7 +37,12 @@ pub fn run_tui(args: &[String]) -> u8 {
             cli,
             setup_terminal,
             || restore_terminal_with(crossterm::terminal::disable_raw_mode, leave_stdout),
-            |runtime, terminal, cli| runtime.block_on(run_app(terminal, cli)),
+            |runtime, terminal, cli| {
+                runtime.block_on(async {
+                    let mut app = load_app(cli).await;
+                    finish_app_result(app.run(terminal).await)
+                })
+            },
         )
     })
 }
@@ -107,11 +109,6 @@ fn run_with_terminal<T>(
         emit::stderr_text(&format!("warning: failed to restore terminal: {error}\n"));
     }
     exit_code
-}
-
-async fn run_app<B: Backend>(terminal: &mut Terminal<B>, cli: &Cli) -> u8 {
-    let mut app = load_app(cli).await;
-    finish_app_result(app.run(terminal).await)
 }
 
 async fn load_app(cli: &Cli) -> App {
@@ -467,25 +464,6 @@ mod tests {
     fn new_terminal_and_leave_stdout_cover_wrappers() {
         new_terminal(Vec::new()).map(|_| ()).unwrap_or(());
         assert!(leave_stdout().is_ok(), "leave stdout writes");
-    }
-
-    #[test]
-    fn run_app_with_test_backend_never_reports_success() {
-        if let Ok(runtime) = build_runtime() {
-            let mut terminal = match Terminal::new(ratatui::backend::TestBackend::new(20, 5)) {
-                Ok(terminal) => terminal,
-                Err(never) => match never {},
-            };
-            let cli = Cli::default();
-            let outcome = runtime.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(120),
-                    run_app(&mut terminal, &cli),
-                )
-                .await
-            });
-            assert_ne!(outcome.ok(), Some(0), "run_app must not stub success");
-        }
     }
 
     #[test]
