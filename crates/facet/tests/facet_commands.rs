@@ -135,7 +135,9 @@ fn record_run_body(sandbox: &Sandbox, body: &[u8]) -> Result<Value, Box<dyn std:
         "--environment",
         "local",
     ])?;
-    server.join().map_err(|_| "mock server panicked")?;
+    server
+        .join()
+        .map_err(|error| format!("mock server panicked: {error:?}"))?;
     Ok(value)
 }
 
@@ -154,7 +156,9 @@ fn record_run_with(
         command.env(name, value);
     }
     let output = command.args(&arguments).arg("--json").output()?;
-    let sent = server.join().map_err(|_| "mock server panicked")?;
+    let sent = server
+        .join()
+        .map_err(|error| format!("mock server panicked: {error:?}"))?;
     if sent != br#"{"source":"cli"}"# {
         return Err(format!(
             "unexpected request body: {:?}",
@@ -1145,7 +1149,9 @@ fn record_original_run(
         "--tag",
         "smoke",
     ])?;
-    server.join().map_err(|_| "mock server panicked")?;
+    server
+        .join()
+        .map_err(|error| format!("mock server panicked: {error:?}"))?;
     let lattice = original.key("lattice");
     let run_id = lattice.key("runId").as_str().ok_or("run id")?.to_owned();
     let request_hash = lattice

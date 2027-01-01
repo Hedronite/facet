@@ -178,7 +178,9 @@ fn assert_hydrated_run(
     assert_no_canary(&format!("{what} run"), &text(&run));
     // `serve_once` returns the request body, `{"token":"{{token}}"}`
     // rendered: exactly the value, with no newline kept.
-    let received = server.join().map_err(|_| "mock server panicked")?;
+    let received = server
+        .join()
+        .map_err(|error| format!("mock server panicked: {error:?}"))?;
     if received != format!(r#"{{"token":"{CANARY}"}}"#).into_bytes() {
         return Err(format!("{what}: the hydrated value differs").into());
     }

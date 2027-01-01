@@ -231,7 +231,7 @@ impl Fixture {
     fn finish(self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
         self.server
             .join()
-            .map_err(|_| "mock server panicked".into())
+            .map_err(|error| format!("mock server panicked: {error:?}").into())
     }
 }
 

@@ -528,7 +528,11 @@ fn record_inside_item(fx: &Fx, mock: &Mock) -> Result<String, Box<dyn std::error
     if !run.status.success() {
         return Err("record failed".into());
     }
-    if server.join().map_err(|_| "mock server panicked")? != INSIDE {
+    if server
+        .join()
+        .map_err(|error| format!("mock server panicked: {error:?}"))?
+        != INSIDE
+    {
         return Err("recorded bytes differ".into());
     }
     let recorded: Value = serde_json::from_slice(&run.stdout)?;

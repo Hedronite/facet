@@ -1167,7 +1167,7 @@ mod tests {
         let action = apply_cluster_objects(&refs, Some(base)).map_err(|error| error.message)?;
         handle
             .join()
-            .map_err(|_| "server thread panicked".to_owned())??;
+            .map_err(|error| format!("server thread panicked: {error:?}"))??;
         check!(!action.skipped && action.posted == 1, "posted one");
         let first = action.results.first().ok_or("missing result")?;
         check!(

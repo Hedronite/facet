@@ -682,11 +682,9 @@ mod tests {
                 .iter()
                 .map(|item| (*item).to_owned())
                 .collect::<Vec<_>>();
-            assert_eq!(
-                strip_global_flags(&mut owned).map_err(|_| ()),
-                Ok(mode),
-                "{args:?}"
-            );
+            let actual = strip_global_flags(&mut owned)
+                .map_err(|(error, format)| format!("{} {format:?}", error.category));
+            assert_eq!(actual, Ok(mode), "{args:?}");
         }
     }
 

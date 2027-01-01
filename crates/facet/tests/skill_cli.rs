@@ -587,7 +587,9 @@ fn seeded_sql_sandbox() -> Result<(Sandbox, String), Box<dyn std::error::Error>>
     let workspace = sandbox.workspace(&url)?;
     let path = workspace.to_str().ok_or("workspace path")?.to_owned();
     sandbox.run_json(&["request", "run", &path, "items/0", "--environment", "local"])?;
-    server.join().map_err(|_| "mock server panicked")?;
+    server
+        .join()
+        .map_err(|error| format!("mock server panicked: {error:?}"))?;
     let db = rusqlite::Connection::open(sandbox.root().join(".facet/lattice.db"))?;
     db.execute("ALTER TABLE runs ADD COLUMN req_body BLOB", [])?;
     db.execute(
