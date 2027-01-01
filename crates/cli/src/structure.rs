@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "workspace structure indices come from the same loaded workspace"
-)]
 use std::{collections::BTreeMap, io::Read};
 
 use probe_core::{FolderKey, WorkspaceItemRef};
@@ -19,7 +15,7 @@ pub(crate) fn edit(
     let mut loaded = load(input, stdin)?;
     let result = loaded
         .apply_structure(operation)
-        .map_err(CliError::structure)?;
+        .map_err(|error| CliError::structure(&error))?;
     Ok(output(operation_name, &result))
 }
 
@@ -33,24 +29,22 @@ pub(crate) fn list_folders(
     let mut lines = vec!["SELECTOR\tNAME\tPARENT".to_owned()];
     let mut folders = Vec::with_capacity(loaded.folders().len());
     for located in loaded.folders() {
-        let folder = loaded
-            .workspace()
-            .folder(located.key())
-            .expect("repository folder key must resolve");
-        let name = folder.metadata.name.as_deref().unwrap_or("");
-        let parent = parents
-            .get(&located.key())
-            .and_then(|parent| parent.as_deref());
-        lines.push(format!(
-            "{}\t{name}\t{}",
-            located.selector(),
-            parent.unwrap_or("")
-        ));
-        folders.push(json!({
-            "name": folder.metadata.name,
-            "parent": parent,
-            "selector": located.selector(),
-        }));
+        if let Some(folder) = loaded.workspace().folder(located.key()) {
+            let name = folder.metadata.name.as_deref().unwrap_or("");
+            let parent = parents
+                .get(&located.key())
+                .and_then(|parent| parent.as_deref());
+            lines.push(format!(
+                "{}\t{name}\t{}",
+                located.selector(),
+                parent.unwrap_or("")
+            ));
+            folders.push(json!({
+                "name": folder.metadata.name,
+                "parent": parent,
+                "selector": located.selector(),
+            }));
+        }
     }
     Ok(CommandOutput {
         human: format!("{}\n", lines.join("\n")),
@@ -83,14 +77,12 @@ fn collect_folder_parents(
     for item in items {
         if let WorkspaceItemRef::Folder(key) = item {
             output.insert(*key, parent.map(str::to_owned));
-            let selector = loaded
-                .folder_selector(*key)
-                .expect("repository folder key must have a selector");
-            let folder = loaded
-                .workspace()
-                .folder(*key)
-                .expect("repository folder key must resolve");
-            collect_folder_parents(loaded, &folder.children, Some(selector), output);
+            if let (Some(selector), Some(folder)) = (
+                loaded.folder_selector(*key),
+                loaded.workspace().folder(*key),
+            ) {
+                collect_folder_parents(loaded, &folder.children, Some(selector), output);
+            }
         }
     }
 }

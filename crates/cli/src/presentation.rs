@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use probe_core::{
-    AuthenticationValue, Body, HttpRequest, MultipartPartKind, MultipartValue, RawBodyKind,
-    RequestBody, VariableValueType,
+    AuthenticationValue, Body, Header, HttpRequest, MultipartPartKind, MultipartValue,
+    QueryParameter, RawBodyKind, RequestBody, VariableValueType,
 };
 use probe_http::{HttpResponse, MAX_IN_MEMORY_RESPONSE_BYTES};
 use serde_json::{Map, Value, json};
@@ -30,6 +30,11 @@ pub(super) fn response_human(
         }
     }
     rendered.push('\n');
+    append_response_body(&mut rendered, response, output);
+    rendered
+}
+
+fn append_response_body(rendered: &mut String, response: &HttpResponse, output: Option<&Path>) {
     if let Some(output) = output {
         rendered.push_str(&format!("Response body written to {}\n", output.display()));
     } else if !response.body_complete {
@@ -45,7 +50,6 @@ pub(super) fn response_human(
     } else {
         rendered.push_str("Binary response body omitted; use --output <file>.\n");
     }
-    rendered
 }
 
 pub(super) fn response_json(
@@ -112,51 +116,9 @@ pub(super) fn request_human(
         request.method.as_deref().unwrap_or("<unset>"),
         request.url.as_deref().unwrap_or("<unset>"),
     ));
-
-    output.push_str("Headers:\n");
-    if request.headers.is_empty() {
-        output.push_str("  (none)\n");
-    } else {
-        for header in &request.headers {
-            let state = if header.disabled { " [disabled]" } else { "" };
-            output.push_str(&format!("  {}: {}{state}\n", header.name, header.value));
-        }
-    }
-
-    output.push_str("Path parameters:\n");
-    if request.path_parameters.is_empty() {
-        output.push_str("  (none)\n");
-    } else {
-        for parameter in &request.path_parameters {
-            let state = if parameter.disabled {
-                " [disabled]"
-            } else {
-                ""
-            };
-            output.push_str(&format!(
-                "  :{}={}{state}\n",
-                parameter.name, parameter.value
-            ));
-        }
-    }
-
-    output.push_str("Query parameters:\n");
-    if request.query_parameters.is_empty() {
-        output.push_str("  (none)\n");
-    } else {
-        for parameter in &request.query_parameters {
-            let state = if parameter.disabled {
-                " [disabled]"
-            } else {
-                ""
-            };
-            output.push_str(&format!(
-                "  {}={}{state}\n",
-                parameter.name, parameter.value
-            ));
-        }
-    }
-
+    append_headers(&mut output, &request.headers);
+    append_path_parameters(&mut output, &request.path_parameters);
+    append_query_parameters(&mut output, &request.query_parameters);
     output.push_str(&format!(
         "Body: {}\nAuthentication: {}\n",
         body_summary(request.body.as_ref()),
@@ -169,58 +131,70 @@ pub(super) fn request_human(
     output
 }
 
+fn append_headers(output: &mut String, headers: &[Header]) {
+    output.push_str("Headers:\n");
+    if headers.is_empty() {
+        output.push_str("  (none)\n");
+        return;
+    }
+    for header in headers {
+        let state = if header.disabled { " [disabled]" } else { "" };
+        output.push_str(&format!("  {}: {}{state}\n", header.name, header.value));
+    }
+}
+
+fn append_path_parameters(output: &mut String, parameters: &[QueryParameter]) {
+    output.push_str("Path parameters:\n");
+    if parameters.is_empty() {
+        output.push_str("  (none)\n");
+        return;
+    }
+    for parameter in parameters {
+        let state = if parameter.disabled {
+            " [disabled]"
+        } else {
+            ""
+        };
+        output.push_str(&format!(
+            "  :{}={}{state}\n",
+            parameter.name, parameter.value
+        ));
+    }
+}
+
+fn append_query_parameters(output: &mut String, parameters: &[QueryParameter]) {
+    output.push_str("Query parameters:\n");
+    if parameters.is_empty() {
+        output.push_str("  (none)\n");
+        return;
+    }
+    for parameter in parameters {
+        let state = if parameter.disabled {
+            " [disabled]"
+        } else {
+            ""
+        };
+        output.push_str(&format!(
+            "  {}={}{state}\n",
+            parameter.name, parameter.value
+        ));
+    }
+}
+
 pub(super) fn request_json(
     selector: &str,
     environment: Option<&str>,
     request: &HttpRequest,
 ) -> Value {
-    let headers: Vec<_> = request
-        .headers
-        .iter()
-        .map(|header| {
-            json!({
-                "disabled": header.disabled,
-                "name": header.name,
-                "value": header.value,
-            })
-        })
-        .collect();
+    let headers: Vec<_> = request.headers.iter().map(header_json).collect();
     let query_parameters: Vec<_> = request
         .query_parameters
         .iter()
-        .map(|parameter| {
-            json!({
-                "disabled": parameter.disabled,
-                "name": parameter.name,
-                "value": parameter.value,
-            })
-        })
+        .map(parameter_json)
         .collect();
-    let path_parameters: Vec<_> = request
-        .path_parameters
-        .iter()
-        .map(|parameter| {
-            json!({
-                "disabled": parameter.disabled,
-                "name": parameter.name,
-                "value": parameter.value,
-            })
-        })
-        .collect();
-    let authentication = request.authentication.as_ref().map(|auth| {
-        let properties: Map<_, _> = auth
-            .properties
-            .iter()
-            .map(|(name, value)| (name.clone(), authentication_value(value)))
-            .collect();
-        json!({
-            "properties": properties,
-            "type": auth.kind.as_str(),
-        })
-    });
-
+    let path_parameters: Vec<_> = request.path_parameters.iter().map(parameter_json).collect();
     json!({
-        "authentication": authentication,
+        "authentication": authentication_json(request),
         "body": request.body.as_ref().map(request_body_json),
         "environment": environment,
         "headers": headers,
@@ -233,15 +207,53 @@ pub(super) fn request_json(
     })
 }
 
+fn header_json(header: &Header) -> Value {
+    json!({
+        "disabled": header.disabled,
+        "name": header.name,
+        "value": header.value,
+    })
+}
+
+fn parameter_json(parameter: &QueryParameter) -> Value {
+    json!({
+        "disabled": parameter.disabled,
+        "name": parameter.name,
+        "value": parameter.value,
+    })
+}
+
+fn authentication_json(request: &HttpRequest) -> Option<Value> {
+    let auth = request.authentication.as_ref()?;
+    let properties: Map<_, _> = auth
+        .properties
+        .iter()
+        .map(|(name, value)| (name.clone(), authentication_value(value)))
+        .collect();
+    Some(json!({
+        "properties": properties,
+        "type": auth.kind.as_str(),
+    }))
+}
+
 fn body_summary(body: Option<&RequestBody>) -> &'static str {
+    let Some(body) = body else {
+        return "<unset>";
+    };
     match body {
-        None => "<unset>",
-        Some(RequestBody::Single(Body::Raw(raw))) => raw_body_kind(&raw.kind),
-        Some(RequestBody::Single(Body::FormUrlEncoded(_))) => "form-urlencoded",
-        Some(RequestBody::Single(Body::Multipart(_))) => "multipart-form",
-        Some(RequestBody::Single(Body::File(_))) => "file",
-        Some(RequestBody::Variants(_)) => "variants",
-        Some(_) => "<unknown>",
+        RequestBody::Single(body) => single_body_summary(body),
+        RequestBody::Variants(_) => "variants",
+        _ => "<unknown>",
+    }
+}
+
+fn single_body_summary(body: &Body) -> &'static str {
+    match body {
+        Body::Raw(raw) => raw_body_kind(&raw.kind),
+        Body::FormUrlEncoded(_) => "form-urlencoded",
+        Body::Multipart(_) => "multipart-form",
+        Body::File(_) => "file",
+        _ => "<unknown>",
     }
 }
 
@@ -349,9 +361,46 @@ fn authentication_value(value: &AuthenticationValue) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use probe_core::{BodyVariant, FileReference, FormField, MultipartPart, RawBody};
     use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    use probe_core::{
+        Authentication, AuthenticationKind, BodyVariant, FileReference, FormField, HttpRequest,
+        ItemMetadata, MultipartPart, RawBody,
+    };
+    use probe_http::ResponseHeader;
+
+    use super::*;
+
+    fn response(body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            reason: "OK".to_owned(),
+            url: "https://example.test/final".to_owned(),
+            duration: Duration::from_millis(12),
+            size: body.len(),
+            headers: vec![ResponseHeader {
+                name: "content-type".to_owned(),
+                value: "text/plain".to_owned(),
+            }],
+            body: body.to_vec(),
+            body_complete: true,
+            body_file: None,
+            body_retention_error: None,
+        }
+    }
+
+    fn request() -> HttpRequest {
+        HttpRequest {
+            method: Some("GET".to_owned()),
+            url: Some("https://example.test/users".to_owned()),
+            metadata: ItemMetadata {
+                name: Some("List users".to_owned()),
+                ..ItemMetadata::default()
+            },
+            ..HttpRequest::default()
+        }
+    }
 
     #[test]
     fn body_summary_and_raw_kind_cover_all_known_variants() {
@@ -458,5 +507,182 @@ mod tests {
         assert_eq!(obj.get("n").and_then(|v| v.get("data")), Some(&json!("42")));
         assert_eq!(obj.get("u"), Some(&Value::Null));
         assert_eq!(obj.get("s"), Some(&json!(["ok"])));
+    }
+
+    #[test]
+    fn human_size_formats_bytes_kilobytes_and_megabytes() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(1023), "1023 B");
+        assert_eq!(human_size(1024), "1.0 KB");
+        assert_eq!(human_size(1024 * 1024), "1.0 MB");
+    }
+
+    #[test]
+    fn response_human_covers_body_variants_and_empty_headers() {
+        let mut binary = response(&[0xff, 0xfe]);
+        binary.headers.clear();
+        let rendered = response_human(&request(), &binary, None);
+        assert!(rendered.contains("Headers:\n  (none)\n"), "{rendered}");
+        assert!(
+            rendered.contains("Binary response body omitted"),
+            "{rendered}"
+        );
+
+        let text = response(b"body without newline");
+        let rendered = response_human(&request(), &text, None);
+        assert!(rendered.contains("body without newline\n"), "{rendered}");
+
+        let newline = response(b"line\n");
+        let rendered = response_human(&request(), &newline, None);
+        assert!(rendered.ends_with("line\n"), "{rendered}");
+
+        let output = Path::new("out.txt");
+        let rendered = response_human(&request(), &text, Some(output));
+        assert!(
+            rendered.contains("Response body written to out.txt"),
+            "{rendered}"
+        );
+
+        let mut large = response(b"");
+        large.body_complete = false;
+        let rendered = response_human(&request(), &large, None);
+        assert!(rendered.contains("Response body omitted"), "{rendered}");
+    }
+
+    #[test]
+    fn response_json_covers_output_large_binary_and_utf8_bodies() {
+        let utf8 = response_json(&request(), &response(b"ok"), None);
+        assert_eq!(
+            utf8.get("response")
+                .and_then(|value| value.get("body"))
+                .and_then(|body| body.get("encoding")),
+            Some(&json!("utf8"))
+        );
+        let output = response_json(&request(), &response(b"ok"), Some(Path::new("out.bin")));
+        assert_eq!(
+            output
+                .get("response")
+                .and_then(|value| value.get("body"))
+                .and_then(|body| body.get("outputPath")),
+            Some(&json!("out.bin"))
+        );
+        let mut large = response(b"");
+        large.body_complete = false;
+        let large_json = response_json(&request(), &large, None);
+        assert_eq!(
+            large_json
+                .get("response")
+                .and_then(|value| value.get("body"))
+                .and_then(|body| body.get("omissionReason")),
+            Some(&json!("too_large"))
+        );
+        let binary = response_json(&request(), &response(&[0xff]), None);
+        assert_eq!(
+            binary
+                .get("response")
+                .and_then(|value| value.get("body"))
+                .and_then(|body| body.get("omissionReason")),
+            Some(&json!("binary"))
+        );
+    }
+
+    fn sample_headers() -> Vec<Header> {
+        vec![
+            Header {
+                name: "Accept".to_owned(),
+                value: "application/json".to_owned(),
+                disabled: false,
+            },
+            Header {
+                name: "X-Disabled".to_owned(),
+                value: "off".to_owned(),
+                disabled: true,
+            },
+        ]
+    }
+
+    fn sample_path_parameters() -> Vec<QueryParameter> {
+        vec![
+            QueryParameter {
+                name: "id".to_owned(),
+                value: "42".to_owned(),
+                disabled: false,
+            },
+            QueryParameter {
+                name: "old".to_owned(),
+                value: "x".to_owned(),
+                disabled: true,
+            },
+        ]
+    }
+
+    fn sample_query_parameters() -> Vec<QueryParameter> {
+        vec![
+            QueryParameter {
+                name: "limit".to_owned(),
+                value: "10".to_owned(),
+                disabled: false,
+            },
+            QueryParameter {
+                name: "skip".to_owned(),
+                value: "1".to_owned(),
+                disabled: true,
+            },
+        ]
+    }
+
+    fn populated_request() -> HttpRequest {
+        let mut populated = request();
+        populated.headers = sample_headers();
+        populated.path_parameters = sample_path_parameters();
+        populated.query_parameters = sample_query_parameters();
+        let mut properties = BTreeMap::new();
+        properties.insert(
+            "token".to_owned(),
+            AuthenticationValue::String("secret".to_owned()),
+        );
+        populated.authentication = Some(Authentication {
+            kind: AuthenticationKind::Bearer,
+            properties,
+        });
+        populated
+    }
+
+    #[test]
+    fn request_human_covers_empty_sections() {
+        let empty = request_human("items/0", None, &request());
+        assert!(empty.contains("Headers:\n  (none)\n"), "{empty}");
+        assert!(empty.contains("Path parameters:\n  (none)\n"), "{empty}");
+        assert!(empty.contains("Query parameters:\n  (none)\n"), "{empty}");
+        assert!(empty.contains("Authentication: <unset>\n"), "{empty}");
+    }
+
+    #[test]
+    fn request_human_and_json_cover_populated_sections() {
+        let populated = populated_request();
+        let human = request_human("items/0", Some("local"), &populated);
+        assert!(human.contains("Accept: application/json\n"), "{human}");
+        assert!(human.contains("X-Disabled: off [disabled]\n"), "{human}");
+        assert!(human.contains("  :id=42\n"), "{human}");
+        assert!(human.contains("  :old=x [disabled]\n"), "{human}");
+        assert!(human.contains("  limit=10\n"), "{human}");
+        assert!(human.contains("  skip=1 [disabled]\n"), "{human}");
+        assert!(human.contains("Authentication: bearer\n"), "{human}");
+        let json = request_json("items/0", Some("local"), &populated);
+        assert_eq!(
+            json.get("authentication")
+                .and_then(|value| value.get("properties"))
+                .and_then(|value| value.get("token")),
+            Some(&json!("secret"))
+        );
+        let headers = json
+            .get("headers")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert_eq!(
+            headers.first().and_then(|header| header.get("name")),
+            Some(&json!("Accept"))
+        );
     }
 }

@@ -1,4 +1,4 @@
-use std::{io::Read, path::PathBuf};
+use std::{io::Read, path::Path};
 
 use probe_opencollection::{
     LoadedWorkspace, ReplacePolicy, create_bundled_workspace,
@@ -10,8 +10,11 @@ use serde_json::{Value, json};
 
 use crate::{CliError, CommandOutput, WorkspaceInput, error::import_diagnostic_json, load};
 
-pub(crate) fn create(path: PathBuf, name: Option<String>) -> Result<CommandOutput, CliError> {
-    let loaded = create_bundled_workspace(&path, name.as_deref(), ReplacePolicy::RefuseExisting)
+pub(crate) fn create(
+    path: std::path::PathBuf,
+    name: Option<&str>,
+) -> Result<CommandOutput, CliError> {
+    let loaded = create_bundled_workspace(&path, name, ReplacePolicy::RefuseExisting)
         .map_err(CliError::create)?;
     let workspace = loaded.workspace();
     let collection_name = workspace.metadata().name.as_deref().unwrap_or("<unnamed>");
@@ -31,18 +34,13 @@ pub(crate) fn create(path: PathBuf, name: Option<String>) -> Result<CommandOutpu
 }
 
 pub(crate) fn import_yaak(
-    source: PathBuf,
-    destination: PathBuf,
+    source: &Path,
+    destination: std::path::PathBuf,
     workspace_id: Option<&str>,
-    allow_partial: bool,
+    mode: YaakImportMode,
 ) -> Result<CommandOutput, CliError> {
-    let preview = inspect_yaak_source(&source).map_err(CliError::yaak)?;
+    let preview = inspect_yaak_source(source).map_err(CliError::yaak)?;
     let source_format = preview.format();
-    let mode = if allow_partial {
-        YaakImportMode::AllowPartial
-    } else {
-        YaakImportMode::Strict
-    };
     let imported = preview
         .convert(workspace_id, mode)
         .map_err(CliError::yaak)?;
@@ -75,17 +73,12 @@ pub(crate) fn import_yaak(
 }
 
 pub(crate) fn import_postman(
-    source: PathBuf,
-    destination: PathBuf,
-    allow_partial: bool,
+    source: &Path,
+    destination: std::path::PathBuf,
+    mode: ImportMode,
 ) -> Result<CommandOutput, CliError> {
-    let preview = inspect_postman_source(&source).map_err(CliError::postman)?;
+    let preview = inspect_postman_source(source).map_err(CliError::postman)?;
     let source_format = preview.format();
-    let mode = if allow_partial {
-        ImportMode::AllowPartial
-    } else {
-        ImportMode::Strict
-    };
     let imported = preview.convert(mode).map_err(CliError::postman)?;
     let loaded = create_bundled_workspace_from_collection(&destination, &imported.collection)
         .map_err(CliError::create)?;
@@ -144,8 +137,10 @@ pub(crate) fn validate(
     })
 }
 
-fn source_path_or(source_path: Option<&std::path::Path>, fallback: PathBuf) -> PathBuf {
-    source_path.map(PathBuf::from).unwrap_or(fallback)
+fn source_path_or(source_path: Option<&Path>, fallback: std::path::PathBuf) -> std::path::PathBuf {
+    source_path
+        .map(std::path::PathBuf::from)
+        .unwrap_or(fallback)
 }
 
 fn workspace_counts(loaded: &LoadedWorkspace) -> Value {

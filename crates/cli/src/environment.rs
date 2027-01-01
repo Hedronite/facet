@@ -1,7 +1,7 @@
 use std::io::Read;
 
 use probe_core::EnvironmentResolutionError;
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
 use crate::{CliError, CommandOutput, WorkspaceInput, load};
 
@@ -15,7 +15,7 @@ pub(crate) fn create(
     let output = create_output(name, extends.as_deref());
     loaded
         .create_environment(name.to_owned(), extends)
-        .map_err(CliError::persistence)?;
+        .map_err(|error| CliError::persistence(&error))?;
     Ok(output)
 }
 
@@ -27,7 +27,7 @@ pub(crate) fn delete(
     let mut loaded = load(input, stdin)?;
     loaded
         .delete_environment(environment)
-        .map_err(CliError::persistence)?;
+        .map_err(|error| CliError::persistence(&error))?;
     Ok(CommandOutput {
         human: format!("Deleted environment {environment}\n"),
         json: json!({
@@ -51,7 +51,7 @@ pub(crate) fn rename(
         .find(|candidate| candidate.name == environment)
         .cloned()
         .ok_or_else(|| {
-            CliError::configuration(EnvironmentResolutionError::EnvironmentNotFound(
+            CliError::configuration(&EnvironmentResolutionError::EnvironmentNotFound(
                 environment.to_owned(),
             ))
         })?;
@@ -59,7 +59,7 @@ pub(crate) fn rename(
     replacement.name = name.to_owned();
     loaded
         .replace_environment(environment, replacement)
-        .map_err(CliError::persistence)?;
+        .map_err(|error| CliError::persistence(&error))?;
     Ok(CommandOutput {
         human: format!("Renamed environment {environment} to {name}\n"),
         json: json!({
@@ -102,7 +102,7 @@ pub(crate) fn set_variable(
     let output = variable_output("set", "Set", environment, name, Some(&value));
     loaded
         .update_environment_variable(environment, name, value)
-        .map_err(CliError::persistence)?;
+        .map_err(|error| CliError::persistence(&error))?;
     Ok(output)
 }
 
@@ -115,21 +115,20 @@ pub(crate) fn unset_variable(
     let mut loaded = load(input, stdin)?;
     loaded
         .unset_environment_variable(environment, name)
-        .map_err(CliError::persistence)?;
+        .map_err(|error| CliError::persistence(&error))?;
     Ok(variable_output("unset", "Unset", environment, name, None))
 }
 
 fn create_output(name: &str, extends: Option<&str>) -> CommandOutput {
-    let mut json = json!({
-        "environment": name,
-        "operation": "create",
-    });
+    let mut fields = Map::new();
+    fields.insert("environment".to_owned(), json!(name));
+    fields.insert("operation".to_owned(), json!("create"));
     if let Some(extends) = extends {
-        json["extends"] = json!(extends);
+        fields.insert("extends".to_owned(), json!(extends));
     }
     CommandOutput {
         human: format!("Created environment {name}\n"),
-        json,
+        json: Value::Object(fields),
     }
 }
 
@@ -140,16 +139,15 @@ fn variable_output(
     name: &str,
     value: Option<&str>,
 ) -> CommandOutput {
-    let mut json = json!({
-        "environment": environment,
-        "name": name,
-        "operation": operation,
-    });
+    let mut fields = Map::new();
+    fields.insert("environment".to_owned(), json!(environment));
+    fields.insert("name".to_owned(), json!(name));
+    fields.insert("operation".to_owned(), json!(operation));
     if let Some(value) = value {
-        json["value"] = json!(value);
+        fields.insert("value".to_owned(), json!(value));
     }
     CommandOutput {
         human: format!("{verb} environment variable {environment}.{name}\n"),
-        json,
+        json: Value::Object(fields),
     }
 }
