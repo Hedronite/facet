@@ -944,6 +944,14 @@ mod tests {
                 "frozen bundle: sourceSnapshot must be exactly {\"entry\", \"sources\"}",
             ),
             (
+                json!({
+                    "entry":"world.ncl",
+                    "sources":{"world.ncl":"let lib = 1 in {}"},
+                    "extra":1
+                }),
+                "frozen bundle: sourceSnapshot must be exactly {\"entry\", \"sources\"}",
+            ),
+            (
                 json!({"entry":1,"sources":{}}),
                 "frozen bundle: sourceSnapshot.entry must be a string",
             ),

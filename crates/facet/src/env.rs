@@ -461,4 +461,86 @@ mod tests {
         ensure_eq(&(parsed.secret && parsed.on_argv), &true, "parsed flags");
         Ok(())
     }
+
+    macro_rules! machine_fixture {
+        () => {{
+            let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let root = dir.path().join("workspace");
+            std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+            let machine =
+                MachineStore::open_at(&dir.path().join("machine.db"), &LatticeConfig::default())
+                    .map_err(|error| error.to_string())?;
+            let store = lattice::WorkspaceStore::open(&root, LatticeConfig::default())
+                .map_err(|error| error.to_string())?;
+            (dir, machine, store)
+        }};
+    }
+
+    #[test]
+    fn stored_row_returns_the_exact_machine_row() -> Result<(), String> {
+        let (_dir, machine, store) = machine_fixture!();
+        let secrets = SecretConfig::encrypted(b"test-key");
+        let workspace = store.workspace_id();
+        for (env, key, value) in [("dev", "OTHER", "other"), ("prod", "key", "x")] {
+            machine
+                .set_environment_with(
+                    EnvEntry::new(workspace, env, key, EnvironmentValue::Plain(value)),
+                    &secrets,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        machine
+            .set_environment_with(
+                EnvEntry::new(workspace, "dev", "key", EnvironmentValue::Plain("value")),
+                &secrets,
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = machine
+            .environments(workspace)
+            .map_err(|error| error.to_string())?;
+        let expected = rows
+            .iter()
+            .find(|row| row.name == "dev" && row.key == "key")
+            .cloned()
+            .ok_or("matching environment row missing")?;
+        let options = SetOptions {
+            path: None,
+            environment: "dev".to_owned(),
+            name: "key".to_owned(),
+            value: Zeroizing::new(String::new()),
+            secret: true,
+            on_argv: false,
+        };
+        let found = stored_row(&machine, &store, &options).map_err(|error| error.message)?;
+        ensure_eq(&found, &expected, "stored_row returns the exact row");
+        Ok(())
+    }
+
+    #[test]
+    fn stored_row_ignores_partial_matches() -> Result<(), String> {
+        let (_dir, machine, store) = machine_fixture!();
+        let secrets = SecretConfig::encrypted(b"test-key");
+        let workspace = store.workspace_id();
+        for (env, key) in [("dev", "OTHER"), ("prod", "key")] {
+            machine
+                .set_environment_with(
+                    EnvEntry::new(workspace, env, key, EnvironmentValue::Plain("v")),
+                    &secrets,
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let options = SetOptions {
+            path: None,
+            environment: "missing".to_owned(),
+            name: "key".to_owned(),
+            value: Zeroizing::new(String::new()),
+            secret: false,
+            on_argv: false,
+        };
+        let missing = stored_row(&machine, &store, &options).map_err(|error| error.message)?;
+        ensure_eq(&missing.name, &"missing", "no partial name match");
+        ensure_eq(&missing.key, &"key", "fallback key");
+        ensure_eq(&missing.secret, &false, "fallback secret flag");
+        Ok(())
+    }
 }

@@ -260,6 +260,20 @@ fn acceptance_version_human_and_json() {
             .is_some_and(|version| !version.is_empty()),
         "probeVersion should be present: {value}"
     );
+    let tui_help = facet(root).args(["tui", "--help"]).output().unwrap();
+    assert!(tui_help.status.success(), "tui --help exits zero");
+    let text = String::from_utf8(tui_help.stdout).unwrap();
+    assert!(
+        text.contains("Usage: facet tui"),
+        "tui --help names the tui: {text:?}"
+    );
+    let tui_bad = facet(root).args(["tui", "--unknown"]).output().unwrap();
+    assert_eq!(tui_bad.status.code(), Some(2), "tui rejects unknown args");
+    let stderr = String::from_utf8(tui_bad.stderr).unwrap();
+    assert!(
+        stderr.contains("error[invalid_arguments]"),
+        "tui writes invalid arguments to stderr: {stderr:?}"
+    );
 }
 
 #[test]

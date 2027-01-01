@@ -913,15 +913,174 @@ items:
         (" https://api.github.com/user", Some("api.github.com")),
     ];
 
-    fn ensure_eq<A: PartialEq<B> + std::fmt::Debug, B: std::fmt::Debug>(
-        actual: &A,
-        expected: &B,
-        message: &str,
-    ) {
-        assert!(actual == expected, "{message}: {actual:?} != {expected:?}");
+    macro_rules! ensure_eq {
+        ($actual:expr, $expected:expr, $message:expr $(,)?) => {{
+            let actual = &$actual;
+            let expected = &$expected;
+            assert!(
+                actual == expected,
+                "{}: {:?} != {:?}",
+                $message,
+                actual,
+                expected
+            );
+        }};
     }
     macro_rules! check {
-        ($condition:expr, $message:expr $(,)?) => {{ ensure_eq(&$condition, &true, $message) }};
+        ($condition:expr, $message:expr $(,)?) => {{ ensure_eq!($condition, true, $message) }};
+    }
+    macro_rules! request_with_url {
+        ($template:expr, $url:expr) => {{
+            let mut request = $template.clone();
+            request.url = Some($url.to_string());
+            request
+        }};
+    }
+    macro_rules! uses_gh_token {
+        ($merged:expr) => {{
+            $merged
+                .iter()
+                .any(|(name, value)| name == "githubToken" && value == GH_TOKEN)
+        }};
+    }
+
+    macro_rules! assert_refused_urls {
+        ($loaded:expr, $template:expr, $marker:expr) => {{
+            for (url, expected_host) in REFUSED_URLS {
+                let request = request_with_url!($template, url);
+                let mut hydration = Hydration::default();
+                let mut merged = Vec::new();
+                let error = match add_auth_token($loaded, &request, None, &mut hydration, &mut merged)
+                {
+                    Ok(()) => return Err(format!("{url} should refuse the gh token")),
+                    Err(error) => error,
+                };
+                check!(
+                    error.category == "github_token_host_refused",
+                    format!("{url} category"),
+                );
+                match expected_host {
+                    Some(host) => check!(
+                        error.details == Some(json!({ "host": host })),
+                        format!("{url} host details"),
+                    ),
+                    None => check!(error.details.is_none(), format!("{url} no details")),
+                }
+                check!(
+                    !$marker.exists(),
+                    format!("{url}: gh ran for a refused host")
+                );
+                check!(
+                    !uses_gh_token!(&merged),
+                    format!("{url}: token injected")
+                );
+                check!(
+                    hydration.redact.is_empty() && hydration.hydrated.is_empty(),
+                    format!("{url}: hydration mutated"),
+                );
+                check!(
+                    !hydration.lock.is_locked() && !hydration.references_secret,
+                    format!("{url}: lock raised"),
+                );
+            }
+            Ok::<(), String>(())
+        }};
+    }
+
+    macro_rules! assert_supplied_token_skips_gh {
+        ($loaded:expr, $template:expr, $marker:expr) => {{
+            let request = request_with_url!($template, "https://api.github.com/user");
+            let mut hydration = Hydration::default();
+            let mut merged = vec![("githubToken".to_owned(), "user-value".to_owned())];
+            add_auth_token($loaded, &request, None, &mut hydration, &mut merged)
+                .map_err(|error| error.message)?;
+            check!(!$marker.exists(), "gh ran for a supplied githubToken");
+            check!(
+                merged == [("githubToken".to_owned(), "user-value".to_owned())],
+                "supplied token overwritten",
+            );
+            check!(
+                hydration.redact.is_empty() && hydration.hydrated.is_empty(),
+                "supplied token hydrated",
+            );
+            check!(
+                !hydration.lock.is_locked() && !hydration.references_secret,
+                "supplied token locked",
+            );
+            Ok::<(), String>(())
+        }};
+    }
+
+    macro_rules! assert_allowed_urls {
+        ($loaded:expr, $template:expr, $marker:expr) => {{
+            for url in ALLOWED_URLS {
+                let request = request_with_url!($template, url);
+                let mut hydration = Hydration::default();
+                let mut merged = Vec::new();
+                add_auth_token($loaded, &request, None, &mut hydration, &mut merged).map_err(
+                    |error| format!("{url} should take the gh token: {}", error.message),
+                )?;
+                check!($marker.exists(), format!("{url}: gh did not run"));
+                check!(
+                    uses_gh_token!(&merged),
+                    format!("{url}: token missing from variables"),
+                );
+                check!(
+                    hydration
+                        .redact
+                        .iter()
+                        .any(|value| value.as_str() == GH_TOKEN),
+                    format!("{url}: token not redacted"),
+                );
+                check!(
+                    hydration.hydrated == ["githubToken"],
+                    format!("{url}: hydrated names"),
+                );
+                check!(hydration.source == Some("gh"), format!("{url}: source"),);
+                check!(
+                    hydration.lock == TransportLock::SecretReferenced
+                        && hydration.lock.is_locked()
+                        && hydration.references_secret,
+                    format!("{url}: lock"),
+                );
+            }
+            Ok::<(), String>(())
+        }};
+    }
+
+    macro_rules! assert_allowed_keeps_existing_lock {
+        ($loaded:expr, $template:expr) => {{
+            let request = request_with_url!($template, "https://api.github.com/user");
+            let mut hydration = Hydration {
+                lock: TransportLock::VarUnclassified,
+                ..Hydration::default()
+            };
+            let mut merged = Vec::new();
+            add_auth_token($loaded, &request, None, &mut hydration, &mut merged)
+                .map_err(|error| error.message)?;
+            check!(
+                hydration.lock == TransportLock::VarUnclassified,
+                "existing lock lowered",
+            );
+            check!(hydration.references_secret, "secret flag not raised");
+            Ok::<(), String>(())
+        }};
+    }
+
+    macro_rules! assert_empty_token_asks_gh {
+        ($loaded:expr, $template:expr) => {{
+            let request = request_with_url!($template, "https://api.github.com/user");
+            let mut hydration = Hydration::default();
+            let mut merged = vec![("githubToken".to_owned(), String::new())];
+            add_auth_token($loaded, &request, None, &mut hydration, &mut merged)
+                .map_err(|error| error.message)?;
+            check!(uses_gh_token!(&merged), "empty override did not ask gh");
+            check!(
+                hydration.lock == TransportLock::SecretReferenced,
+                "empty override lock",
+            );
+            Ok::<(), String>(())
+        }};
     }
 
     /// Runs [`stub_gh_child`] in a child process with a stub `gh` at
@@ -929,44 +1088,43 @@ items:
     /// touches the network.
     #[test]
     fn gh_token_is_injected_only_for_github_api() {
+        let run_gh_child = || -> Result<(), String> {
+            let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+            let marker = dir.path().join("gh-ran");
+            let gh = dir.path().join("gh");
+            std::fs::write(
+                &gh,
+                format!(
+                    "#!/bin/sh\n: > '{}'\nprintf '%s\\n' '{GH_TOKEN}'\n",
+                    marker.display()
+                ),
+            )
+            .map_err(|error| error.to_string())?;
+            std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+                .map_err(|error| error.to_string())?;
+            let current = std::env::current_exe().map_err(|error| error.to_string())?;
+            let child = Command::new(current)
+                .args(["--exact", "run::tests::stub_gh_child", "--ignored"])
+                .args(["--nocapture", "--test-threads=1"])
+                .env("FACET_GH", &gh)
+                .env_remove("FACET_NO_SUBPROCESS")
+                .env(CHILD, &marker)
+                .output()
+                .map_err(|error| error.to_string())?;
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            check!(
+                child.status.success(),
+                format!("stub gh child failed: {stdout}"),
+            );
+            check!(
+                stdout.contains("1 passed"),
+                "the stub gh child test should run",
+            );
+            Ok(())
+        };
         if let Err(error) = run_gh_child() {
             assert!(error.is_empty(), "stub gh child failed: {error}");
         }
-    }
-
-    fn run_gh_child() -> Result<(), String> {
-        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
-        let marker = dir.path().join("gh-ran");
-        let gh = dir.path().join("gh");
-        std::fs::write(
-            &gh,
-            format!(
-                "#!/bin/sh\n: > '{}'\nprintf '%s\\n' '{GH_TOKEN}'\n",
-                marker.display()
-            ),
-        )
-        .map_err(|error| error.to_string())?;
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
-            .map_err(|error| error.to_string())?;
-        let current = std::env::current_exe().map_err(|error| error.to_string())?;
-        let child = Command::new(current)
-            .args(["--exact", "run::tests::stub_gh_child", "--ignored"])
-            .args(["--nocapture", "--test-threads=1"])
-            .env("FACET_GH", &gh)
-            .env_remove("FACET_NO_SUBPROCESS")
-            .env(CHILD, &marker)
-            .output()
-            .map_err(|error| error.to_string())?;
-        let stdout = String::from_utf8_lossy(&child.stdout);
-        check!(
-            child.status.success(),
-            &format!("stub gh child failed: {stdout}"),
-        );
-        check!(
-            stdout.contains("1 passed"),
-            "the stub gh child test should run",
-        );
-        Ok(())
     }
 
     #[test]
@@ -976,175 +1134,117 @@ items:
             return;
         };
         let marker = Path::new(&marker);
-        if let Err(error) = run_stub_checks(marker) {
+        let run_stub_checks = || -> Result<(), String> {
+            let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes())
+                .map_err(|error| error.message)?;
+            let template = lookup_request(&loaded, "items/0")
+                .map_err(|error| error.message)?
+                .clone();
+            assert_refused_urls!(&loaded, &template, marker)?;
+            assert_supplied_token_skips_gh!(&loaded, &template, marker)?;
+            assert_allowed_urls!(&loaded, &template, marker)?;
+            assert_allowed_keeps_existing_lock!(&loaded, &template)?;
+            assert_empty_token_asks_gh!(&loaded, &template)
+        };
+        if let Err(error) = run_stub_checks() {
             assert!(error.is_empty(), "stub gh child failed: {error}");
         }
     }
 
-    fn run_stub_checks(marker: &Path) -> Result<(), String> {
+    #[test]
+    fn preview_url_filters_disabled_query_items() {
+        let preview = json!({
+            "url": "https://api.github.com/user",
+            "query": [
+                {"name": "enabled", "value": "yes"},
+                {"name": "disabled", "value": "no", "disabled": true}
+            ]
+        });
+        assert_eq!(
+            preview_url(&preview),
+            "https://api.github.com/user?enabled=yes",
+            "disabled query items are filtered"
+        );
+        assert_eq!(preview_url(&json!({})), "<unset>", "missing url");
+        let plain = json!({"url": "https://example.test/x"});
+        assert_eq!(preview_url(&plain), "https://example.test/x");
+    }
+
+    #[test]
+    fn dry_run_human_renders_headers_and_body_variants() {
+        let preview = json!({
+            "method": "POST",
+            "url": "https://example.test/item",
+            "headers": [
+                {"name": "Content-Type", "value": "application/json"},
+                {"name": "X-Test", "value": "1"}
+            ],
+            "body": {"content": "hello", "sizeBytes": 5}
+        });
+        let human = dry_run_human(&preview);
+        assert!(human.contains("POST https://example.test/item"), "{human}");
+        assert!(human.contains("Content-Type: application/json"), "{human}");
+        assert!(human.contains("X-Test: 1"), "{human}");
+        assert!(human.contains("hello\n"), "content gets a trailing newline");
+        let empty = dry_run_human(&json!({"method": "GET"}));
+        assert!(empty.contains("GET <unset>"), "{empty}");
+        assert!(empty.contains("  (none)\n"), "{empty}");
+        assert!(empty.contains("(no body)\n"), "{empty}");
+        let omitted = json!({
+            "method": "DELETE",
+            "url": "https://example.test/item",
+            "headers": [],
+            "body": {"sizeBytes": 42}
+        });
+        let human = dry_run_human(&omitted);
+        assert!(human.contains("Body omitted (42 bytes)\n"), "{human}");
+        let newline = json!({
+            "method": "POST",
+            "url": "https://example.test/item",
+            "body": {"content": "line\n"}
+        });
+        let human = dry_run_human(&newline);
+        assert!(human.contains("line\n"), "{human}");
+        assert!(!human.contains("line\n\n"), "existing newline is kept");
+    }
+
+    #[test]
+    fn resolve_selected_resolves_variables_and_enforces_strict_mode() -> Result<(), String> {
         let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes())
             .map_err(|error| error.message)?;
-        let template = lookup_request(&loaded, "items/0")
+        let raw = lookup_request(&loaded, "items/0")
             .map_err(|error| error.message)?
             .clone();
-        assert_refused_urls(&loaded, &template, marker)?;
-        assert_supplied_token_skips_gh(&loaded, &template, marker)?;
-        assert_allowed_urls(&loaded, &template, marker)?;
-        assert_allowed_keeps_existing_lock(&loaded, &template)?;
-        assert_empty_token_asks_gh(&loaded, &template)
-    }
-
-    fn request_with_url(template: &HttpRequest, url: &str) -> HttpRequest {
-        let mut request = template.clone();
-        request.url = Some(url.to_owned());
-        request
-    }
-
-    fn uses_gh_token(merged: &[(String, String)]) -> bool {
-        merged
-            .iter()
-            .any(|(name, value)| name == "githubToken" && value == GH_TOKEN)
-    }
-
-    fn assert_refused_urls(
-        loaded: &LoadedWorkspace,
-        template: &HttpRequest,
-        marker: &Path,
-    ) -> Result<(), String> {
-        for (url, expected_host) in REFUSED_URLS {
-            let request = request_with_url(template, url);
-            let mut hydration = Hydration::default();
-            let mut merged = Vec::new();
-            let error = match add_auth_token(loaded, &request, None, &mut hydration, &mut merged) {
-                Ok(()) => return Err(format!("{url} should refuse the gh token")),
-                Err(error) => error,
-            };
-            check!(
-                error.category == "github_token_host_refused",
-                &format!("{url} category"),
-            );
-            match expected_host {
-                Some(host) => check!(
-                    error.details == Some(json!({ "host": host })),
-                    &format!("{url} host details"),
-                ),
-                None => check!(error.details.is_none(), &format!("{url} no details")),
-            }
-            check!(
-                !marker.exists(),
-                &format!("{url}: gh ran for a refused host")
-            );
-            check!(!uses_gh_token(&merged), &format!("{url}: token injected"));
-            check!(
-                hydration.redact.is_empty() && hydration.hydrated.is_empty(),
-                &format!("{url}: hydration mutated"),
-            );
-            check!(
-                !hydration.lock.is_locked() && !hydration.references_secret,
-                &format!("{url}: lock raised"),
-            );
+        let partial = vec![("githubToken".to_owned(), "tok".to_owned())];
+        let lenient = resolve_selected(&loaded, &raw, None, &partial, StrictMode::Lenient)
+            .map_err(|error| error.message)?;
+        let header = lenient
+            .headers
+            .first()
+            .ok_or("resolved request lost its header")?;
+        if header.value != "Bearer tok" {
+            return Err(format!("variables are not substituted: {}", header.value));
         }
-        Ok(())
-    }
-
-    fn assert_supplied_token_skips_gh(
-        loaded: &LoadedWorkspace,
-        template: &HttpRequest,
-        marker: &Path,
-    ) -> Result<(), String> {
-        let request = request_with_url(template, "https://api.github.com/user");
-        let mut hydration = Hydration::default();
-        let mut merged = vec![("githubToken".to_owned(), "user-value".to_owned())];
-        add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
-            .map_err(|error| error.message)?;
-        check!(!marker.exists(), "gh ran for a supplied githubToken",);
-        check!(
-            merged == [("githubToken".to_owned(), "user-value".to_owned())],
-            "supplied token overwritten",
-        );
-        check!(
-            hydration.redact.is_empty() && hydration.hydrated.is_empty(),
-            "supplied token hydrated",
-        );
-        check!(
-            !hydration.lock.is_locked() && !hydration.references_secret,
-            "supplied token locked",
-        );
-        Ok(())
-    }
-
-    fn assert_allowed_urls(
-        loaded: &LoadedWorkspace,
-        template: &HttpRequest,
-        marker: &Path,
-    ) -> Result<(), String> {
-        for url in ALLOWED_URLS {
-            let request = request_with_url(template, url);
-            let mut hydration = Hydration::default();
-            let mut merged = Vec::new();
-            add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
-                .map_err(|error| format!("{url} should take the gh token: {}", error.message))?;
-            check!(marker.exists(), &format!("{url}: gh did not run"));
-            check!(
-                uses_gh_token(&merged),
-                &format!("{url}: token missing from variables"),
-            );
-            check!(
-                hydration
-                    .redact
-                    .iter()
-                    .any(|value| value.as_str() == GH_TOKEN),
-                &format!("{url}: token not redacted"),
-            );
-            check!(
-                hydration.hydrated == ["githubToken"],
-                &format!("{url}: hydrated names"),
-            );
-            check!(hydration.source == Some("gh"), &format!("{url}: source"),);
-            check!(
-                hydration.lock == TransportLock::SecretReferenced
-                    && hydration.lock.is_locked()
-                    && hydration.references_secret,
-                &format!("{url}: lock"),
-            );
+        let strict = resolve_selected(&loaded, &raw, None, &partial, StrictMode::Strict);
+        if strict.is_ok() {
+            return Err("strict mode accepted unresolved variables".to_owned());
         }
-        Ok(())
-    }
-
-    fn assert_allowed_keeps_existing_lock(
-        loaded: &LoadedWorkspace,
-        template: &HttpRequest,
-    ) -> Result<(), String> {
-        let request = request_with_url(template, "https://api.github.com/user");
-        let mut hydration = Hydration {
-            lock: TransportLock::VarUnclassified,
-            ..Hydration::default()
-        };
-        let mut merged = Vec::new();
-        add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
+        let full = vec![
+            ("base".to_owned(), "https://api.github.com".to_owned()),
+            ("githubToken".to_owned(), "tok".to_owned()),
+        ];
+        let resolved = resolve_selected(&loaded, &raw, None, &full, StrictMode::Strict)
             .map_err(|error| error.message)?;
-        check!(
-            hydration.lock == TransportLock::VarUnclassified,
-            "existing lock lowered",
-        );
-        check!(hydration.references_secret, "secret flag not raised");
-        Ok(())
-    }
-
-    fn assert_empty_token_asks_gh(
-        loaded: &LoadedWorkspace,
-        template: &HttpRequest,
-    ) -> Result<(), String> {
-        let request = request_with_url(template, "https://api.github.com/user");
-        let mut hydration = Hydration::default();
-        let mut merged = vec![("githubToken".to_owned(), String::new())];
-        add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
-            .map_err(|error| error.message)?;
-        check!(uses_gh_token(&merged), "empty override did not ask gh");
-        check!(
-            hydration.lock == TransportLock::SecretReferenced,
-            "empty override lock",
-        );
+        if resolved.url.as_deref() != Some("https://api.github.com/user") {
+            return Err(format!("resolved url: {:?}", resolved.url));
+        }
+        let header = resolved
+            .headers
+            .first()
+            .ok_or("strict resolved request lost its header")?;
+        if header.value != "Bearer tok" {
+            return Err(format!("strict header: {}", header.value));
+        }
         Ok(())
     }
 }

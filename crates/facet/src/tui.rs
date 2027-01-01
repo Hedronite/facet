@@ -39,7 +39,7 @@ pub fn run_tui(args: &[String]) -> u8 {
         run_cli_with(
             cli,
             setup_terminal,
-            restore_terminal,
+            || restore_terminal_with(crossterm::terminal::disable_raw_mode, leave_stdout),
             |runtime, terminal, cli| runtime.block_on(run_app(terminal, cli)),
         )
     })
@@ -111,17 +111,13 @@ fn run_with_terminal<T>(
 
 async fn run_app<B: Backend>(terminal: &mut Terminal<B>, cli: &Cli) -> u8 {
     let mut app = load_app(cli).await;
-    run_loaded_app(&mut app, terminal).await
+    finish_app_result(app.run(terminal).await)
 }
 
 async fn load_app(cli: &Cli) -> App {
     let mut app = App::load(cli.path.as_deref()).await;
     apply_theme(&mut app, cli);
     app
-}
-
-async fn run_loaded_app<B: Backend>(app: &mut App, terminal: &mut Terminal<B>) -> u8 {
-    finish_app_result(app.run(terminal).await)
 }
 
 fn finish_app_result(result: Result<(), facet_tui::TuiError>) -> u8 {
@@ -224,10 +220,6 @@ fn enter_terminal<W: io::Write>(mut writer: W) -> io::Result<W> {
         crossterm::cursor::Hide
     )?;
     Ok(writer)
-}
-
-fn restore_terminal() -> io::Result<()> {
-    restore_terminal_with(crossterm::terminal::disable_raw_mode, leave_stdout)
 }
 
 fn leave_stdout() -> io::Result<()> {
@@ -478,20 +470,46 @@ mod tests {
     }
 
     #[test]
-    fn run_app_with_test_backend_exercises_loop() {
+    fn run_app_with_test_backend_never_reports_success() {
         if let Ok(runtime) = build_runtime() {
             let mut terminal = match Terminal::new(ratatui::backend::TestBackend::new(20, 5)) {
                 Ok(terminal) => terminal,
                 Err(never) => match never {},
             };
             let cli = Cli::default();
-            runtime.block_on(async {
-                let _timed = tokio::time::timeout(
+            let outcome = runtime.block_on(async {
+                tokio::time::timeout(
                     std::time::Duration::from_millis(120),
                     run_app(&mut terminal, &cli),
                 )
-                .await;
+                .await
             });
+            assert_ne!(outcome.ok(), Some(0), "run_app must not stub success");
         }
+    }
+
+    #[test]
+    fn leave_stdout_writes_escape_sequences() -> Result<(), String> {
+        if std::env::var_os("FACET_TUI_LEAVE_CHILD").is_some() {
+            leave_stdout().map_err(|error| error.to_string())?;
+            return Ok(());
+        }
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "tui::tests::leave_stdout_writes_escape_sequences",
+                "--nocapture",
+            ])
+            .env("FACET_TUI_LEAVE_CHILD", "1")
+            .output()
+            .map_err(|error| error.to_string())?;
+        if !output.status.success() {
+            return Err(format!("leave child failed: {}", output.status));
+        }
+        if output.stdout.is_empty() {
+            return Err("leave_stdout must write terminal control sequences".to_owned());
+        }
+        Ok(())
     }
 }

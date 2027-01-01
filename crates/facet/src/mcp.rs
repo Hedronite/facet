@@ -78,14 +78,16 @@ pub fn run_mcp(args: &[String]) -> u8 {
             emit::stderr_text("error[invalid_arguments]: mcp takes no arguments\n");
             2
         }
-        McpMode::Serve => serve_stdio(),
+        McpMode::Serve => {
+            let stdin = io::stdin().lock();
+            let stdout = io::stdout().lock();
+            serve_exit(serve(stdin, stdout))
+        }
     }
 }
 
-fn serve_stdio() -> u8 {
-    let stdin = io::stdin().lock();
-    let stdout = io::stdout().lock();
-    match serve(stdin, stdout) {
+fn serve_exit(result: io::Result<()>) -> u8 {
+    match result {
         Ok(()) => 0,
         Err(error) => {
             emit::stderr_text(&format!("error[mcp_io]: {error}\n"));
@@ -927,7 +929,7 @@ mod tests {
 
     use super::{
         Args, FrameKind, HANDLERS, MAX_FRAME_BYTES, TOOLS, frame_response, handle, mcp_mode, serve,
-        tool_descriptions,
+        serve_exit, tool_descriptions,
     };
     use crate::json_ext;
 
@@ -942,6 +944,14 @@ mod tests {
             Some(value) => value,
             None => unreachable!("expected Some"),
         }
+    }
+
+    #[test]
+    fn frame_limit_and_io_exit_codes_are_pinned() {
+        assert_eq!(MAX_FRAME_BYTES, 8_388_608, "8 MiB frame limit");
+        assert_eq!(serve_exit(Ok(())), 0, "clean EOF exits zero");
+        let error = std::io::Error::other("broken pipe");
+        assert_eq!(serve_exit(Err(error)), 1, "io failure exits one");
     }
 
     #[test]

@@ -382,8 +382,6 @@ fn owned_command(args: &[String]) -> bool {
 
 fn wants_help(args: &[String]) -> bool {
     args.is_empty()
-        || args == ["-h"]
-        || args == ["--help"]
         || args
             .iter()
             .any(|argument| matches!(argument.as_str(), "-h" | "--help"))
@@ -592,6 +590,21 @@ mod tests {
         CommandOutput, FailureFormat, INVALID_ARGUMENTS_EXIT_CODE, OutputMode, command_result,
         json_ext, owned, owned_command, redact_strings, run, run_with_stdin, strip_global_flags,
     };
+
+    #[test]
+    fn wants_help_covers_empty_flags_and_other_arguments() {
+        assert!(super::wants_help(&[]), "empty args show help");
+        assert!(super::wants_help(&["-h".to_owned()]), "short help flag");
+        assert!(super::wants_help(&["--help".to_owned()]), "long help flag");
+        assert!(
+            super::wants_help(&["history".to_owned(), "--help".to_owned()]),
+            "help flag after a command"
+        );
+        assert!(
+            !super::wants_help(&["history".to_owned()]),
+            "commands do not ask for help"
+        );
+    }
 
     #[test]
     fn version_names_both_binaries() {
