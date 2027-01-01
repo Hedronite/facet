@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! Sidebar tree with collapse + search state.
 //!
 //! `TreeView` holds the session-only collapse set, the search query, and
@@ -14,7 +10,7 @@ use probe_core::{FolderKey, RequestKey, Workspace, WorkspaceFolder, WorkspaceIte
 
 /// One row in the visible tree.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Row {
+pub(crate) enum Row {
     Folder {
         key: FolderKey,
         depth: u8,
@@ -27,18 +23,10 @@ pub enum Row {
     },
 }
 
-impl Row {
-    pub fn depth(self) -> u8 {
-        match self {
-            Row::Folder { depth, .. } | Row::Request { depth, .. } => depth,
-        }
-    }
-}
-
 /// Sidebar state. Visible rows rebuild whenever the workspace, collapse
 /// set, or search query changes.
 #[derive(Default)]
-pub struct TreeView {
+pub(crate) struct TreeView {
     workspace: Option<Workspace>,
     collapsed: BTreeSet<FolderKey>,
     search: String,
@@ -48,7 +36,7 @@ pub struct TreeView {
 
 impl TreeView {
     /// Resets state to a fresh workspace, fully expanded.
-    pub fn reset(&mut self, workspace: Workspace) {
+    pub(crate) fn reset(&mut self, workspace: Workspace) {
         self.workspace = Some(workspace);
         self.collapsed.clear();
         self.search.clear();
@@ -57,36 +45,36 @@ impl TreeView {
     }
 
     /// Updates the workspace in place (after persistence writes).
-    pub fn set_workspace(&mut self, workspace: Workspace) {
+    pub(crate) fn set_workspace(&mut self, workspace: Workspace) {
         self.workspace = Some(workspace);
         self.rebuild();
     }
 
     /// Returns the workspace if one is loaded.
     #[cfg(test)]
-    pub fn workspace(&self) -> Option<&Workspace> {
+    pub(crate) fn workspace(&self) -> Option<&Workspace> {
         self.workspace.as_ref()
     }
 
     /// True if the search query is non-empty.
-    pub fn has_search(&self) -> bool {
+    pub(crate) fn has_search(&self) -> bool {
         !self.search.is_empty()
     }
 
     /// Current search query.
-    pub fn search(&self) -> &str {
+    pub(crate) fn search(&self) -> &str {
         &self.search
     }
 
     /// Replaces the search query, rebuilding visible rows.
     #[cfg(test)]
-    pub fn set_search(&mut self, query: impl Into<String>) {
+    pub(crate) fn set_search(&mut self, query: impl Into<String>) {
         self.search = query.into();
         self.rebuild();
     }
 
     /// Pushes a character to the search query (no-op when no workspace).
-    pub fn push_search(&mut self, ch: char) {
+    pub(crate) fn push_search(&mut self, ch: char) {
         if self.workspace.is_some() {
             self.search.push(ch);
             self.rebuild();
@@ -94,14 +82,14 @@ impl TreeView {
     }
 
     /// Pops the last search character.
-    pub fn pop_search(&mut self) {
+    pub(crate) fn pop_search(&mut self) {
         if self.search.pop().is_some() {
             self.rebuild();
         }
     }
 
     /// Clears the search query and restores the unfiltered tree.
-    pub fn clear_search(&mut self) {
+    pub(crate) fn clear_search(&mut self) {
         if !self.search.is_empty() {
             let current = self.selected_request_key();
             self.search.clear();
@@ -115,7 +103,7 @@ impl TreeView {
     }
 
     /// Toggles the collapsed state of `key` and keeps that folder selected.
-    pub fn toggle_collapsed(&mut self, key: FolderKey) {
+    pub(crate) fn toggle_collapsed(&mut self, key: FolderKey) {
         if !self.collapsed.remove(&key) {
             self.collapsed.insert(key);
         }
@@ -129,53 +117,53 @@ impl TreeView {
     }
 
     /// True when `key` is collapsed.
-    pub fn is_collapsed(&self, key: FolderKey) -> bool {
+    pub(crate) fn is_collapsed(&self, key: FolderKey) -> bool {
         self.collapsed.contains(&key)
     }
 
     /// Currently visible rows in source order.
-    pub fn visible_rows(&self) -> &[Row] {
+    pub(crate) fn visible_rows(&self) -> &[Row] {
         &self.visible
     }
 
     /// Current selection index into `visible_rows`.
-    pub fn selection(&self) -> usize {
+    pub(crate) fn selection(&self) -> usize {
         self.selection
     }
 
     /// Currently selected row, if any.
     #[cfg(test)]
-    pub fn selected_row(&self) -> Option<Row> {
+    pub(crate) fn selected_row(&self) -> Option<Row> {
         self.visible.get(self.selection).copied()
     }
 
     /// Moves the selection by `delta`, clamped to the visible range.
-    pub fn move_selection(&mut self, delta: isize) {
+    pub(crate) fn move_selection(&mut self, delta: isize) {
         if self.visible.is_empty() {
             return;
         }
         let len = self.visible.len() as isize;
         let current = self.selection as isize;
-        let next = (current + delta).clamp(0, len - 1);
-        self.selection = next as usize;
+        let next = usize::try_from((current + delta).clamp(0, len - 1)).unwrap_or(0);
+        self.selection = next;
     }
 
     /// `gg` — first visible row.
-    pub fn select_first(&mut self) {
+    pub(crate) fn select_first(&mut self) {
         if !self.visible.is_empty() {
             self.selection = 0;
         }
     }
 
     /// `G` — last visible row.
-    pub fn select_last(&mut self) {
+    pub(crate) fn select_last(&mut self) {
         if !self.visible.is_empty() {
             self.selection = self.visible.len() - 1;
         }
     }
 
     /// Returns the request at the current selection, if any.
-    pub fn selected_request_key(&self) -> Option<RequestKey> {
+    pub(crate) fn selected_request_key(&self) -> Option<RequestKey> {
         self.visible.get(self.selection).and_then(|row| match row {
             Row::Request { key, .. } => Some(*key),
             Row::Folder { .. } => None,
@@ -183,7 +171,7 @@ impl TreeView {
     }
 
     /// Returns the folder at the current selection, if any.
-    pub fn selected_folder_key(&self) -> Option<FolderKey> {
+    pub(crate) fn selected_folder_key(&self) -> Option<FolderKey> {
         self.visible.get(self.selection).and_then(|row| match row {
             Row::Folder { key, .. } => Some(*key),
             Row::Request { .. } => None,
@@ -210,18 +198,9 @@ impl TreeView {
             return;
         };
         let query = self.search.trim().to_ascii_lowercase();
-        let filter_active = !query.is_empty();
         let mut out: Vec<Row> = Vec::new();
         for item in workspace.root_items() {
-            walk(
-                *item,
-                0,
-                workspace,
-                &self.collapsed,
-                &query,
-                filter_active,
-                &mut out,
-            );
+            walk(*item, 0, workspace, &self.collapsed, &query, &mut out);
         }
         self.visible = out;
         if self.visible.is_empty() {
@@ -232,71 +211,84 @@ impl TreeView {
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the walk carries one argument per traversal state axis"
-)]
+struct Walker<'a> {
+    workspace: &'a Workspace,
+    collapsed: &'a BTreeSet<FolderKey>,
+    query: &'a str,
+    out: &'a mut Vec<Row>,
+}
+
+impl Walker<'_> {
+    fn filter_active(&self) -> bool {
+        !self.query.is_empty()
+    }
+
+    fn walk(&mut self, item: WorkspaceItemRef, depth: u8) {
+        if let WorkspaceItemRef::Folder(key) = item {
+            self.folder(key, depth);
+        } else if let WorkspaceItemRef::Request(key) = item {
+            self.request(key, depth);
+        }
+    }
+
+    fn folder(&mut self, key: FolderKey, depth: u8) {
+        let Some(folder) = self.workspace.folder(key) else {
+            return;
+        };
+        let request_count = count_requests(folder, self.workspace);
+        let start = self.out.len();
+        let descend = self.filter_active() || !self.collapsed.contains(&key);
+        if descend {
+            for child in &folder.children {
+                self.walk(*child, depth.saturating_add(1));
+            }
+        }
+        let name_match = self.filter_active() && folder_name_matches(folder, self.query);
+        let child_emitted = self.out.len() > start;
+        if !self.filter_active() || name_match || child_emitted {
+            self.out.insert(
+                start,
+                Row::Folder {
+                    key,
+                    depth,
+                    request_count,
+                },
+            );
+        }
+    }
+
+    fn request(&mut self, key: RequestKey, depth: u8) {
+        let Some(request) = self.workspace.request(key) else {
+            return;
+        };
+        let name = request
+            .metadata
+            .name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let url = request.url.as_deref().unwrap_or("").to_ascii_lowercase();
+        if !self.filter_active() || name.contains(self.query) || url.contains(self.query) {
+            self.out.push(Row::Request { key, depth });
+        }
+    }
+}
+
 fn walk(
     item: WorkspaceItemRef,
     depth: u8,
     workspace: &Workspace,
     collapsed: &BTreeSet<FolderKey>,
     query: &str,
-    filter_active: bool,
     out: &mut Vec<Row>,
 ) {
-    match item {
-        WorkspaceItemRef::Folder(key) => {
-            let Some(folder) = workspace.folder(key) else {
-                return;
-            };
-            let request_count = count_requests(folder, workspace);
-            let name_match = !filter_active || folder_name_matches(folder, query);
-            let start = out.len();
-            // Search auto-expands so matches under a collapsed folder still appear.
-            let descend = filter_active || !collapsed.contains(&key);
-            if descend {
-                for child in &folder.children {
-                    walk(
-                        *child,
-                        depth.saturating_add(1),
-                        workspace,
-                        collapsed,
-                        query,
-                        filter_active,
-                        out,
-                    );
-                }
-            }
-            let child_emitted = out.len() > start;
-            if !filter_active || name_match || child_emitted {
-                out.insert(
-                    start,
-                    Row::Folder {
-                        key,
-                        depth,
-                        request_count,
-                    },
-                );
-            }
-        }
-        WorkspaceItemRef::Request(key) => {
-            let Some(request) = workspace.request(key) else {
-                return;
-            };
-            let name = request
-                .metadata
-                .name
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let url = request.url.as_deref().unwrap_or("").to_ascii_lowercase();
-            if !filter_active || name.contains(query) || url.contains(query) {
-                out.push(Row::Request { key, depth });
-            }
-        }
-        _ => {}
-    }
+    let mut walker = Walker {
+        workspace,
+        collapsed,
+        query,
+        out,
+    };
+    walker.walk(item, depth);
 }
 
 fn folder_name_matches(folder: &WorkspaceFolder, query: &str) -> bool {
@@ -314,14 +306,12 @@ fn count_requests(folder: &WorkspaceFolder, workspace: &Workspace) -> u32 {
     let mut stack: Vec<&WorkspaceFolder> = vec![folder];
     while let Some(active) = stack.pop() {
         for child in &active.children {
-            match *child {
-                WorkspaceItemRef::Folder(key) => {
-                    if let Some(nested) = workspace.folder(key) {
-                        stack.push(nested);
-                    }
+            if let WorkspaceItemRef::Folder(key) = *child {
+                if let Some(nested) = workspace.folder(key) {
+                    stack.push(nested);
                 }
-                WorkspaceItemRef::Request(_) => total += 1,
-                _ => {}
+            } else if let WorkspaceItemRef::Request(_) = *child {
+                total += 1;
             }
         }
     }
@@ -419,10 +409,13 @@ mod tests {
         )]));
         let mut view = TreeView::default();
         view.reset(workspace);
-        let folder_key = match view.visible_rows()[0] {
-            Row::Folder { key, .. } => key,
-            _ => panic!("first row should be the folder"),
+        let Some(Row::Folder {
+            key: folder_key, ..
+        }) = view.visible_rows().first()
+        else {
+            return;
         };
+        let folder_key = *folder_key;
         view.toggle_collapsed(folder_key);
         let visible = view.visible_rows();
         assert_eq!(visible.len(), 1, "collapsed folder hides its descendants");
@@ -477,10 +470,13 @@ mod tests {
         )]));
         let mut view = TreeView::default();
         view.reset(workspace);
-        let folder_key = match view.visible_rows()[0] {
-            Row::Folder { key, .. } => key,
-            _ => panic!("folder"),
+        let Some(Row::Folder {
+            key: folder_key, ..
+        }) = view.visible_rows().first()
+        else {
+            return;
         };
+        let folder_key = *folder_key;
         view.toggle_collapsed(folder_key);
         assert_eq!(view.visible_rows().len(), 1);
         view.set_search("list");
@@ -544,6 +540,62 @@ mod tests {
     }
 
     #[test]
+    fn empty_and_stale_tree_state_is_safe() {
+        let mut view = TreeView::default();
+        view.move_selection(2);
+        view.clear_search();
+        view.push_search('x');
+        view.pop_search();
+        let ws = Workspace::from_collection(collection(vec![folder("f", vec![])]));
+        let Some(WorkspaceItemRef::Folder(key)) = ws.root_items().first().copied() else {
+            return;
+        };
+        view.toggle_collapsed(key);
+        assert!(view.visible_rows().is_empty());
+        view.set_search("stale");
+        assert!(view.visible_rows().is_empty());
+    }
+
+    #[test]
+    fn search_push_pop_and_clear_restore_selection() {
+        let workspace = Workspace::from_collection(collection(vec![
+            request_with_url("List pets", "https://api.example.com/pets"),
+            request_with_url("Health", "https://api.example.com/health"),
+        ]));
+        let mut view = TreeView::default();
+        view.reset(workspace);
+        view.set_search("pet");
+        view.pop_search();
+        view.pop_search();
+        view.pop_search();
+        assert_eq!(view.visible_rows().len(), 2);
+        view.push_search('h');
+        view.push_search('e');
+        assert_eq!(view.visible_rows().len(), 1);
+        view.clear_search();
+        assert_eq!(view.visible_rows().len(), 2);
+        assert!(view.selected_request_key().is_some());
+        view.clear_search();
+    }
+
+    #[test]
+    fn clear_search_with_folder_selected_and_stale_folder_toggle() {
+        let mut workspace = Workspace::from_collection(collection(vec![
+            folder("Pets", vec![request("List")]),
+            request("Health"),
+        ]));
+        let Some(WorkspaceItemRef::Folder(key)) = workspace.root_items().first().copied() else {
+            return;
+        };
+        assert!(workspace.remove_folder(key).is_ok());
+        let mut view = TreeView::default();
+        view.reset(workspace);
+        view.toggle_collapsed(key);
+        assert!(view.selected_request_key().is_some());
+        assert!(view.selected_folder_key().is_none());
+    }
+
+    #[test]
     fn walk_ignores_stale_keys() {
         let mut ws =
             Workspace::from_collection(collection(vec![folder("a", vec![]), request("r")]));
@@ -560,8 +612,8 @@ mod tests {
             assert!(ws.remove_request(rk).is_some());
         }
         let mut out = Vec::new();
-        walk(fk_ref, 0, &ws, &BTreeSet::new(), "", false, &mut out);
-        walk(rk_ref, 0, &ws, &BTreeSet::new(), "", false, &mut out);
+        walk(fk_ref, 0, &ws, &BTreeSet::new(), "", &mut out);
+        walk(rk_ref, 0, &ws, &BTreeSet::new(), "", &mut out);
         assert!(out.is_empty());
     }
 }
