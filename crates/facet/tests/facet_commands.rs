@@ -1449,6 +1449,13 @@ fn diff_is_hash_first_and_exit_1_when_different() {
     sandbox.set_duration_ms(&id_b, 20).unwrap();
     let equal = sandbox.run_json(&["diff", &id_a, &id_b, ws]).unwrap();
     assert_equal_diff(&equal);
+    let hash = equal
+        .key("request")
+        .key("hash")
+        .key("a")
+        .as_str()
+        .unwrap_or_default();
+    let short = format!("{}…", hash.get(..12).unwrap_or(hash));
     assert_golden("diff_equal.json", &normalize(equal)).unwrap();
     let status = sandbox
         .facet()
@@ -1457,10 +1464,11 @@ fn diff_is_hash_first_and_exit_1_when_different() {
         .unwrap();
     assert_eq!(status.status.code(), Some(0));
     let human = String::from_utf8_lossy(&status.stdout);
-    assert!(human.contains("request hash: equal ("), "{human}");
+    assert!(
+        human.contains(&format!("request hash: equal ({short})")),
+        "{human}"
+    );
     assert!(human.contains("response body: equal"), "{human}");
-    let two_args = sandbox.run_json(&["diff", &id_a, &id_b]).unwrap();
-    assert_eq!(*two_args.key("equal"), true, "two-arg diff uses cwd");
 }
 
 fn assert_changed_diff(changed: &Value) {
@@ -1591,6 +1599,31 @@ fn diff_missing_runs_and_store_exit_codes() {
     assert_eq!(*error.key("error").key("category"), "lattice_not_found");
     let (code, _) = sandbox.run_error_json(&["diff", &id_a]).unwrap();
     assert_eq!(code, 2);
+    let two_args = sandbox.run_json(&["diff", &id_a, &id_a]).unwrap();
+    assert_eq!(*two_args.key("equal"), true, "two-arg diff uses cwd");
+}
+
+#[test]
+fn replay_with_only_run_id_uses_the_current_workspace() {
+    let sandbox = Sandbox::new().unwrap();
+    let (url, ws, run_id, _hash) = record_original_run(&sandbox).unwrap();
+    let root_config = sandbox.root().join("opencollection.yml");
+    std::fs::rename(&ws, &root_config).unwrap();
+    let again = serve_again(&url, ECHO_BODY.to_vec()).unwrap();
+    let output = sandbox
+        .facet()
+        .args(["replay", &run_id, "--no-record", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {} stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    again.join().unwrap();
+    let replayed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(*replayed.key("lattice").key("replayedFrom"), run_id);
 }
 
 #[test]

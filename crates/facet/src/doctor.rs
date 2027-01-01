@@ -201,7 +201,11 @@ fn secret_report(
                 "keyring"
             };
             let usable = if mode.selected() {
-                Some(probe_secret_usable(&secret_config, warnings))
+                Some(probe_secret_usable(
+                    |value| lattice::put_secret_with(value, &secret_config),
+                    &secret_config,
+                    warnings,
+                ))
             } else {
                 None
             };
@@ -243,8 +247,12 @@ fn env_json() -> Value {
 /// Round-trips a throwaway secret through the secrets layer to test usability.
 /// Uses a fresh keyring account / encrypted blob, then deletes it. Best
 /// effort: a failure sets `usable=false` and pushes a warning.
-fn probe_secret_usable(config: &SecretConfig, warnings: &mut Vec<String>) -> bool {
-    match lattice::put_secret_with(PROBE_VALUE, config) {
+fn probe_secret_usable(
+    put: impl FnOnce(&str) -> Result<lattice::StoredSecret, lattice::SecretError>,
+    config: &SecretConfig,
+    warnings: &mut Vec<String>,
+) -> bool {
+    match put(PROBE_VALUE) {
         Ok(stored) => finish_probe(&stored.reference, config, warnings),
         Err(error) => {
             warnings.push(format!("secret backend probe failed: {error}"));
@@ -658,5 +666,41 @@ mod tests {
         check_eq!(backend, "encrypted", "encrypted backend");
         check_eq!(usable, Some(true), "probe success");
         Ok(())
+    }
+
+    #[test]
+    fn probe_mode_usable_without_probe_is_none_when_skipping() {
+        check_eq!(
+            ProbeMode::Skip.usable_without_probe(),
+            None,
+            "skip leaves usability unchecked"
+        );
+        check_eq!(
+            ProbeMode::Run.usable_without_probe(),
+            Some(false),
+            "run marks probe required"
+        );
+    }
+
+    #[test]
+    fn probe_secret_usable_reports_a_failing_probe() {
+        let mut warnings = Vec::new();
+        let usable = probe_secret_usable(
+            |_| {
+                Err(lattice::SecretError::Keyring(
+                    "probe unavailable".to_owned(),
+                ))
+            },
+            &SecretConfig::keyring(),
+            &mut warnings,
+        );
+        check!(!usable, "failed probe is unusable");
+        check_eq!(warnings.len(), 1, "probe failure warning");
+        check!(
+            warnings
+                .first()
+                .is_some_and(|warning| warning.contains("probe unavailable")),
+            "warning carries the backend error"
+        );
     }
 }

@@ -367,6 +367,21 @@ mod tests {
 
     #[test]
     fn report_runtime_error_returns_one() {
+        if std::env::var_os("FACET_TUI_RUNTIME_CHILD").is_none() {
+            let exe = ok(std::env::current_exe());
+            let output = ok(std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "tui::tests::report_runtime_error_returns_one",
+                    "--nocapture",
+                ])
+                .env("FACET_TUI_RUNTIME_CHILD", "1")
+                .output());
+            assert!(output.status.success(), "runtime child failed");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("error[runtime_error]"), "stderr: {stderr}");
+            assert!(stderr.contains("boom"), "stderr: {stderr}");
+        }
         let error = io::Error::other("boom");
         assert_eq!(report_runtime_error(&error), 1);
         assert!(ok_restore().is_ok(), "ok restore");
@@ -467,6 +482,69 @@ mod tests {
     }
 
     #[test]
+    fn load_app_loads_the_workspace_and_requested_appearance() {
+        let Ok(runtime) = build_runtime() else {
+            return;
+        };
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/opencollection/phase1-bundled.yml");
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let cli = Cli {
+                appearance: Some(appearance),
+                theme: None,
+                path: Some(fixture.clone()),
+            };
+            let app = runtime.block_on(load_app(&cli));
+            assert_eq!(app.theme().appearance(), appearance, "requested appearance");
+            let mut terminal = ok(ratatui::Terminal::new(ratatui::backend::TestBackend::new(
+                120, 32,
+            )));
+            assert!(app.render_to(&mut terminal).is_ok(), "render loaded app");
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            assert!(text.contains("Pet Store"), "loaded title missing: {text}");
+        }
+    }
+
+    #[test]
+    fn apply_theme_changes_the_active_appearance() {
+        let mut app = App::default();
+        app.apply_theme(Theme::new(Appearance::Light));
+        apply_theme(
+            &mut app,
+            &Cli {
+                appearance: Some(Appearance::Dark),
+                theme: None,
+                path: None,
+            },
+        );
+        assert_eq!(
+            app.theme().appearance(),
+            Appearance::Dark,
+            "dark appearance applied"
+        );
+        app.apply_theme(Theme::new(Appearance::Dark));
+        apply_theme(
+            &mut app,
+            &Cli {
+                appearance: Some(Appearance::Light),
+                theme: None,
+                path: None,
+            },
+        );
+        assert_eq!(
+            app.theme().appearance(),
+            Appearance::Light,
+            "light appearance applied"
+        );
+    }
+
+    #[test]
     fn new_terminal_and_leave_stdout_cover_wrappers() {
         new_terminal(Vec::new()).map(|_| ()).unwrap_or(());
         assert!(leave_stdout().is_ok(), "leave stdout writes");
@@ -494,6 +572,7 @@ mod tests {
     fn leave_stdout_writes_escape_sequences() -> Result<(), String> {
         if std::env::var_os("FACET_TUI_LEAVE_CHILD").is_some() {
             leave_stdout().map_err(|error| error.to_string())?;
+            std::io::Write::flush(&mut std::io::stdout()).map_err(|error| error.to_string())?;
             return Ok(());
         }
         let exe = std::env::current_exe().map_err(|error| error.to_string())?;
@@ -509,8 +588,14 @@ mod tests {
         if !output.status.success() {
             return Err(format!("leave child failed: {}", output.status));
         }
-        if output.stdout.is_empty() {
-            return Err("leave_stdout must write terminal control sequences".to_owned());
+        let text = String::from_utf8_lossy(&output.stdout);
+        if !text.contains("\u{1b}[?1049l")
+            || !text.contains("\u{1b}[?1000l")
+            || !text.contains("\u{1b}[?25h")
+        {
+            return Err(format!(
+                "leave_stdout must write leave/disable/show sequences: {text:?}"
+            ));
         }
         Ok(())
     }

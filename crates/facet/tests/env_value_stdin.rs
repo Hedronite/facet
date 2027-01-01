@@ -25,7 +25,7 @@ mod serve_once;
 
 use std::{
     io::Write,
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
 
 use json_idx::JsonIdx;
@@ -267,7 +267,7 @@ fn value_stdin_argument_conflicts_are_invalid_arguments() {
 #[cfg(target_os = "macos")]
 fn terminal_stdin_output(sandbox: &Sandbox, ws: &str) -> std::io::Result<std::process::Output> {
     let facet = sandbox.facet();
-    let mut command = Command::new("/usr/bin/script");
+    let mut command = std::process::Command::new("/usr/bin/script");
     command
         .args(["-q", "/dev/null"])
         .arg(facet.get_program())
