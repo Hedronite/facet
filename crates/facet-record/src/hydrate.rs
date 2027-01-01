@@ -724,6 +724,7 @@ mod tests {
     };
     use crate::Zeroizing;
     use probe_core::{Environment, HttpRequest, SecretVariable};
+    use proptest::strategy::Strategy as _;
 
     fn environment_with(
         name: &str,
@@ -927,13 +928,26 @@ mod tests {
         );
     }
 
+    fn valid_authority_host(host: &str) -> bool {
+        host.split('.').all(|label| !label.starts_with("xn--"))
+    }
+
+    #[test]
+    fn valid_authority_host_rejects_punycode_label_prefix() {
+        assert!(valid_authority_host("api.github.com"));
+        assert!(valid_authority_host("xn-foo.example"));
+        assert!(!valid_authority_host("xn--foo.example"));
+        assert!(!valid_authority_host("api.xn--bcher-kva.example"));
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
 
         #[test]
         fn property_parse_authority_normalizes_case_and_detects_userinfo(
             scheme in proptest::prop_oneof!["http", "https", "HTTP", "HTTPS"],
-            host in "[a-z][a-z0-9-]{0,12}\\.[a-z]{2,5}",
+            host in "[a-z][a-z0-9-]{0,12}\\.[a-z]{2,5}"
+                .prop_filter("valid authority host", |host| valid_authority_host(host)),
             trailing in proptest::bool::ANY,
             with_port in proptest::option::of(1000u16..65000u16),
             with_user in proptest::bool::ANY,

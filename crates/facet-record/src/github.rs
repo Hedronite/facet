@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 
 use crate::SENSITIVE_HEADERS;
 use crate::child::{self, ChildError, Program};
+use crate::hydrate::Hydration;
 
 /// Supplies `githubToken` only for a request whose YAML explicitly references it.
 /// The token comes from `gh`'s credential store and never enters YAML or Lattice.
@@ -18,7 +19,7 @@ pub fn auth_token_for(
     request: &HttpRequest,
     overrides: &[(String, String)],
 ) -> Result<Option<Zeroizing<String>>, ChildError> {
-    if !references_github_token(request) || overrides_github_token(overrides) {
+    if !wants_github_token(request, overrides) {
         return Ok(None);
     }
     let Some(output) = child::output(Program::Gh, ["auth", "token"])? else {
@@ -47,6 +48,156 @@ fn parse_token_output(output: &Output) -> Option<Zeroizing<String>> {
     let token = String::from_utf8(output.stdout.clone()).ok()?;
     let token = token.trim().to_owned();
     (!token.is_empty()).then(|| Zeroizing::new(token))
+}
+
+/// Failure while resolving a request-scoped `githubToken`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GitHubTokenError {
+    /// `githubToken` was requested for a URL outside `https://api.github.com`.
+    HostRefused {
+        /// Refused host, without userinfo, port, or path.
+        host: Option<String>,
+    },
+    /// Subprocess execution was disabled, or `gh` could not be resolved.
+    Subprocess(ChildError),
+}
+
+impl GitHubTokenError {
+    /// Stable programmatic category.
+    #[must_use]
+    pub fn category(&self) -> &'static str {
+        match self {
+            Self::HostRefused { .. } => "github_token_host_refused",
+            Self::Subprocess(error) => error.category(),
+        }
+    }
+
+    /// Refused host, when one could be parsed from the URL.
+    #[must_use]
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::HostRefused { host } => host.as_deref(),
+            Self::Subprocess(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for GitHubTokenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HostRefused { host: Some(host) } => write!(
+                formatter,
+                "githubToken from gh is sent only to https://api.github.com, not to {host}"
+            ),
+            Self::HostRefused { host: None } => {
+                formatter.write_str("githubToken from gh is sent only to https://api.github.com")
+            }
+            Self::Subprocess(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for GitHubTokenError {}
+
+/// Supplies `githubToken` from `gh` for a request that explicitly references it.
+///
+/// The rendered URL must be exactly `https://api.github.com` (port 443 or
+/// absent, no userinfo); a foreign host is refused before any spawn. A
+/// passing request becomes a locked secret request, and the token value is
+/// added to `hydration.redact`. With child processes disabled
+/// (`FACET_NO_SUBPROCESS` or [`crate::child::disable`]), it fails
+/// `subprocess_disabled` before anything is sent.
+///
+/// # Errors
+///
+/// Returns [`GitHubTokenError::HostRefused`] for a non-GitHub URL and
+/// [`GitHubTokenError::Subprocess`] when subprocess execution is disabled
+/// or `gh` cannot be resolved.
+pub fn add_github_token(
+    request: &HttpRequest,
+    rendered_url: &str,
+    overrides: &mut Vec<(String, String)>,
+    hydration: &mut Hydration,
+) -> Result<(), GitHubTokenError> {
+    if !wants_github_token(request, overrides) {
+        return Ok(());
+    }
+    ensure_github_host(rendered_url)?;
+    mark_secret_request(hydration);
+    if child::disabled() {
+        return Err(GitHubTokenError::Subprocess(ChildError::Disabled));
+    }
+    fetch_and_register_token(request, overrides, hydration)
+}
+
+fn wants_github_token(request: &HttpRequest, overrides: &[(String, String)]) -> bool {
+    references_github_token(request) && !overrides_github_token(overrides)
+}
+
+fn ensure_github_host(url: &str) -> Result<(), GitHubTokenError> {
+    if is_github_api(url) {
+        Ok(())
+    } else {
+        Err(GitHubTokenError::HostRefused {
+            host: url_host(url).map(str::to_owned),
+        })
+    }
+}
+
+fn mark_secret_request(hydration: &mut Hydration) {
+    if !hydration.lock.is_locked() {
+        hydration.lock = TransportLock::SecretReferenced;
+    }
+    hydration.references_secret = true;
+}
+
+fn fetch_and_register_token(
+    request: &HttpRequest,
+    overrides: &mut Vec<(String, String)>,
+    hydration: &mut Hydration,
+) -> Result<(), GitHubTokenError> {
+    let token = auth_token_for(request, overrides).map_err(GitHubTokenError::Subprocess)?;
+    if let Some(token) = token {
+        overrides.push(("githubToken".to_owned(), token.to_string()));
+        hydration.redact.push(token);
+        hydration.hydrated.push("githubToken".to_owned());
+        hydration.source = Some("gh");
+    }
+    Ok(())
+}
+
+/// `https://api.github.com`, ignoring ASCII case, with no userinfo, port
+/// 443 or none, and nothing after the authority but a path, query or fragment.
+fn is_github_api(url: &str) -> bool {
+    const ORIGIN: &str = "https://api.github.com";
+    let Some(origin) = url.get(..ORIGIN.len()) else {
+        return false;
+    };
+    if !origin.eq_ignore_ascii_case(ORIGIN) {
+        return false;
+    }
+    let Some(rest) = url.get(ORIGIN.len()..) else {
+        return false;
+    };
+    let rest = rest.strip_prefix(":443").unwrap_or(rest);
+    rest.is_empty() || rest.starts_with(['/', '?', '#'])
+}
+
+/// The host of `url`: the authority without userinfo or port, or `None`.
+fn url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = match host.rfind(':') {
+        Some(colon) if host.get(colon..).is_some_and(|tail| !tail.contains(']')) => {
+            host.get(..colon).unwrap_or(host)
+        }
+        _ => host,
+    };
+    (!host.is_empty()).then_some(host)
 }
 
 /// Runs a GitHub collection request through `gh` when native HTTP failed.
@@ -417,5 +568,237 @@ mod tests {
         ));
         assert!(!should_forward_header(&h("X-Ok", "has secret-val"), &known));
         assert!(!should_forward_header(&h("Cookie", "secret-val"), &known));
+    }
+    fn github_request() -> HttpRequest {
+        HttpRequest {
+            headers: vec![Header {
+                name: "Authorization".to_owned(),
+                value: "Bearer {{githubToken}}".to_owned(),
+                disabled: false,
+            }],
+            ..HttpRequest::default()
+        }
+    }
+
+    #[test]
+    fn github_api_url_accepts_only_exact_origin() {
+        for url in [
+            "https://api.github.com",
+            "https://api.github.com/",
+            "https://api.github.com/user",
+            "https://API.GitHub.COM/user",
+            "https://api.github.com:443/user",
+            "https://api.github.com?x=1",
+            "https://api.github.com#x",
+        ] {
+            assert!(is_github_api(url), "{url} should be allowed");
+        }
+        for url in [
+            "",
+            "api.github.com/user",
+            "http://api.github.com/user",
+            "https://api.github.com:8443/user",
+            "https://api.github.com:4430/user",
+            "https://api.github.com:/user",
+            "https://api.github.com./user",
+            "https://api.github.com.invalid/user",
+            "https://api.github.community/user",
+            "https://user@api.github.com/user",
+            "https://user:pass@api.github.com/user",
+            "https://api.github.com@127.0.0.1/user",
+            "https://api.github.com\\@127.0.0.1/user",
+            "https://api.github.com<githubToken>/user",
+            "https://github.com/user",
+            "http://127.0.0.1:9/user",
+            " https://api.github.com/user",
+        ] {
+            assert!(!is_github_api(url), "{url} should be refused");
+        }
+    }
+
+    #[test]
+    fn refused_host_is_named_without_userinfo_port_or_path() {
+        assert_eq!(url_host("http://127.0.0.1:9/x?q=1"), Some("127.0.0.1"));
+        assert_eq!(url_host("https://u:p@evil.test/x"), Some("evil.test"));
+        assert_eq!(url_host("https://[::1]:8080/x"), Some("[::1]"));
+        assert_eq!(url_host("https://[::1]/x"), Some("[::1]"));
+        assert_eq!(url_host("not a url"), None);
+        assert_eq!(url_host("https:///x"), None);
+    }
+
+    #[test]
+    fn add_github_token_returns_ok_without_reference_or_with_override() {
+        let mut hydration = Hydration::default();
+        let mut overrides = Vec::new();
+        let plain = HttpRequest::default();
+        assert_eq!(
+            add_github_token(
+                &plain,
+                "https://api.github.com",
+                &mut overrides,
+                &mut hydration
+            ),
+            Ok(())
+        );
+        let request = github_request();
+        let mut provided = vec![("githubToken".to_owned(), "provided".to_owned())];
+        assert_eq!(
+            add_github_token(
+                &request,
+                "https://api.github.com",
+                &mut provided,
+                &mut hydration
+            ),
+            Ok(())
+        );
+        assert_eq!(provided.len(), 1);
+    }
+
+    #[test]
+    fn add_github_token_refuses_foreign_and_malformed_hosts() {
+        let request = github_request();
+        let mut hydration = Hydration::default();
+        let mut overrides = Vec::new();
+        let error = add_github_token(
+            &request,
+            "http://127.0.0.1:9/x",
+            &mut overrides,
+            &mut hydration,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), "github_token_host_refused");
+        assert_eq!(error.host(), Some("127.0.0.1"));
+        assert!(error.to_string().contains("not to 127.0.0.1"));
+        assert_eq!(hydration.lock, TransportLock::Open);
+        assert!(!hydration.references_secret);
+        assert!(overrides.is_empty());
+        let malformed =
+            add_github_token(&request, "not a url", &mut overrides, &mut hydration).unwrap_err();
+        assert_eq!(malformed.host(), None);
+        assert_eq!(
+            malformed.to_string(),
+            "githubToken from gh is sent only to https://api.github.com"
+        );
+    }
+
+    #[cfg(unix)]
+    fn exercise_add_github_token_stub_child() {
+        let request = github_request();
+        let mut hydration = Hydration::default();
+        let mut overrides = vec![("base".to_owned(), "https://api.github.com".to_owned())];
+        add_github_token(
+            &request,
+            "https://api.github.com/user",
+            &mut overrides,
+            &mut hydration,
+        )
+        .unwrap();
+        assert!(
+            overrides
+                .iter()
+                .any(|(name, value)| name == "githubToken" && value == "ghp_add_stub")
+        );
+        assert!(
+            hydration
+                .redact
+                .iter()
+                .any(|value| value.as_str() == "ghp_add_stub")
+        );
+        assert_eq!(hydration.hydrated, ["githubToken"]);
+        assert_eq!(hydration.source, Some("gh"));
+        assert_eq!(hydration.lock, TransportLock::SecretReferenced);
+        assert!(hydration.references_secret);
+        let mut locked = Hydration {
+            lock: TransportLock::VarUnclassified,
+            ..Hydration::default()
+        };
+        let mut overrides = Vec::new();
+        add_github_token(
+            &request,
+            "https://API.github.com:443/user",
+            &mut overrides,
+            &mut locked,
+        )
+        .unwrap();
+        assert_eq!(locked.lock, TransportLock::VarUnclassified);
+        assert!(locked.references_secret);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_github_token_uses_stub_gh_and_locks_and_redacts() {
+        if std::env::var_os("FACET_GH_ADD_SUBPROC").is_some() {
+            exercise_add_github_token_stub_child();
+            return;
+        }
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let Some(gh) = write_stub_gh(tmp.path(), "#!/bin/sh\nprintf 'ghp_add_stub\\n'\n") else {
+            return;
+        };
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "github::tests::add_github_token_uses_stub_gh_and_locks_and_redacts",
+                "--nocapture",
+            ])
+            .env("FACET_GH_ADD_SUBPROC", "1")
+            .env("FACET_GH", &gh)
+            .env_remove("FACET_NO_SUBPROCESS")
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "add token subproc failed"
+        );
+    }
+
+    #[cfg(unix)]
+    fn exercise_add_github_token_disabled_child() {
+        let request = github_request();
+        let mut hydration = Hydration::default();
+        let mut overrides = Vec::new();
+        let error = add_github_token(
+            &request,
+            "https://api.github.com/user",
+            &mut overrides,
+            &mut hydration,
+        )
+        .unwrap_err();
+        assert_eq!(error.category(), "subprocess_disabled");
+        assert!(error.host().is_none());
+        assert!(error.to_string().contains("FACET_NO_SUBPROCESS"));
+        assert!(hydration.references_secret);
+        assert_eq!(hydration.lock, TransportLock::SecretReferenced);
+        assert!(overrides.is_empty());
+        assert!(hydration.redact.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_github_token_refuses_when_subprocess_disabled() {
+        if std::env::var_os("FACET_GH_DISABLED_SUBPROC").is_some() {
+            exercise_add_github_token_disabled_child();
+            return;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let out = Command::new(exe)
+            .args([
+                "--exact",
+                "github::tests::add_github_token_refuses_when_subprocess_disabled",
+                "--nocapture",
+            ])
+            .env("FACET_GH_DISABLED_SUBPROC", "1")
+            .env("FACET_NO_SUBPROCESS", "1")
+            .output();
+        assert!(
+            out.is_ok_and(|o| o.status.success()),
+            "disabled token subproc failed"
+        );
     }
 }

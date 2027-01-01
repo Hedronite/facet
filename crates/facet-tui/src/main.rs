@@ -1,66 +1,59 @@
-use std::{env, io, path::PathBuf, process::ExitCode};
+//! Facet TUI binary entrypoint.
 
-use facet_tui::{App, Appearance, Depth, Theme};
-use ratatui::{Terminal, backend::CrosstermBackend};
+use std::{env, fmt, io, path::PathBuf, process::ExitCode};
+
+use facet_tui::{Appearance, run_tui_interactive};
+
+const HELP: &str = "Usage: facet-tui [--appearance graphite|porcelain] [--theme <name|path>] [collection.yml]\n\
+\n\
+Graphite Honey is the default. Porcelain Honey is the light appearance.\n\
+--theme loads a theme file; invalid files fall back to the built-in.\n\
+Keys: j/k move · Enter send · i insert · : command · ? help · q quit";
 
 fn main() -> ExitCode {
-    let cli = match parse_args(env::args().skip(1)) {
-        Ok(cli) => cli,
-        Err(message) => {
-            if message == "help" {
-                print_help();
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("facet-tui: {message}");
-            print_help();
-            return ExitCode::from(2);
-        }
-    };
-
-    let mut terminal = match setup_terminal() {
-        Ok(terminal) => terminal,
-        Err(error) => {
-            eprintln!("facet-tui: failed to enter raw mode: {error}");
-            return ExitCode::from(1);
-        }
-    };
-
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("facet-tui: failed to start tokio runtime: {error}");
-            let _ = restore_terminal();
-            return ExitCode::from(1);
-        }
-    };
-
-    let exit_code = runtime.block_on(async {
-        let mut app = App::load(cli.path.as_deref()).await;
-        if let Some(appearance) = cli.appearance {
-            app.apply_theme(Theme::new(appearance).with_depth(Depth::from_env()));
-        }
-        if let Some(theme) = &cli.theme {
-            app.apply_theme_file(theme);
-        }
-        app.refresh_live_theme();
-        let result = app.run(&mut terminal).await;
-        if let Err(error) = result {
-            eprintln!("facet-tui: {error}");
-            ExitCode::from(1)
-        } else {
-            ExitCode::SUCCESS
-        }
-    });
-
-    if let Err(error) = restore_terminal() {
-        eprintln!("facet-tui: failed to restore terminal: {error}");
-    }
-    exit_code
+    let mut err = io::stderr();
+    run_cli(env::args().skip(1), &mut err, run_tui_interactive)
 }
 
+type Launch = fn(Option<Appearance>, Option<String>, Option<PathBuf>) -> Result<(), String>;
+
+fn run_cli(
+    args: impl IntoIterator<Item = String>,
+    err: &mut dyn io::Write,
+    launch: Launch,
+) -> ExitCode {
+    let cli = match parse_args(args) {
+        Ok(cli) => cli,
+        Err(message) => return usage_error(&message, err),
+    };
+    match launch(cli.appearance, cli.theme, cli.path) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            report(err, format_args!("facet-tui: {message}"));
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn usage_error(message: &str, err: &mut dyn io::Write) -> ExitCode {
+    if message == "help" {
+        write_help(err);
+        return ExitCode::SUCCESS;
+    }
+    report(err, format_args!("facet-tui: {message}"));
+    write_help(err);
+    ExitCode::from(2)
+}
+
+fn report(err: &mut dyn io::Write, message: fmt::Arguments<'_>) {
+    drop(writeln!(err, "{message}"));
+}
+
+fn write_help(err: &mut dyn io::Write) {
+    report(err, format_args!("{HELP}"));
+}
+
+#[derive(Debug, Eq, PartialEq)]
 struct Cli {
     appearance: Option<Appearance>,
     theme: Option<String>,
@@ -68,90 +61,138 @@ struct Cli {
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Cli, String> {
-    let mut appearance = None;
-    let mut theme = None;
-    let mut path = None;
+    let mut cli = Cli {
+        appearance: None,
+        theme: None,
+        path: None,
+    };
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
-        if arg == "--help" || arg == "-h" {
-            return Err("help".to_string());
+        match arg.as_str() {
+            "--help" | "-h" => return Err("help".to_string()),
+            "--appearance" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--appearance requires graphite or porcelain".to_string())?;
+                cli.appearance = Some(parse_appearance(&value)?);
+            }
+            "--theme" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "--theme requires a theme name or path".to_string())?;
+                cli.theme = Some(value);
+            }
+            _ => parse_inline_or_path(&mut cli, arg)?,
         }
-        if arg == "--appearance" {
-            let value = iter.next().ok_or_else(|| {
-                " --appearance requires graphite or porcelain"
-                    .trim()
-                    .to_string()
-            })?;
-            appearance = Some(
-                Appearance::from_flag(&value)
-                    .ok_or_else(|| format!("unknown appearance '{value}'"))?,
-            );
-            continue;
-        }
-        if arg == "--theme" {
-            let value = iter
-                .next()
-                .ok_or_else(|| "--theme requires a theme name or path".to_string())?;
-            theme = Some(value);
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--appearance=") {
-            appearance = Some(
-                Appearance::from_flag(value)
-                    .ok_or_else(|| format!("unknown appearance '{value}'"))?,
-            );
-            continue;
-        }
-        if let Some(value) = arg.strip_prefix("--theme=") {
-            theme = Some(value.to_string());
-            continue;
-        }
-        if path.is_none() && !arg.starts_with('-') {
-            path = Some(PathBuf::from(arg));
-            continue;
-        }
-        return Err(format!("unexpected argument: {arg}"));
     }
-    Ok(Cli {
-        appearance,
-        theme,
-        path,
-    })
+    Ok(cli)
 }
 
-fn print_help() {
-    eprintln!(
-        "Usage: facet-tui [--appearance graphite|porcelain] [--theme <name|path>] [collection.yml]\n\
-         \n\
-         Graphite Honey is the default. Porcelain Honey is the light appearance.\n\
-         --theme loads a theme file; invalid files fall back to the built-in.\n\
-         Keys: j/k move · Enter send · i insert · : command · ? help · q quit"
-    );
+fn parse_inline_or_path(cli: &mut Cli, arg: String) -> Result<(), String> {
+    if let Some(value) = arg.strip_prefix("--appearance=") {
+        cli.appearance = Some(parse_appearance(value)?);
+        return Ok(());
+    }
+    if let Some(value) = arg.strip_prefix("--theme=") {
+        cli.theme = Some(value.to_owned());
+        return Ok(());
+    }
+    if cli.path.is_none() && !arg.starts_with('-') {
+        cli.path = Some(PathBuf::from(arg));
+        return Ok(());
+    }
+    Err(format!("unexpected argument: {arg}"))
 }
 
-fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
-    crossterm::terminal::enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    crossterm::execute!(
-        stdout,
-        crossterm::terminal::EnterAlternateScreen,
-        crossterm::event::EnableMouseCapture,
-        crossterm::event::EnableFocusChange,
-        crossterm::cursor::Hide
-    )?;
-    let backend = CrosstermBackend::new(stdout);
-    Terminal::new(backend)
+fn parse_appearance(value: &str) -> Result<Appearance, String> {
+    Appearance::from_flag(value).ok_or_else(|| format!("unknown appearance '{value}'"))
 }
 
-fn restore_terminal() -> io::Result<()> {
-    crossterm::terminal::disable_raw_mode()?;
-    let mut stdout = io::stdout();
-    crossterm::execute!(
-        stdout,
-        crossterm::terminal::LeaveAlternateScreen,
-        crossterm::event::DisableMouseCapture,
-        crossterm::event::DisableFocusChange,
-        crossterm::cursor::Show
-    )?;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_args_accepts_flags_and_positional_path() {
+        let cli = parse_args(args(&[
+            "--appearance",
+            "porcelain",
+            "--theme=midnight",
+            "collection.yml",
+        ]))
+        .unwrap();
+        assert_eq!(cli.appearance, Some(Appearance::Light));
+        assert_eq!(cli.theme.as_deref(), Some("midnight"));
+        assert_eq!(cli.path, Some(PathBuf::from("collection.yml")));
+        let inline = parse_args(args(&["--appearance=graphite", "--theme", "nord"])).unwrap();
+        assert_eq!(inline.appearance, Some(Appearance::Dark));
+        assert_eq!(inline.theme.as_deref(), Some("nord"));
+    }
+
+    #[test]
+    fn parse_args_reports_help_and_invalid_arguments() {
+        for value in ["--help", "-h"] {
+            assert_eq!(parse_args(args(&[value])), Err("help".to_string()));
+        }
+        assert_eq!(
+            parse_args(args(&["--appearance"])),
+            Err("--appearance requires graphite or porcelain".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--theme"])),
+            Err("--theme requires a theme name or path".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--appearance=neon"])),
+            Err("unknown appearance 'neon'".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["--appearance", "neon"])),
+            Err("unknown appearance 'neon'".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["-x"])),
+            Err("unexpected argument: -x".to_string())
+        );
+        assert_eq!(
+            parse_args(args(&["one.yml", "two.yml"])),
+            Err("unexpected argument: two.yml".to_string())
+        );
+    }
+
+    #[test]
+    fn run_cli_reports_help_errors_and_launch_results() {
+        let mut err = Vec::new();
+        let code = run_cli(args(&["--help"]), &mut err, |_, _, _| Ok(()));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(String::from_utf8_lossy(&err).contains("Usage: facet-tui"));
+        let mut err = Vec::new();
+        let code = run_cli(args(&["--bogus"]), &mut err, |_, _, _| Ok(()));
+        assert_eq!(code, ExitCode::from(2));
+        assert!(String::from_utf8_lossy(&err).contains("unexpected argument: --bogus"));
+        let mut err = Vec::new();
+        let code = run_cli(args(&[]), &mut err, |_, _, _| Err("boom".to_string()));
+        assert_eq!(code, ExitCode::from(1));
+        assert_eq!(String::from_utf8_lossy(&err), "facet-tui: boom\n");
+        let mut err = Vec::new();
+        let code = run_cli(args(&[]), &mut err, |_, _, _| Ok(()));
+        assert_eq!(code, ExitCode::SUCCESS);
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn help_and_report_write_full_usage() {
+        let mut err = Vec::new();
+        write_help(&mut err);
+        let help = String::from_utf8_lossy(&err);
+        assert!(help.contains("Graphite Honey is the default"));
+        assert!(help.contains("Keys: j/k move"));
+        let mut err = Vec::new();
+        report(&mut err, format_args!("hello {}", 1));
+        assert_eq!(String::from_utf8_lossy(&err), "hello 1\n");
+    }
 }

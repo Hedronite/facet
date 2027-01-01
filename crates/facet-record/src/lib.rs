@@ -16,14 +16,14 @@ pub mod redact;
 mod transport;
 
 use std::ffi::OsStr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub use child::{ChildError, Program};
 pub use diff::{
     BodyDiff, BodySide, DiffText, FieldChange, PROVENANCE_FIELDS, RunDiff, compare,
     diff_request_bodies, diff_response_bodies, unified_diff,
 };
-pub use github::{api_fallback, auth_token_for};
+pub use github::{GitHubTokenError, add_github_token, api_fallback, auth_token_for};
 pub use hydrate::{HydrateError, Hydration, overlay_secrets};
 pub use policy::{PolicyError, RecordPolicy, record_policy};
 pub use redact::Redactor;
@@ -239,10 +239,22 @@ pub fn record(req: &RecordRequest<'_>) -> Recording {
     let Some(root) = req.root else {
         return Recording::Skipped("stdin_workspace");
     };
-    match write_record(root, req) {
+    let root = workspace_root(root);
+    match write_record(&root, req) {
         Ok(recording) => recording,
         Err(error) => Recording::Failed(error.to_string()),
     }
+}
+
+/// Resolves a collection-file workspace source to its parent directory.
+fn workspace_root(root: &Path) -> PathBuf {
+    if !root.is_file() {
+        return root.to_path_buf();
+    }
+    root.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf()
 }
 
 fn write_record(root: &Path, req: &RecordRequest<'_>) -> Result<Recording, LatticeError> {
@@ -896,6 +908,24 @@ mod tests {
         assert!(
             out.is_ok_and(|o| o.status.success()),
             "index_run subproc failed"
+        );
+    }
+    #[test]
+    fn workspace_root_normalizes_collection_file_parent() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let file = tmp.path().join("collection.yml");
+        if std::fs::write(&file, "x").is_err() {
+            return;
+        }
+        assert_eq!(super::workspace_root(&file), tmp.path());
+        assert_eq!(super::workspace_root(tmp.path()), tmp.path());
+        let relative = std::path::Path::new("Cargo.toml");
+        assert!(relative.is_file());
+        assert_eq!(
+            super::workspace_root(relative),
+            std::path::PathBuf::from(".")
         );
     }
 }

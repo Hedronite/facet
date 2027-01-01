@@ -99,6 +99,7 @@ fn appearance_flag(appearance: Appearance) -> &'static str {
     match appearance {
         Appearance::Dark => "graphite",
         Appearance::Light => "porcelain",
+        _ => "graphite",
     }
 }
 

@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! Headless smoke render for the Probe TUI.
 //!
 //! Renders the TUI into a virtual 120×32 buffer using `ratatui::backend::TestBackend`,
@@ -12,6 +8,7 @@
 //! Run with:
 //!   cargo run -p facet-tui --example smoke
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use facet_tui::{App, Appearance, Depth, Theme};
@@ -21,7 +18,7 @@ use ratatui::buffer::Buffer;
 use unicode_width::UnicodeWidthChar;
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/opencollection/phase1-bundled.yml");
     let mut app = App::load(Some(fixture.as_path())).await;
@@ -30,23 +27,23 @@ async fn main() {
     app.apply_theme(Theme::new(Appearance::Dark).with_depth(Depth::Truecolor));
 
     let backend = TestBackend::new(120, 32);
-    let mut terminal = Terminal::new(backend).expect("test backend");
-    app.render_to(&mut terminal).expect("render");
+    let mut terminal = Terminal::new(backend)?;
+    app.render_to(&mut terminal)?;
 
-    let buffer: Buffer = terminal.backend().buffer().clone();
-    print_buffer(&buffer);
-    println!(
-        "--- rendered: {}x{}  rows={}  selection={}  focus={:?}  appearance={:?}",
+    let buffer = terminal.backend().buffer().clone();
+    let mut out = io::stdout().lock();
+    write_buffer(&mut out, &buffer)?;
+    writeln!(
+        out,
+        "--- rendered: {}x{}  appearance={:?}",
         buffer.area.width,
         buffer.area.height,
-        app.rows().len(),
-        app.selection(),
-        app.focus(),
         app.theme().appearance(),
-    );
+    )?;
+    Ok(())
 }
 
-fn print_buffer(buffer: &Buffer) {
+fn write_buffer(out: &mut impl Write, buffer: &Buffer) -> io::Result<()> {
     for y in 0..buffer.area.height {
         let mut line = String::new();
         for x in 0..buffer.area.width {
@@ -63,6 +60,7 @@ fn print_buffer(buffer: &Buffer) {
                 }
             }
         }
-        println!("{line}");
+        writeln!(out, "{line}")?;
     }
+    Ok(())
 }
