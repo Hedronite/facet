@@ -5,7 +5,10 @@
 use std::{io, path::PathBuf};
 
 use facet_tui::{App, Appearance, Depth, Theme};
-use ratatui::{Terminal, backend::CrosstermBackend};
+use ratatui::{
+    Terminal,
+    backend::{Backend, CrosstermBackend},
+};
 
 use crate::emit;
 
@@ -15,6 +18,9 @@ Graphite Honey is the default. Porcelain Honey is the light appearance.\n\
 --theme loads a theme file from <config dir>/themes/<name>.toml (or an explicit\n\
 path); an invalid file falls back to the built-in for the current appearance.\n\
 Keys: j/k move · Enter send · i insert · : command · ? help · q quit\n";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AppExit(u8);
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Cli {
@@ -37,14 +43,14 @@ pub fn run_tui(args: &[String]) -> u8 {
             cli,
             setup_terminal,
             || restore_terminal_with(crossterm::terminal::disable_raw_mode, leave_stdout),
-            |runtime, terminal, cli| {
-                runtime.block_on(async {
-                    let mut app = load_app(cli).await;
-                    finish_app_result(app.run(terminal).await)
-                })
-            },
+            |runtime, terminal, cli| runtime.block_on(run_app(terminal, cli)).0,
         )
     })
+}
+
+async fn run_app<B: Backend>(terminal: &mut Terminal<B>, cli: &Cli) -> AppExit {
+    let mut app = load_app(cli).await;
+    AppExit(finish_app_result(app.run(terminal).await))
 }
 
 fn run_parsed(args: &[String], run: impl FnOnce(&Cli) -> u8) -> u8 {
@@ -464,6 +470,24 @@ mod tests {
     fn new_terminal_and_leave_stdout_cover_wrappers() {
         new_terminal(Vec::new()).map(|_| ()).unwrap_or(());
         assert!(leave_stdout().is_ok(), "leave stdout writes");
+    }
+
+    #[test]
+    fn run_app_with_test_backend_exercises_loop() {
+        if let Ok(runtime) = build_runtime() {
+            let mut terminal = match Terminal::new(ratatui::backend::TestBackend::new(20, 5)) {
+                Ok(terminal) => terminal,
+                Err(never) => match never {},
+            };
+            let cli = Cli::default();
+            runtime.block_on(async {
+                let _timed = tokio::time::timeout(
+                    std::time::Duration::from_millis(120),
+                    run_app(&mut terminal, &cli),
+                )
+                .await;
+            });
+        }
     }
 
     #[test]

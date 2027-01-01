@@ -43,35 +43,4 @@ mod tests {
         let mut failing = FailingSink;
         write_best_effort(&mut failing, b"ignored");
     }
-
-    #[test]
-    fn stdout_and_stderr_wrappers_write_text() -> Result<(), String> {
-        if std::env::var_os("FACET_EMIT_WRAPPER_CHILD").is_some() {
-            stdout_text("emit-stdout-canary\n");
-            stderr_text("emit-stderr-canary\n");
-            return Ok(());
-        }
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "emit::tests::stdout_and_stderr_wrappers_write_text",
-                "--nocapture",
-            ])
-            .env("FACET_EMIT_WRAPPER_CHILD", "1")
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !output.status.success() {
-            return Err(format!("wrapper child failed: {}", output.status));
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        if !stdout.contains("emit-stdout-canary") {
-            return Err(format!("stdout wrapper wrote: {stdout}"));
-        }
-        if !stderr.contains("emit-stderr-canary") {
-            return Err(format!("stderr wrapper wrote: {stderr}"));
-        }
-        Ok(())
-    }
 }

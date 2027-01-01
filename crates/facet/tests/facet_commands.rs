@@ -472,6 +472,12 @@ fn gc_is_a_dry_run_unless_yes() {
     assert_eq!(*dry.key("orphans")[0].key("hash"), orphan);
     assert_eq!(*dry.key("bytesReclaimable"), 3);
     assert!(blobs.join(orphan).is_file());
+    let human = sandbox.facet().args(["gc", root]).output().unwrap();
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("Retention: unlimited"), "{text}");
+    assert!(text.contains("Orphaned blobs: 1 (3 B)"), "{text}");
+    assert!(text.contains(&format!("  {orphan}\t3 B\n")), "{text}");
 
     let applied = sandbox.run_json(&["gc", root, "--yes"]).unwrap();
     assert_eq!(*applied.key("applied"), true);
@@ -1444,7 +1450,11 @@ fn diff_is_hash_first_and_exit_1_when_different() {
         .output()
         .unwrap();
     assert_eq!(status.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&status.stdout).contains("response body: equal"));
+    let human = String::from_utf8_lossy(&status.stdout);
+    assert!(human.contains("request hash: equal ("), "{human}");
+    assert!(human.contains("response body: equal"), "{human}");
+    let two_args = sandbox.run_json(&["diff", &id_a, &id_b]).unwrap();
+    assert_eq!(*two_args.key("equal"), true, "two-arg diff uses cwd");
 }
 
 fn assert_changed_diff(changed: &Value) {
@@ -1574,6 +1584,46 @@ fn diff_missing_runs_and_store_exit_codes() {
     assert_eq!(*error.key("error").key("category"), "lattice_not_found");
     let (code, _) = sandbox.run_error_json(&["diff", &id_a]).unwrap();
     assert_eq!(code, 2);
+}
+
+#[test]
+fn replay_human_reports_request_unchanged() {
+    let sandbox = Sandbox::new().unwrap();
+    let (url, ws, run_id, _hash) = record_original_run(&sandbox).unwrap();
+    let again = serve_again(&url, ECHO_BODY.to_vec()).unwrap();
+    let human = sandbox
+        .facet()
+        .args(["replay", &run_id, &ws, "--no-record"])
+        .output()
+        .unwrap();
+    again.join().unwrap();
+    assert!(human.status.success());
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("replayed from"), "{text}");
+    assert!(text.contains("(request unchanged)"), "{text}");
+}
+
+#[test]
+fn session_start_records_herdr_metadata_from_environment() {
+    let sandbox = Sandbox::new().unwrap();
+    let output = sandbox
+        .facet()
+        .env("HERDR_WORKSPACE_ID", "w1")
+        .env("HERDR_TAB_ID", "t1")
+        .env("HERDR_PANE_ID", "p1")
+        .args(["session", "start", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let herdr = value.key("session").key("meta").key("herdr");
+    assert_eq!(*herdr.key("workspace"), "w1");
+    assert_eq!(*herdr.key("tab"), "t1");
+    assert_eq!(*herdr.key("pane"), "p1");
 }
 
 const SECRET_VALUE: &str = "hunter2-never-in-history";

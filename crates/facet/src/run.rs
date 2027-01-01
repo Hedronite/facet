@@ -1209,6 +1209,41 @@ items:
     }
 
     #[test]
+    fn render_github_token_url_requires_authorization_with_token() -> Result<(), String> {
+        let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes())
+            .map_err(|error| error.message)?;
+        let mut request = lookup_request(&loaded, "items/0")
+            .map_err(|error| error.message)?
+            .clone();
+        let header = request
+            .headers
+            .first_mut()
+            .ok_or("request lost its header")?;
+        header.value = "Bearer fixed".to_owned();
+        let variables = vec![("base".to_owned(), "https://api.github.com".to_owned())];
+        let rendered = render_github_token_url(&loaded, &request, None, &variables)
+            .map_err(|error| error.message)?;
+        if rendered != "{{base}}/user" {
+            return Err(format!(
+                "fixed authorization header should not render the url: {rendered}"
+            ));
+        }
+        let header = request
+            .headers
+            .first_mut()
+            .ok_or("request lost its header")?;
+        header.value = "Bearer {{githubToken}}".to_owned();
+        let rendered = render_github_token_url(&loaded, &request, None, &variables)
+            .map_err(|error| error.message)?;
+        if rendered != "https://api.github.com/user" {
+            return Err(format!(
+                "github token header should render the url: {rendered}"
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn resolve_selected_resolves_variables_and_enforces_strict_mode() -> Result<(), String> {
         let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes())
             .map_err(|error| error.message)?;

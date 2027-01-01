@@ -730,4 +730,17 @@ mod tests {
         ensure_eq(&json_ext::field(&body, "content"), &"x", "inline content");
         Ok(())
     }
+
+    #[test]
+    fn blob_body_at_the_inline_limit_stays_inline() -> Result<(), String> {
+        let blob = blob_from(vec![b'a'; MAX_IN_MEMORY_RESPONSE_BYTES]);
+        let (_, body) = blob_body(&blob, None).map_err(|error| error.message)?;
+        ensure_eq(json_ext::field(&body, "omitted"), &false, "limit inclusive");
+        ensure_eq(
+            json_ext::field(&body, "omissionReason"),
+            &Value::Null,
+            "no omission",
+        );
+        Ok(())
+    }
 }
