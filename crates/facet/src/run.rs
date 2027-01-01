@@ -1264,6 +1264,10 @@ items:
         if strict.is_ok() {
             return Err("strict mode accepted unresolved variables".to_owned());
         }
+        let bare_strict = resolve_selected(&loaded, &raw, None, &[], StrictMode::Strict);
+        if bare_strict.is_ok() {
+            return Err("strict mode without overrides accepted unresolved variables".to_owned());
+        }
         let full = vec![
             ("base".to_owned(), "https://api.github.com".to_owned()),
             ("githubToken".to_owned(), "tok".to_owned()),

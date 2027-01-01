@@ -289,6 +289,45 @@ fn apply_frozen_session_and_actor_and_lattice_row() {
 }
 
 #[test]
+fn apply_frozen_indexes_session_in_machine_store() {
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let body = bundle(sandbox.root()).unwrap();
+    init_store(&sandbox).unwrap();
+    let path = sandbox.root().join("bundle.json");
+    fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
+    let out = sandbox
+        .facet()
+        .env("HOME", sandbox.root())
+        .env("FACET_SESSION", "01ARZ3NDEKTSV4RRFFQ69G5FAV")
+        .env("FACET_ACTOR", "agent:qa")
+        .args(["apply", "--frozen", path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let session = sandbox
+        .facet()
+        .env("HOME", sandbox.root())
+        .args(["session", "show", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        session.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&session.stderr)
+    );
+    let value: Value = serde_json::from_slice(&session.stdout).unwrap();
+    assert_eq!(*value.key("session").key("actor"), "agent:qa");
+    assert_eq!(*value.key("session").key("runs"), 1);
+}
+
+#[test]
 fn apply_frozen_e5_empty_hedron_db() {
     let sandbox = Sandbox::new().unwrap();
     write_world(sandbox.root()).unwrap();

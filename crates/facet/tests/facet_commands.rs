@@ -1550,6 +1550,7 @@ fn diff_without_bodies_omits_text_but_reports_difference() {
         .unwrap();
     assert_eq!(human.status.code(), Some(1));
     let text = String::from_utf8_lossy(&human.stdout);
+    assert!(text.contains("FIELD\tA\tB"), "{text}");
     assert!(text.contains("response body: differs"), "{text}");
     let quiet = sandbox
         .facet()
@@ -1584,6 +1585,40 @@ fn diff_missing_runs_and_store_exit_codes() {
     assert_eq!(*error.key("error").key("category"), "lattice_not_found");
     let (code, _) = sandbox.run_error_json(&["diff", &id_a]).unwrap();
     assert_eq!(code, 2);
+}
+
+#[test]
+fn replay_without_recording_skips_lattice_rows() {
+    let sandbox = Sandbox::new().unwrap();
+    let (url, ws, run_id, _hash) = record_original_run(&sandbox).unwrap();
+    let before = run_count(&sandbox, &["history", &ws]).unwrap();
+    let again = serve_again(&url, ECHO_BODY.to_vec()).unwrap();
+    let no_record = sandbox
+        .facet()
+        .args(["replay", &run_id, &ws, "--no-record"])
+        .output()
+        .unwrap();
+    again.join().unwrap();
+    assert!(no_record.status.success());
+    assert_eq!(
+        run_count(&sandbox, &["history", &ws]).unwrap(),
+        before,
+        "--no-record must not record"
+    );
+    let again = serve_again(&url, ECHO_BODY.to_vec()).unwrap();
+    let disabled = sandbox
+        .facet()
+        .env("FACET_NO_RECORD", "1")
+        .args(["replay", &run_id, &ws])
+        .output()
+        .unwrap();
+    again.join().unwrap();
+    assert!(disabled.status.success());
+    assert_eq!(
+        run_count(&sandbox, &["history", &ws]).unwrap(),
+        before,
+        "FACET_NO_RECORD must not record"
+    );
 }
 
 #[test]
