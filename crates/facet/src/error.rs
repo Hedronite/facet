@@ -4,7 +4,8 @@
 //! `invalid_sql`, and `sql_read_only`.
 
 use facet_record::{
-    HydrateError, PolicyError, Redactor, child::ChildError, file_root::FileRootError,
+    GitHubTokenError, HydrateError, PolicyError, Redactor, child::ChildError,
+    file_root::FileRootError,
 };
 use lattice::LatticeError;
 use probe_core::EnvironmentResolutionError;
@@ -51,8 +52,10 @@ impl FacetError {
                 "message": self.message,
             }
         });
-        if let Some(details) = &self.details {
-            value["error"]["details"] = details.clone();
+        if let Some(details) = &self.details
+            && let Some(error) = value.get_mut("error").and_then(Value::as_object_mut)
+        {
+            error.insert("details".to_owned(), details.clone());
         }
         value
     }
@@ -307,7 +310,7 @@ impl FacetError {
         .with_details(json!({ "path": error.path() }))
     }
 
-    pub(crate) fn configuration(error: EnvironmentResolutionError) -> Self {
+    pub(crate) fn configuration(error: &EnvironmentResolutionError) -> Self {
         if matches!(
             error,
             EnvironmentResolutionError::InvalidVariableName
@@ -315,25 +318,22 @@ impl FacetError {
         ) {
             return Self::invalid_arguments(error.to_string());
         }
-        let category = match error {
-            EnvironmentResolutionError::EnvironmentNotFound(_) => "environment_not_found",
-            EnvironmentResolutionError::DuplicateEnvironment(_) => "duplicate_environment",
-            EnvironmentResolutionError::ParentEnvironmentNotFound { .. } => {
-                "parent_environment_not_found"
+        Self::new(
+            configuration_category(error),
+            error.to_string(),
+            CONFIGURATION_EXIT_CODE,
+        )
+    }
+
+    /// Maps a shared `githubToken` resolution failure to the CLI contract.
+    pub(crate) fn github_token(error: &GitHubTokenError) -> Self {
+        match error {
+            GitHubTokenError::HostRefused { host } => {
+                Self::github_token_host_refused(host.as_deref())
             }
-            EnvironmentResolutionError::EnvironmentInheritanceCycle(_) => {
-                "environment_inheritance_cycle"
-            }
-            EnvironmentResolutionError::MissingVariable(_) => "missing_variable",
-            EnvironmentResolutionError::VariableNotFound { .. } => "variable_not_found",
-            EnvironmentResolutionError::SecretVariableUnavailable(_) => {
-                "secret_variable_unavailable"
-            }
-            EnvironmentResolutionError::DuplicateVariable { .. } => "duplicate_variable",
-            EnvironmentResolutionError::EnvironmentInUse(_) => "environment_in_use",
-            _ => "environment_resolution",
-        };
-        Self::new(category, error.to_string(), CONFIGURATION_EXIT_CODE)
+            GitHubTokenError::Subprocess(child) => Self::subprocess(child),
+            other => Self::new(other.category(), other.to_string(), CONFIGURATION_EXIT_CODE),
+        }
     }
 
     /// Mirrors `probe-cli`'s HTTP mapping.
@@ -381,6 +381,40 @@ impl FacetError {
     }
 }
 
+fn configuration_category(error: &EnvironmentResolutionError) -> &'static str {
+    if let Some(category) = environment_category(error) {
+        return category;
+    }
+    variable_category(error).unwrap_or("environment_resolution")
+}
+
+fn environment_category(error: &EnvironmentResolutionError) -> Option<&'static str> {
+    match error {
+        EnvironmentResolutionError::EnvironmentNotFound(_) => Some("environment_not_found"),
+        EnvironmentResolutionError::DuplicateEnvironment(_) => Some("duplicate_environment"),
+        EnvironmentResolutionError::ParentEnvironmentNotFound { .. } => {
+            Some("parent_environment_not_found")
+        }
+        EnvironmentResolutionError::EnvironmentInheritanceCycle(_) => {
+            Some("environment_inheritance_cycle")
+        }
+        EnvironmentResolutionError::EnvironmentInUse(_) => Some("environment_in_use"),
+        _ => None,
+    }
+}
+
+fn variable_category(error: &EnvironmentResolutionError) -> Option<&'static str> {
+    match error {
+        EnvironmentResolutionError::MissingVariable(_) => Some("missing_variable"),
+        EnvironmentResolutionError::VariableNotFound { .. } => Some("variable_not_found"),
+        EnvironmentResolutionError::SecretVariableUnavailable(_) => {
+            Some("secret_variable_unavailable")
+        }
+        EnvironmentResolutionError::DuplicateVariable { .. } => Some("duplicate_variable"),
+        _ => None,
+    }
+}
+
 /// `text` with every known value replaced, and every URL in it (a transport
 /// error names the URL it failed on) through [`Redactor::url`], which also
 /// strips userinfo.
@@ -408,24 +442,350 @@ pub(crate) fn redact_message(redactor: &Redactor, text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use facet_record::HydrateError;
-    use lattice::LatticeError;
+    use facet_record::{GitHubTokenError, HydrateError, Redactor, child::ChildError};
+    use lattice::{ConfigError, LatticeError, SecretError};
+    use probe_core::EnvironmentResolutionError;
+    use probe_http::HttpError;
+    use serde_json::json;
 
     use super::FacetError;
+    use crate::json_ext;
+
+    fn check_error(error: &FacetError, category: &str, exit_code: u8) {
+        assert_eq!(error.category, category, "category for {category}");
+        assert_eq!(error.exit_code, exit_code, "exit code for {category}");
+    }
 
     #[test]
-    fn hydrate_maps_all_known_variants() {
+    fn envelope_carries_details_when_present() {
+        let bare = FacetError::invalid_arguments("bad");
+        let bare_envelope = bare.envelope();
+        let bare_error = json_ext::field(&bare_envelope, "error");
+        assert_eq!(json_ext::field(bare_error, "category"), "invalid_arguments");
+        assert!(bare_error.get("details").is_none());
+        let detailed = FacetError::request_not_found("items/9");
+        let envelope = detailed.envelope();
+        let error = json_ext::field(&envelope, "error");
+        assert_eq!(json_ext::field(error, "category"), "request_not_found");
+        assert_eq!(json_ext::field(error, "exitCode"), 4);
+        assert!(json_ext::text(error, "message").contains("items/9"));
+    }
+
+    #[test]
+    fn constructors_set_contract_categories_and_codes() {
+        check_error(&FacetError::invalid_arguments("x"), "invalid_arguments", 2);
+        check_error(&FacetError::invalid_workspace("x"), "invalid_workspace", 3);
+        check_error(&FacetError::request_not_found("s"), "request_not_found", 4);
+        check_error(&FacetError::blob_not_found("h"), "blob_not_found", 4);
+        check_error(&FacetError::run_not_found("r"), "run_not_found", 4);
+        let missing = FacetError::runs_not_found(&["a", "b"]);
+        check_error(&missing, "run_not_found", 4);
+        assert_eq!(missing.details, Some(json!({ "missing": ["a", "b"] })));
+        let changed = FacetError::replay_changed("run", "old", "new");
+        check_error(&changed, "replay_changed", 1);
+        assert!(changed.details.is_some());
+        check_error(&FacetError::pin_not_found("p"), "pin_not_found", 4);
+        check_error(&FacetError::lattice_corrupt("bad"), "lattice_error", 9);
+        check_error(&FacetError::session_not_found("s"), "session_not_found", 4);
+        check_error(&FacetError::session_not_set(), "session_not_set", 5);
+        let no_store = FacetError::lattice_not_found(std::path::Path::new("/tmp/x"));
+        check_error(&no_store, "lattice_not_found", 9);
+        let github = FacetError::github_token_host_refused(Some("evil.test"));
+        check_error(&github, "github_token_host_refused", 5);
+        assert_eq!(github.details, Some(json!({ "host": "evil.test" })));
+        let github_none = FacetError::github_token_host_refused(None);
+        check_error(&github_none, "github_token_host_refused", 5);
+        assert_eq!(github_none.details, None);
+        let runtime = FacetError::runtime(&std::io::Error::other("x"));
+        check_error(&runtime, "runtime_error", 6);
+        let stdin = FacetError::stdin(&std::io::Error::other("x"));
+        check_error(&stdin, "stdin_error", 3);
+        let stdin_bundle = FacetError::stdin_bundle(&std::io::Error::other("x"));
+        check_error(&stdin_bundle, "stdin_error", 3);
+        let output = FacetError::output(
+            std::path::Path::new("/tmp/out"),
+            &std::io::Error::other("x"),
+        );
+        check_error(&output, "output_error", 6);
+    }
+
+    #[test]
+    fn theme_invalid_names_file_and_field() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let path = dir.path().join("bad.toml");
+        std::fs::write(&path, "version = 2\nextends = \"graphite\"\n").unwrap_or(());
+        let error = match facet_tui::theme_file::ThemeFile::load(&path) {
+            Ok(_) => return,
+            Err(error) => error,
+        };
+        let mapped = FacetError::theme_invalid(&error);
+        check_error(&mapped, "theme_invalid", 1);
+        assert!(mapped.message.contains("bad.toml"));
+        assert!(mapped.details.is_some());
+    }
+
+    #[test]
+    fn policy_error_maps_category_and_path() {
+        let dir = tempfile::tempdir().unwrap_or_else(|_| unreachable!());
+        let path = dir.path().join("bad.yml");
+        let source =
+            "opencollection: 1.0.0\nbundled: true\nfacet:\n  record: never\n  excluded: x\n";
+        std::fs::write(&path, source).unwrap_or(());
+        let error = match facet_record::record_policy(Some(&path), "items/0") {
+            Ok(_) => return,
+            Err(error) => error,
+        };
+        let mapped = FacetError::policy(&error);
+        check_error(&mapped, "facet_key_invalid", 3);
+        assert!(mapped.details.is_some());
+    }
+
+    #[test]
+    fn lattice_maps_each_variant() {
+        check_error(
+            &FacetError::lattice(LatticeError::ReadOnlyQuery),
+            "sql_read_only",
+            2,
+        );
+        check_error(
+            &FacetError::lattice(LatticeError::Query("select".to_owned())),
+            "invalid_sql",
+            2,
+        );
+        check_error(
+            &FacetError::lattice(LatticeError::Config(ConfigError::Toml("bad".to_owned()))),
+            "invalid_arguments",
+            2,
+        );
+        check_error(
+            &FacetError::lattice(LatticeError::Secret(SecretError::EmptySecretKey)),
+            "secret_backend_unavailable",
+            5,
+        );
+        check_error(
+            &FacetError::lattice(LatticeError::Engine("x".to_owned())),
+            "lattice_error",
+            9,
+        );
+    }
+
+    #[test]
+    fn hydrate_maps_known_variants() {
         let backend = FacetError::hydrate(HydrateError::BackendUnavailable {
             name: "token".to_owned(),
             reason: "locked".to_owned(),
         });
-        assert_eq!(backend.category, "secret_backend_unavailable");
+        check_error(&backend, "secret_backend_unavailable", 5);
+        assert_eq!(backend.details, Some(json!({ "variable": "token" })));
         let host = FacetError::hydrate(HydrateError::HostOverride {
             name: "baseUrl".to_owned(),
         });
-        assert_eq!(host.category, "host_override_refused");
+        check_error(&host, "host_override_refused", 5);
+        assert!(host.details.is_some());
         let lattice =
             FacetError::hydrate(HydrateError::Lattice(LatticeError::Query("row".to_owned())));
-        assert_eq!(lattice.category, "invalid_sql");
+        check_error(&lattice, "invalid_sql", 2);
+    }
+
+    #[test]
+    fn subprocess_and_file_root_mappings() {
+        let disabled = FacetError::subprocess(&ChildError::Disabled);
+        check_error(&disabled, "subprocess_disabled", 5);
+        let refused_path = FacetError::subprocess(&ChildError::PathRefused);
+        check_error(&refused_path, "subprocess_path_refused", 5);
+        for (reason, error) in [
+            (
+                "outside_root",
+                facet_record::file_root::FileRootError::Outside,
+            ),
+            ("missing", facet_record::file_root::FileRootError::Missing),
+            ("no_base", facet_record::file_root::FileRootError::NoBase),
+        ] {
+            let mapped = FacetError::file_body_outside_root("items/0", error);
+            check_error(&mapped, "file_body_outside_root", 5);
+            let details = mapped.details;
+            assert_eq!(
+                details.as_ref().and_then(|value| value.get("reason")),
+                Some(&json!(reason))
+            );
+        }
+    }
+
+    #[test]
+    fn github_token_error_mapping() {
+        let refused = FacetError::github_token(&GitHubTokenError::HostRefused {
+            host: Some("evil.test".to_owned()),
+        });
+        check_error(&refused, "github_token_host_refused", 5);
+        assert_eq!(refused.details, Some(json!({ "host": "evil.test" })));
+        let malformed = FacetError::github_token(&GitHubTokenError::HostRefused { host: None });
+        check_error(&malformed, "github_token_host_refused", 5);
+        assert_eq!(malformed.details, None);
+        let disabled =
+            FacetError::github_token(&GitHubTokenError::Subprocess(ChildError::Disabled));
+        check_error(&disabled, "subprocess_disabled", 5);
+        let path_refused =
+            FacetError::github_token(&GitHubTokenError::Subprocess(ChildError::PathRefused));
+        check_error(&path_refused, "subprocess_path_refused", 5);
+    }
+
+    fn check_configuration(error: &EnvironmentResolutionError, category: &str, exit_code: u8) {
+        let mapped = FacetError::configuration(error);
+        check_error(&mapped, category, exit_code);
+    }
+
+    #[test]
+    fn configuration_maps_every_environment_variant() {
+        check_configuration(
+            &EnvironmentResolutionError::InvalidVariableName,
+            "invalid_arguments",
+            2,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::InvalidEnvironmentName,
+            "invalid_arguments",
+            2,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::EnvironmentNotFound("dev".to_owned()),
+            "environment_not_found",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::DuplicateEnvironment("dev".to_owned()),
+            "duplicate_environment",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::ParentEnvironmentNotFound {
+                environment: "dev".to_owned(),
+                parent: "base".to_owned(),
+            },
+            "parent_environment_not_found",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::EnvironmentInheritanceCycle(vec!["a".to_owned()]),
+            "environment_inheritance_cycle",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::EnvironmentInUse("dev".to_owned()),
+            "environment_in_use",
+            5,
+        );
+    }
+
+    #[test]
+    fn configuration_maps_every_variable_variant() {
+        check_configuration(
+            &EnvironmentResolutionError::MissingVariable("token".to_owned()),
+            "missing_variable",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::VariableNotFound {
+                environment: "dev".to_owned(),
+                variable: "token".to_owned(),
+            },
+            "variable_not_found",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::SecretVariableUnavailable("token".to_owned()),
+            "secret_variable_unavailable",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::DuplicateVariable {
+                environment: "dev".to_owned(),
+                variable: "token".to_owned(),
+            },
+            "duplicate_variable",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::NoSelectedVariant {
+                environment: "dev".to_owned(),
+                variable: "token".to_owned(),
+            },
+            "environment_resolution",
+            5,
+        );
+        check_configuration(
+            &EnvironmentResolutionError::MalformedInterpolation,
+            "environment_resolution",
+            5,
+        );
+    }
+
+    #[test]
+    fn http_maps_configuration_timeout_cancel_output_and_transport() {
+        check_error(
+            &FacetError::http(&HttpError::MissingMethod),
+            "request_configuration",
+            5,
+        );
+        check_error(&FacetError::http(&HttpError::Timeout), "request_timeout", 6);
+        check_error(
+            &FacetError::http(&HttpError::Cancelled),
+            "request_cancelled",
+            6,
+        );
+        let output = FacetError::http(&HttpError::ResponseOutput {
+            path: std::path::PathBuf::from("/tmp/out"),
+            message: "denied".to_owned(),
+        });
+        check_error(&output, "output_error", 6);
+        check_error(
+            &FacetError::http(&HttpError::Transport("reset".to_owned())),
+            "network_execution",
+            6,
+        );
+    }
+
+    #[test]
+    fn redact_sanitizes_message_and_nested_details() {
+        let redactor = Redactor::new([String::from("s3cr3t-token")]);
+        let error = FacetError::new(
+            "network_execution",
+            "failed https://user:pass@example.test/path?q=s3cr3t-token with s3cr3t-token",
+            6,
+        )
+        .with_details(json!({
+            "url": "https://example.test/?token=s3cr3t-token",
+            "nested": ["keep s3cr3t-token", 1, true, null],
+            "object": { "value": "s3cr3t-token" },
+        }));
+        let redacted = error.redact(&redactor);
+        assert!(!redacted.message.contains("s3cr3t-token"), "message leaked");
+        assert!(!redacted.message.contains("user:pass"), "userinfo leaked");
+        let details = redacted.details;
+        let text = details
+            .as_ref()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        assert!(!text.contains("s3cr3t-token"), "details leaked");
+        let url = details
+            .as_ref()
+            .and_then(|value| value.get("url"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        assert!(url.contains("<redacted>"), "url not redacted: {url}");
+    }
+
+    #[test]
+    fn redact_message_handles_urls_quotes_and_plain_text() {
+        let redactor = Redactor::new([String::from("tok-1234")]);
+        for input in [
+            "plain text",
+            "error at https://example.test/a?x=tok-1234, retry",
+            "url (https://example.test) and 'https://other.test/?k=tok-1234'",
+            "end https://example.test/x\"after",
+            "prefix https://tok-1234@example.test/path suffix",
+        ] {
+            let output = super::redact_message(&redactor, input);
+            assert!(!output.contains("tok-1234"), "token leaked in {output}");
+        }
     }
 }

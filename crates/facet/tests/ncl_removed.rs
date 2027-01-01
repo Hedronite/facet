@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 //! Guard against the removed `facet ncl` shim coming back.
 //!
 //! `facet ncl ...` must take Facet's normal unknown-command path: a non-zero
@@ -33,18 +29,18 @@ fn facet_command(root: &Path) -> Command {
 
 /// Writes an executable spy plus the marker path it must create when run.
 #[cfg(unix)]
-fn write_spy(root: &Path) -> (PathBuf, PathBuf) {
+fn write_spy(root: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     let spy = root.join("tetra-spy.sh");
     let marker = root.join("spy-ran.marker");
     let body = format!(
         "#!/bin/sh\nprintf 'spy\\n' > '{}'\nprintf 'spy-stdout\\n'\nexit 0\n",
         marker.display()
     );
-    fs::write(&spy, body).unwrap();
-    let mut perms = fs::metadata(&spy).unwrap().permissions();
+    fs::write(&spy, body)?;
+    let mut perms = fs::metadata(&spy)?.permissions();
     perms.set_mode(0o755);
-    fs::set_permissions(&spy, perms).unwrap();
-    (spy, marker)
+    fs::set_permissions(&spy, perms)?;
+    Ok((spy, marker))
 }
 
 #[cfg(unix)]
@@ -52,10 +48,10 @@ fn write_spy(root: &Path) -> (PathBuf, PathBuf) {
 fn ncl_never_spawns_tetra_bin() {
     let sandbox = tempdir().unwrap();
     let root = sandbox.path();
-    let (spy, marker) = write_spy(root);
+    let (spy, marker) = write_spy(root).unwrap();
 
     // Positive control: the spy must be live, or the checks below are vacuous.
-    let control = Command::new(&spy).status().expect("run the spy directly");
+    let control = Command::new(&spy).status().unwrap();
     assert!(control.success(), "the spy exited {}", control);
     assert!(
         marker.exists(),
@@ -72,8 +68,9 @@ fn ncl_never_spawns_tetra_bin() {
         let output = facet_command(root)
             .env("TETRA_BIN", &spy)
             .args(&args)
-            .output()
-            .unwrap_or_else(|error| panic!("run facet {args:?}: {error}"));
+            .output();
+        assert!(output.is_ok(), "run facet {args:?}: {:?}", output.err());
+        let output = output.unwrap();
         assert!(
             !output.status.success(),
             "facet {args:?} exited {}, stdout {:?}",
@@ -106,13 +103,13 @@ fn help_does_not_mention_ncl() {
     let output = facet_command(sandbox.path())
         .arg("--help")
         .output()
-        .expect("run facet --help");
+        .unwrap();
     assert!(
         output.status.success(),
         "facet --help failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let help = String::from_utf8(output.stdout).expect("help is UTF-8");
+    let help = String::from_utf8(output.stdout).unwrap();
     assert!(!help.is_empty(), "facet --help printed nothing");
     let mentions = words(&help)
         .filter(|word| word.eq_ignore_ascii_case("ncl"))
@@ -120,24 +117,23 @@ fn help_does_not_mention_ncl() {
     assert_eq!(mentions, 0, "facet --help still names ncl:\n{help}");
 }
 
-fn rust_sources(directory: &Path, found: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(directory)
-        .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()))
-    {
-        let path = entry.expect("directory entry").path();
+fn rust_sources(directory: &Path, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
         if path.is_dir() {
-            rust_sources(&path, found);
+            rust_sources(&path, found)?;
         } else if path.extension().is_some_and(|extension| extension == "rs") {
             found.push(path);
         }
     }
+    Ok(())
 }
 
 #[test]
 fn facet_sources_do_not_read_tetra_bin() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut sources = Vec::new();
-    rust_sources(&src, &mut sources);
+    rust_sources(&src, &mut sources).unwrap();
     assert!(
         !sources.is_empty(),
         "found no .rs files under {}, so this scan proves nothing",

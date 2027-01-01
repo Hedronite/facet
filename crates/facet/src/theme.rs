@@ -15,9 +15,10 @@ use serde_json::json;
 use crate::{CommandOutput, FacetError, args};
 
 pub(crate) fn theme(args: &[String]) -> Result<CommandOutput, FacetError> {
+    let rest = args.get(1..).unwrap_or_default();
     match args.first().map(String::as_str) {
-        Some("check") => check(&args[1..]),
-        Some("list") => list(&args[1..]),
+        Some("check") => check(rest),
+        Some("list") => list(rest),
         _ => Err(FacetError::invalid_arguments(
             "theme requires a subcommand: check <path>, list",
         )),
@@ -106,6 +107,7 @@ fn appearance_flag(appearance: Appearance) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json_ext;
 
     #[test]
     fn check_rejects_a_bad_version_with_file_and_field() {
@@ -129,8 +131,9 @@ mod tests {
         )
         .unwrap();
         let output = theme(&["check".to_owned(), path.display().to_string()]).unwrap();
-        assert_eq!(output.json["theme"]["valid"], true);
-        assert_eq!(output.json["theme"]["extends"], "porcelain");
-        assert_eq!(output.json["theme"]["overrides"], 1);
+        let theme = json_ext::field(&output.json, "theme");
+        assert_eq!(json_ext::field(theme, "valid"), true);
+        assert_eq!(json_ext::field(theme, "extends"), "porcelain");
+        assert_eq!(json_ext::field(theme, "overrides"), 1);
     }
 }

@@ -19,36 +19,51 @@ pub(crate) fn parse(
     let mut parsed = Parsed::default();
     let mut iter = args.iter();
     while let Some(argument) = iter.next() {
-        if let Some((flag, value)) = argument.split_once('=')
-            && value_flags.contains(&flag)
-        {
-            parsed.values.push((flag.to_owned(), value.to_owned()));
-            continue;
-        }
-        if value_flags.contains(&argument.as_str()) {
-            let value = iter.next().ok_or_else(|| {
-                FacetError::invalid_arguments(format!("{argument} requires a value"))
-            })?;
-            parsed.values.push((argument.clone(), value.clone()));
-            continue;
-        }
-        if switch_flags.contains(&argument.as_str()) {
-            if parsed.switches.contains(argument) {
-                return Err(FacetError::invalid_arguments(format!(
-                    "{argument} may only be specified once"
-                )));
-            }
-            parsed.switches.push(argument.clone());
-            continue;
-        }
-        if argument.starts_with('-') && argument != "-" {
-            return Err(FacetError::invalid_arguments(format!(
-                "unknown option: {argument}"
-            )));
-        }
-        parsed.positionals.push(argument.clone());
+        parse_argument(argument, &mut iter, value_flags, switch_flags, &mut parsed)?;
     }
     Ok(parsed)
+}
+
+fn parse_argument<'a>(
+    argument: &'a str,
+    iter: &mut std::slice::Iter<'a, String>,
+    value_flags: &[&str],
+    switch_flags: &[&str],
+    parsed: &mut Parsed,
+) -> Result<(), FacetError> {
+    if let Some((flag, value)) = argument.split_once('=')
+        && value_flags.contains(&flag)
+    {
+        parsed.values.push((flag.to_owned(), value.to_owned()));
+        return Ok(());
+    }
+    if value_flags.contains(&argument) {
+        let value = iter
+            .next()
+            .ok_or_else(|| FacetError::invalid_arguments(format!("{argument} requires a value")))?;
+        parsed.values.push((argument.to_owned(), value.clone()));
+        return Ok(());
+    }
+    if switch_flags.contains(&argument) {
+        return add_switch(parsed, argument);
+    }
+    if argument.starts_with('-') && argument != "-" {
+        return Err(FacetError::invalid_arguments(format!(
+            "unknown option: {argument}"
+        )));
+    }
+    parsed.positionals.push(argument.to_owned());
+    Ok(())
+}
+
+fn add_switch(parsed: &mut Parsed, argument: &str) -> Result<(), FacetError> {
+    if parsed.switches.iter().any(|name| name == argument) {
+        return Err(FacetError::invalid_arguments(format!(
+            "{argument} may only be specified once"
+        )));
+    }
+    parsed.switches.push(argument.to_owned());
+    Ok(())
 }
 
 impl Parsed {

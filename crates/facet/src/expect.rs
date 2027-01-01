@@ -106,6 +106,7 @@ impl FacetError {
 #[cfg(test)]
 mod tests {
     use super::Expectation;
+    use crate::json_ext;
 
     #[test]
     fn parses_codes_and_classes() {
@@ -120,7 +121,7 @@ mod tests {
         let error = expect.miss(Some(500)).unwrap();
         assert_eq!(error.category, "expect_failed");
         assert_eq!(error.exit_code, 1);
-        assert_eq!(error.details.unwrap()["actual"], 500);
+        assert_eq!(json_ext::field(&error.details.unwrap(), "actual"), 500);
     }
 
     #[test]
