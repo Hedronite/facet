@@ -2,14 +2,22 @@
 //! Exit 0 when equal, 1 when different (assertion family), 4 when a run is
 //! missing, 9 when there is no store.
 
-use facet_record::{DiffText, compare, diff_request_bodies, diff_response_bodies};
-use lattice::RunRow;
+use facet_record::{
+    BodyDiff, DiffText, RunDiff, compare, diff_request_bodies, diff_response_bodies,
+};
+use lattice::{RunRow, WorkspaceStore};
 use serde_json::{Value, json};
 
 use crate::{
-    ASSERTION_EXIT_CODE, CommandOutput, FacetError, args,
+    ASSERTION_EXIT_CODE, CommandOutput, FacetError, args, text,
     workspace::{ConfigOverrides, locate_root, open_store},
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Change {
+    Equal,
+    Differs,
+}
 
 fn diff_text_mode(parsed: &args::Parsed) -> DiffText {
     if parsed.switch("--bodies") {
@@ -21,84 +29,156 @@ fn diff_text_mode(parsed: &args::Parsed) -> DiffText {
 
 pub(crate) fn diff(args: &[String]) -> Result<CommandOutput, FacetError> {
     let parsed = args::parse(args, &[], &["--bodies"])?;
-    let (id_a, id_b, path) = match parsed.positionals() {
-        [a, b] => (a.as_str(), b.as_str(), None),
-        [a, b, path] => (a.as_str(), b.as_str(), Some(path.as_str())),
-        _ => {
-            return Err(FacetError::invalid_arguments(
-                "diff requires <idA> <idB> and an optional <path>",
-            ));
-        }
-    };
+    let (id_a, id_b, path) = diff_target(parsed.positionals())?;
     let diff_text = diff_text_mode(&parsed);
     let (start, root) = locate_root(path);
     let root = root.ok_or_else(|| FacetError::lattice_not_found(&start))?;
     let store = open_store(&root, &ConfigOverrides::default())?;
-
     let row_a = store.run(id_a).map_err(FacetError::lattice)?;
     let row_b = store.run(id_b).map_err(FacetError::lattice)?;
     let (Some(a), Some(b)) = (&row_a, &row_b) else {
-        let missing: Vec<&str> = [(id_a, row_a.is_none()), (id_b, row_b.is_none())]
-            .into_iter()
-            .filter(|(_, missing)| *missing)
-            .map(|(id, _)| id)
-            .collect();
-        return Err(FacetError::runs_not_found(&missing));
+        return Err(missing_runs(id_a, id_b, &row_a, &row_b));
     };
-
     let meta = compare(a, b);
     let request_body = diff_request_bodies(a, b);
     let response_body =
         diff_response_bodies(&store, a, b, diff_text).map_err(FacetError::lattice)?;
     let equal = meta.metadata_equal && request_body.equal && response_body.equal;
-
-    let mut human = String::new();
-    if meta.changes.is_empty() {
-        human.push_str("no metadata changes\n");
+    let human = diff_human(a, b, &meta, &request_body, &response_body);
+    let summary = DiffSummary {
+        store: &store,
+        a,
+        b,
+        meta: &meta,
+        request_body: &request_body,
+        response_body: &response_body,
+        equal,
+    };
+    let json = diff_json(&summary);
+    let output = CommandOutput::new(human, json);
+    Ok(if equal {
+        output
     } else {
-        human.push_str("FIELD\tA\tB\n");
-        for change in &meta.changes {
-            human.push_str(&format!(
-                "{}\t{}\t{}\n",
-                change.field,
-                compact(&change.a),
-                compact(&change.b)
-            ));
-        }
+        output.with_exit_code(ASSERTION_EXIT_CODE)
+    })
+}
+
+fn diff_target(positionals: &[String]) -> Result<(&str, &str, Option<&str>), FacetError> {
+    match positionals {
+        [a, b] => Ok((a.as_str(), b.as_str(), None)),
+        [a, b, path] => Ok((a.as_str(), b.as_str(), Some(path.as_str()))),
+        _ => Err(FacetError::invalid_arguments(
+            "diff requires <idA> <idB> and an optional <path>",
+        )),
     }
-    human.push_str(&format!(
-        "request hash: {}\n",
-        if meta.request_hash_equal {
-            format!("equal ({})", short(&a.request_hash))
-        } else {
-            format!(
-                "differs ({} → {})",
-                short(&a.request_hash),
-                short(&b.request_hash)
-            )
-        }
-    ));
-    human.push_str(&format!(
-        "request body: {}\n",
-        body_line(
-            request_body.equal,
-            request_body.a.hash.as_deref(),
-            request_body.b.hash.as_deref()
-        )
-    ));
-    human.push_str(&format!(
-        "response body: {}\n",
-        body_line(
-            response_body.equal,
-            response_body.a.hash.as_deref(),
-            response_body.b.hash.as_deref()
-        )
-    ));
+}
+
+fn missing_runs(
+    id_a: &str,
+    id_b: &str,
+    row_a: &Option<RunRow>,
+    row_b: &Option<RunRow>,
+) -> FacetError {
+    let missing: Vec<&str> = [(id_a, row_a.is_none()), (id_b, row_b.is_none())]
+        .into_iter()
+        .filter(|(_, missing)| *missing)
+        .map(|(id, _)| id)
+        .collect();
+    FacetError::runs_not_found(&missing)
+}
+
+fn diff_human(
+    a: &RunRow,
+    b: &RunRow,
+    meta: &RunDiff,
+    request_body: &BodyDiff,
+    response_body: &BodyDiff,
+) -> String {
+    let mut human = metadata_section(meta);
+    let hash_change = if meta.request_hash_equal {
+        Change::Equal
+    } else {
+        Change::Differs
+    };
+    human.push_str(&hash_line(hash_change, &a.request_hash, &b.request_hash));
+    human.push_str(&body_sections(request_body, response_body));
     if let Some(text) = &response_body.text {
         human.push_str(text);
     }
+    human
+}
 
-    let json = json!({
+fn body_sections(request_body: &BodyDiff, response_body: &BodyDiff) -> String {
+    let request_change = if request_body.equal {
+        Change::Equal
+    } else {
+        Change::Differs
+    };
+    let response_change = if response_body.equal {
+        Change::Equal
+    } else {
+        Change::Differs
+    };
+    format!(
+        "request body: {}\nresponse body: {}\n",
+        body_line(
+            request_change,
+            request_body.a.hash.as_deref(),
+            request_body.b.hash.as_deref()
+        ),
+        body_line(
+            response_change,
+            response_body.a.hash.as_deref(),
+            response_body.b.hash.as_deref()
+        )
+    )
+}
+
+fn metadata_section(meta: &RunDiff) -> String {
+    if meta.changes.is_empty() {
+        return "no metadata changes\n".to_owned();
+    }
+    let mut human = "FIELD\tA\tB\n".to_owned();
+    for change in &meta.changes {
+        human.push_str(&format!(
+            "{}\t{}\t{}\n",
+            change.field,
+            compact(&change.a),
+            compact(&change.b)
+        ));
+    }
+    human
+}
+
+fn hash_line(change: Change, a: &str, b: &str) -> String {
+    match change {
+        Change::Equal => format!("request hash: equal ({})\n", short(a)),
+        Change::Differs => format!("request hash: differs ({} → {})\n", short(a), short(b)),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DiffSummary<'a> {
+    store: &'a WorkspaceStore,
+    a: &'a RunRow,
+    b: &'a RunRow,
+    meta: &'a RunDiff,
+    request_body: &'a BodyDiff,
+    response_body: &'a BodyDiff,
+    equal: bool,
+}
+
+fn diff_json(summary: &DiffSummary<'_>) -> Value {
+    let DiffSummary {
+        store,
+        a,
+        b,
+        meta,
+        request_body,
+        response_body,
+        equal,
+    } = *summary;
+    json!({
         "workspace": { "id": store.workspace_id(), "path": store.root().to_string_lossy() },
         "a": stamp(a),
         "b": stamp(b),
@@ -115,12 +195,6 @@ pub(crate) fn diff(args: &[String]) -> Result<CommandOutput, FacetError> {
         "response": {
             "body": response_body.json(),
         },
-    });
-    let output = CommandOutput::new(human, json);
-    Ok(if equal {
-        output
-    } else {
-        output.with_exit_code(ASSERTION_EXIT_CODE)
     })
 }
 
@@ -129,15 +203,14 @@ fn stamp(row: &RunRow) -> Value {
 }
 
 fn short(hash: &str) -> String {
-    format!("{}…", &hash[..12.min(hash.len())])
+    text::short_hash(hash)
 }
 
-fn body_line(equal: bool, a: Option<&str>, b: Option<&str>) -> String {
+fn body_line(change: Change, a: Option<&str>, b: Option<&str>) -> String {
     let show = |hash: Option<&str>| hash.map_or_else(|| "none".to_owned(), short);
-    if equal {
-        format!("equal ({})", show(a))
-    } else {
-        format!("differs ({} → {})", show(a), show(b))
+    match change {
+        Change::Equal => format!("equal ({})", show(a)),
+        Change::Differs => format!("differs ({} → {})", show(a), show(b)),
     }
 }
 

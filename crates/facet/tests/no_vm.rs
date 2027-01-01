@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 //! Cargo.lock guard: Facet must not host the Nickel VM or its dependency tree.
 
 use std::fs;
@@ -28,11 +24,11 @@ fn package_header_count(lock: &str) -> usize {
 fn package_names(lock: &str) -> Vec<String> {
     lock.split("[[package]]")
         .skip(1)
-        .map(parse_block_package_name)
+        .filter_map(parse_block_package_name)
         .collect()
 }
 
-fn parse_block_package_name(block: &str) -> String {
+fn parse_block_package_name(block: &str) -> Option<String> {
     for line in block.lines() {
         let line = line.trim();
         let Some(rest) = line.strip_prefix("name = ") else {
@@ -42,9 +38,9 @@ fn parse_block_package_name(block: &str) -> String {
         let Some(quoted) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
             continue;
         };
-        return quoted.to_owned();
+        return Some(quoted.to_owned());
     }
-    panic!("Cargo.lock [[package]] block without name = \"...\"");
+    None
 }
 
 fn assert_parser_covers_every_package_header(lock: &str) {
@@ -115,7 +111,7 @@ fn forbidden_injection_table_lists_four_distinct_arms() {
 
 #[test]
 fn parser_sees_nonempty_package_count_on_real_lock() {
-    let lock = fs::read_to_string(workspace_lock_path()).expect("read Cargo.lock");
+    let lock = fs::read_to_string(workspace_lock_path()).unwrap();
     assert_parser_covers_every_package_header(&lock);
     let names = package_names(&lock);
     assert!(
@@ -126,7 +122,7 @@ fn parser_sees_nonempty_package_count_on_real_lock() {
 
 #[test]
 fn lockfile_has_no_nickel_vm() {
-    let lock = fs::read_to_string(workspace_lock_path()).expect("read Cargo.lock");
+    let lock = fs::read_to_string(workspace_lock_path()).unwrap();
     assert_parser_covers_every_package_header(&lock);
     let names = package_names(&lock);
     assert!(
@@ -138,7 +134,7 @@ fn lockfile_has_no_nickel_vm() {
 
 #[test]
 fn forbidden_filter_flags_each_injected_package_individually() {
-    let lock = fs::read_to_string(workspace_lock_path()).expect("read Cargo.lock");
+    let lock = fs::read_to_string(workspace_lock_path()).unwrap();
     let mut exercised = 0usize;
     for &(name, version) in FORBIDDEN_INJECTIONS {
         for (position, poisoned) in [
@@ -158,7 +154,8 @@ fn forbidden_filter_flags_each_injected_package_individually() {
                 "expected exactly one forbidden hit for {position}-injected {name:?}, got {hits:?}"
             );
             assert_eq!(
-                hits[0], name,
+                hits.first().map(String::as_str),
+                Some(name),
                 "forbidden filter must return exact name {name:?} ({position})"
             );
             exercised += 1;
@@ -173,7 +170,7 @@ fn forbidden_filter_flags_each_injected_package_individually() {
 
 #[test]
 fn parser_ignores_stray_name_lines_outside_package_blocks() {
-    let lock = fs::read_to_string(workspace_lock_path()).expect("read Cargo.lock");
+    let lock = fs::read_to_string(workspace_lock_path()).unwrap();
     let poisoned = format!("name = \"nickel-lang-core\"\n{lock}");
     assert_parser_covers_every_package_header(&poisoned);
     let names = package_names(&poisoned);
@@ -186,7 +183,7 @@ fn parser_ignores_stray_name_lines_outside_package_blocks() {
 
 #[test]
 fn decoys_do_not_trigger_forbidden_filter() {
-    let lock = fs::read_to_string(workspace_lock_path()).expect("read Cargo.lock");
+    let lock = fs::read_to_string(workspace_lock_path()).unwrap();
 
     let with_comment = format!("# name = \"nickel-lang-core\"\n{lock}");
 

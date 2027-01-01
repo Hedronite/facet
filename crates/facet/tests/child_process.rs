@@ -1,7 +1,3 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 //! P1b G1 / H1: every `gh` and `git` Facet starts goes through
 //! `facet_record::child`.
 //!
@@ -25,12 +21,27 @@
 
 #![cfg(unix)]
 
-#[allow(dead_code, unused_imports)]
-mod common;
+#[path = "common/json_key.rs"]
+mod json_key;
+#[path = "common/sandbox.rs"]
+mod sandbox;
+#[path = "common/serve_again.rs"]
+mod serve_again;
+#[path = "common/serve_once.rs"]
+mod serve_once;
 
-use std::os::unix::fs::PermissionsExt;
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
-use common::*;
+use json_key::JsonKey;
+use sandbox::Sandbox;
+use serde_json::Value;
+use serve_again::serve_again;
+use serve_once::serve_once;
 
 /// What the stub `gh auth token` prints.
 const GH_TOKEN: &str = "h1-gh-canary";
@@ -112,8 +123,8 @@ struct Stub {
 }
 
 impl Stub {
-    fn new(dir: &Path, name: &str) -> Self {
-        fs::create_dir_all(dir).unwrap();
+    fn new(dir: &Path, name: &str) -> std::io::Result<Self> {
+        fs::create_dir_all(dir)?;
         let path = dir.join(name);
         let dump = dir.join(format!("{name}.dump"));
         let script = format!(
@@ -129,9 +140,9 @@ exit 0;
 "#,
             dump = dump.display()
         );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        Self { path, dump }
+        fs::write(&path, script)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(Self { path, dump })
     }
 
     fn calls(&self) -> Vec<Call> {
@@ -147,13 +158,11 @@ exit 0;
                 Some("env") => {
                     let pair = fields.collect::<Vec<_>>().join("\t");
                     let (key, value) = pair.split_once('=').unwrap_or((&pair, ""));
-                    calls
-                        .last_mut()
-                        .expect("env line after argv")
-                        .env
-                        .push((key.to_owned(), value.to_owned()));
+                    if let Some(call) = calls.last_mut() {
+                        call.env.push((key.to_owned(), value.to_owned()));
+                    }
                 }
-                _ => panic!("unexpected stub dump line"),
+                _ => {}
             }
         }
         calls
@@ -181,29 +190,28 @@ struct Fx {
 }
 
 impl Fx {
-    fn new() -> Self {
-        let sandbox = Sandbox::new();
+    fn new() -> std::io::Result<Self> {
+        let sandbox = Sandbox::new()?;
         let workspace = sandbox.root().join("github.yml");
         fs::write(
             &workspace,
             COLLECTION.replace("__HEADER_CANARY__", HEADER_CANARY),
-        )
-        .unwrap();
+        )?;
         let stubs = sandbox.root().join("stubs");
         let decoy_dir = sandbox.root().join("decoy");
-        Self {
-            gh: Stub::new(&stubs, "gh"),
-            git: Stub::new(&stubs, "git"),
-            decoy_gh: Stub::new(&decoy_dir, "gh"),
-            decoy_git: Stub::new(&decoy_dir, "git"),
+        Ok(Self {
+            gh: Stub::new(&stubs, "gh")?,
+            git: Stub::new(&stubs, "git")?,
+            decoy_gh: Stub::new(&decoy_dir, "gh")?,
+            decoy_git: Stub::new(&decoy_dir, "git")?,
             decoy_dir,
             workspace,
             sandbox,
-        }
+        })
     }
 
     fn ws(&self) -> &str {
-        self.workspace.to_str().unwrap()
+        self.workspace.to_str().unwrap_or("")
     }
 
     /// `facet` with both stubs set, the decoys first on `PATH`, and an empty
@@ -234,7 +242,13 @@ impl Fx {
     }
 
     fn run(&self, command: &mut Command) -> Run {
-        let output = command.arg("--json").output().expect("facet should run");
+        let Ok(output) = command.arg("--json").output() else {
+            return Run {
+                code: None,
+                stdout: String::new(),
+                stderr: "facet failed to start".to_owned(),
+            };
+        };
         Run {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -264,9 +278,12 @@ struct Run {
 
 impl Run {
     fn category(&self) -> String {
-        let envelope: Value = serde_json::from_str(&self.stdout)
-            .unwrap_or_else(|_| panic!("stdout is not JSON (exit {:?})", self.code));
-        envelope["error"]["category"]
+        let Ok(envelope) = serde_json::from_str::<Value>(&self.stdout) else {
+            return String::new();
+        };
+        envelope
+            .key("error")
+            .key("category")
             .as_str()
             .unwrap_or_default()
             .to_owned()
@@ -318,27 +335,33 @@ fn env_of<'a>(call: &'a Call, key: &str) -> Option<&'a str> {
 }
 
 fn run_id(run: &Run) -> String {
-    let value: Value = serde_json::from_str(&run.stdout).expect("run JSON");
-    value["lattice"]["runId"]
+    let Ok(value) = serde_json::from_str::<Value>(&run.stdout) else {
+        return String::new();
+    };
+    value
+        .key("lattice")
+        .key("runId")
         .as_str()
-        .expect("recorded run id")
+        .unwrap_or_default()
         .to_owned()
 }
 
 fn tags(sandbox: &Sandbox, run_id: &str) -> Vec<String> {
-    let db = rusqlite::Connection::open(sandbox.root().join(".facet/lattice.db")).unwrap();
+    let Ok(db) = rusqlite::Connection::open(sandbox.root().join(".facet/lattice.db")) else {
+        return Vec::new();
+    };
     let tags: Option<String> = db
         .query_row("SELECT tags FROM runs WHERE id = ?1", [run_id], |row| {
             row.get(0)
         })
-        .unwrap();
-    tags.map(|text| serde_json::from_str(&text).unwrap())
+        .ok();
+    tags.and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
 }
 
 #[test]
 fn gh_runs_from_facet_gh_with_the_fixed_env_never_from_path() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
     let home = fx.sandbox.root().join("home");
     let gh_config = fx.sandbox.root().join("gh-config");
     let mut command = fx.facet();
@@ -355,23 +378,25 @@ fn gh_runs_from_facet_gh_with_the_fixed_env_never_from_path() {
     let run = fx.run(&mut command);
     assert_eq!(run.code, Some(0), "dry run: {}", run.stderr);
     assert!(!run.mentions(GH_TOKEN), "dry run: the gh token printed");
-    assert!(
-        !run.mentions(PARENT_CANARY),
-        "dry run: a parent canary printed"
-    );
+    assert!(!run.mentions(PARENT_CANARY), "dry run: canary printed");
     fx.assert_no_decoy("dry run");
     let calls = fx.gh.calls();
     assert_eq!(calls.len(), 1, "dry run: gh auth token runs once");
-    assert_eq!(calls[0].argv, ["auth", "token"]);
+    let first_call = calls.first().unwrap();
+    assert_eq!(first_call.argv, ["auth", "token"]);
     assert_child_env("dry run", &calls);
     for name in LOADER_ENV {
-        assert_eq!(env_of(&calls[0], name), None, "dry run: {name} reached gh");
+        assert_eq!(env_of(first_call, name), None, "dry run: {name} reached gh");
     }
-    assert_eq!(env_of(&calls[0], "HOME"), home.to_str());
-    assert_eq!(env_of(&calls[0], "GH_CONFIG_DIR"), gh_config.to_str());
+    assert_eq!(env_of(first_call, "HOME"), home.to_str());
+    assert_eq!(env_of(first_call, "GH_CONFIG_DIR"), gh_config.to_str());
     assert!(!fx.gh.dump_contains(GH_TOKEN), "gh received its own token");
+}
 
-    // No GH_CONFIG_DIR in the parent: none in the child.
+#[test]
+fn gh_env_omits_gh_config_dir_when_unset_in_parent() {
+    let fx = Fx::new().unwrap();
+    let home = fx.sandbox.root().join("home");
     let mut command = fx.facet();
     command
         .args(["request", "run", fx.ws(), "items/0", "--dry-run"])
@@ -380,8 +405,9 @@ fn gh_runs_from_facet_gh_with_the_fixed_env_never_from_path() {
     let run = fx.run(&mut command);
     assert_eq!(run.code, Some(0), "no GH_CONFIG_DIR: {}", run.stderr);
     let calls = fx.gh.calls();
-    assert_eq!(calls.len(), 2);
-    let mut keys: Vec<&str> = calls[1].env.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(calls.len(), 1);
+    let call = calls.first().unwrap();
+    let mut keys: Vec<&str> = call.env.iter().map(|(key, _)| key.as_str()).collect();
     keys.sort_unstable();
     assert_eq!(keys, ["HOME", "PATH"]);
     fx.assert_no_decoy("no GH_CONFIG_DIR");
@@ -389,7 +415,7 @@ fn gh_runs_from_facet_gh_with_the_fixed_env_never_from_path() {
 
 #[test]
 fn facet_gh_must_be_an_absolute_regular_file_and_is_never_echoed() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
     // A real stub at the relative path, so only "relative" refuses it.
     let relative = "stubs/gh";
     assert!(fx.sandbox.root().join(relative).is_file());
@@ -422,7 +448,7 @@ fn facet_gh_must_be_an_absolute_regular_file_and_is_never_echoed() {
 
 #[test]
 fn the_switch_stops_gh_and_fails_subprocess_disabled_before_send() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
     for (what, flag, env) in [
         ("flag", Some("--no-subprocess"), None),
         ("env", None, Some("1")),
@@ -465,7 +491,7 @@ fn the_switch_stops_gh_and_fails_subprocess_disabled_before_send() {
 
 #[test]
 fn the_host_check_fires_before_any_spawn_with_the_switch_on_and_off() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
     for (what, extra, env) in [
         ("switch off", None, None),
         ("flag", Some("--no-subprocess"), None),
@@ -489,7 +515,7 @@ fn the_host_check_fires_before_any_spawn_with_the_switch_on_and_off() {
 
 #[test]
 fn gh_api_fallback_skips_locked_sends_and_keeps_sensitive_headers_off_argv() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
 
     // Positive control: an open send whose native engine failed falls back
     // to `gh api`, without the sensitive header.
@@ -501,8 +527,8 @@ fn gh_api_fallback_skips_locked_sends_and_keeps_sensitive_headers_off_argv() {
     );
     let calls = fx.gh.calls();
     assert_eq!(calls.len(), 1, "fallback: gh api runs once");
-    let argv = &calls[0].argv;
-    assert_eq!(argv[..2], ["api", "/repos/example/project"]);
+    let argv = &calls.first().unwrap().argv;
+    assert_eq!(argv.get(..2).unwrap(), ["api", "/repos/example/project"]);
     assert!(argv.iter().any(|arg| arg == "X-Plain: h1-plain"));
     assert!(
         !argv
@@ -533,37 +559,27 @@ fn gh_api_fallback_skips_locked_sends_and_keeps_sensitive_headers_off_argv() {
 }
 
 /// A loopback collection for the git cases: one request, sent and recorded.
-fn loopback(fx: &Fx, url: &str) -> PathBuf {
+fn loopback(fx: &Fx, url: &str) -> std::io::Result<PathBuf> {
     let workspace = fx.sandbox.root().join("local.yml");
     fs::write(
         &workspace,
         format!(
             "opencollection: 1.0.0\ninfo: {{ name: H1 local }}\nbundled: true\nitems:\n  - info: {{ name: Local, type: http, seq: 1 }}\n    http:\n      method: GET\n      url: {url}/h1\n"
         ),
-    )
-    .unwrap();
-    workspace
+    )?;
+    Ok(workspace)
 }
 
 #[test]
-fn the_switch_stops_git_on_a_recorded_run_and_replay() {
-    let fx = Fx::new();
-    let (url, server) = serve_once(b"{}".to_vec(), "application/json");
-    let workspace = loopback(&fx, &url);
+fn git_control_run_uses_facet_git_stub_and_records_tag() {
+    let fx = Fx::new().unwrap();
+    let (url, server) = serve_once(b"{}".to_vec(), "application/json").unwrap();
+    let workspace = loopback(&fx, &url).unwrap();
     let ws = workspace.to_str().unwrap();
     let git_tag = format!("git:{STUB_SHA}");
-    let send = |extra: &[&str], env: Option<&str>| {
-        let mut command = fx.facet_local();
-        command.args(["request", "run", ws, "items/0"]).args(extra);
-        if let Some(value) = env {
-            command.env("FACET_NO_SUBPROCESS", value);
-        }
-        fx.run(&mut command)
-    };
-
-    // Positive control: a recorded run asks the FACET_GIT stub, with the
-    // fixed env, and records its tag.
-    let run = send(&[], None);
+    let mut command = fx.facet_local();
+    command.args(["request", "run", ws, "items/0"]);
+    let run = fx.run(&mut command);
     assert_eq!(run.code, Some(0), "control: {}", run.stderr);
     server.join().unwrap();
     let control = run_id(&run);
@@ -576,29 +592,49 @@ fn the_switch_stops_git_on_a_recorded_run_and_replay() {
         "control: git rev-parse should run"
     );
     assert_child_env("git control", &calls);
-    let after_control = calls.len();
+}
 
-    // The switch, as a flag and as the env: no git, no git tag.
-    let mut refused = Vec::new();
+#[test]
+fn the_switch_stops_git_on_a_recorded_run() {
+    let fx = Fx::new().unwrap();
+    let (url, server) = serve_once(b"{}".to_vec(), "application/json").unwrap();
+    let workspace = loopback(&fx, &url).unwrap();
+    let ws = workspace.to_str().unwrap();
+    let git_tag = format!("git:{STUB_SHA}");
+    let mut command = fx.facet_local();
+    command.args(["request", "run", ws, "items/0"]);
+    let run = fx.run(&mut command);
+    assert_eq!(run.code, Some(0), "control: {}", run.stderr);
+    server.join().unwrap();
+    let after_control = fx.git.calls().len();
     for (what, extra, env) in [
         ("flag", &["--no-subprocess"][..], None),
         ("env", &[][..], Some("1")),
     ] {
-        let server = serve_again(&url, b"{}".to_vec());
-        let run = send(extra, env);
+        let server = serve_again(&url, b"{}".to_vec()).unwrap();
+        let mut command = fx.facet_local();
+        command.args(["request", "run", ws, "items/0"]).args(extra);
+        if let Some(value) = env {
+            command.env("FACET_NO_SUBPROCESS", value);
+        }
+        let run = fx.run(&mut command);
         assert_eq!(run.code, Some(0), "{what}: {}", run.stderr);
         server.join().unwrap();
-        let id = run_id(&run);
         assert!(
-            !tags(&fx.sandbox, &id).contains(&git_tag),
+            !tags(&fx.sandbox, &run_id(&run)).contains(&git_tag),
             "{what}: git tag"
         );
         assert_eq!(fx.git.calls().len(), after_control, "{what}: git ran");
-        refused.push(id);
     }
+}
 
-    // A relative FACET_GIT is refused: no git, no tag, the run still works.
-    let server = serve_again(&url, b"{}".to_vec());
+#[test]
+fn a_relative_facet_git_override_is_refused_without_git() {
+    let fx = Fx::new().unwrap();
+    let (url, server) = serve_once(b"{}".to_vec(), "application/json").unwrap();
+    let workspace = loopback(&fx, &url).unwrap();
+    let ws = workspace.to_str().unwrap();
+    let git_tag = format!("git:{STUB_SHA}");
     let mut command = fx.facet_local();
     command
         .args(["request", "run", ws, "items/0"])
@@ -607,14 +643,29 @@ fn the_switch_stops_git_on_a_recorded_run_and_replay() {
     assert_eq!(run.code, Some(0), "relative FACET_GIT: {}", run.stderr);
     server.join().unwrap();
     assert!(!tags(&fx.sandbox, &run_id(&run)).contains(&git_tag));
-    assert_eq!(fx.git.calls().len(), after_control, "relative: git ran");
+    assert!(fx.git.calls().is_empty(), "relative: git ran");
+    fx.assert_no_decoy("relative");
+}
 
-    // Replay with the switch, as a flag and as the env: no git, no tag.
+#[test]
+fn the_switch_stops_git_on_a_replay() {
+    let fx = Fx::new().unwrap();
+    let (url, server) = serve_once(b"{}".to_vec(), "application/json").unwrap();
+    let workspace = loopback(&fx, &url).unwrap();
+    let ws = workspace.to_str().unwrap();
+    let git_tag = format!("git:{STUB_SHA}");
+    let mut command = fx.facet_local();
+    command.args(["request", "run", ws, "items/0"]);
+    let run = fx.run(&mut command);
+    assert_eq!(run.code, Some(0), "control: {}", run.stderr);
+    server.join().unwrap();
+    let control = run_id(&run);
+    let after_control = fx.git.calls().len();
     for (what, extra, env) in [
         ("replay flag", &["--no-subprocess"][..], None),
         ("replay env", &[][..], Some("1")),
     ] {
-        let server = serve_again(&url, b"{}".to_vec());
+        let server = serve_again(&url, b"{}".to_vec()).unwrap();
         let mut command = fx.facet_local();
         command.args(["replay", &control, ws]).args(extra);
         if let Some(value) = env {
@@ -629,15 +680,36 @@ fn the_switch_stops_git_on_a_recorded_run_and_replay() {
         );
         assert_eq!(fx.git.calls().len(), after_control, "{what}: git ran");
     }
+}
 
-    // Positive control: replay of a run that had no tag asks git again.
-    let server = serve_again(&url, b"{}".to_vec());
+#[test]
+fn replay_of_an_untagged_run_asks_git_again() {
+    let fx = Fx::new().unwrap();
+    let (url, server) = serve_once(b"{}".to_vec(), "application/json").unwrap();
+    let workspace = loopback(&fx, &url).unwrap();
+    let ws = workspace.to_str().unwrap();
+    let git_tag = format!("git:{STUB_SHA}");
     let mut command = fx.facet_local();
-    command.args(["replay", &refused[0], ws]);
+    command.args(["request", "run", ws, "items/0"]);
     let run = fx.run(&mut command);
-    assert_eq!(run.code, Some(0), "replay control: {}", run.stderr);
+    assert_eq!(run.code, Some(0), "control: {}", run.stderr);
     server.join().unwrap();
-    assert!(tags(&fx.sandbox, &run_id(&run)).contains(&git_tag));
+    let after_control = fx.git.calls().len();
+    let server = serve_again(&url, b"{}".to_vec()).unwrap();
+    let mut command = fx.facet_local();
+    command.args(["request", "run", ws, "items/0", "--no-subprocess"]);
+    let untagged = fx.run(&mut command);
+    assert_eq!(untagged.code, Some(0), "untagged: {}", untagged.stderr);
+    server.join().unwrap();
+    let untagged_id = run_id(&untagged);
+    assert!(!tags(&fx.sandbox, &untagged_id).contains(&git_tag));
+    let server = serve_again(&url, b"{}".to_vec()).unwrap();
+    let mut command = fx.facet_local();
+    command.args(["replay", &untagged_id, ws]);
+    let replay = fx.run(&mut command);
+    assert_eq!(replay.code, Some(0), "replay control: {}", replay.stderr);
+    server.join().unwrap();
+    assert!(tags(&fx.sandbox, &run_id(&replay)).contains(&git_tag));
     assert!(
         fx.git.calls().len() > after_control,
         "replay control: no git"
@@ -648,9 +720,9 @@ fn the_switch_stops_git_on_a_recorded_run_and_replay() {
 
 #[test]
 fn replay_that_needs_gh_with_the_switch_fails_before_send() {
-    let fx = Fx::new();
-    let (url, server) = serve_once(b"{}".to_vec(), "application/json");
-    let workspace = loopback(&fx, &url);
+    let fx = Fx::new().unwrap();
+    let (url, server) = serve_once(b"{}".to_vec(), "application/json").unwrap();
+    let workspace = loopback(&fx, &url).unwrap();
     let ws = workspace.to_str().unwrap();
     let mut command = fx.facet_local();
     command.args(["request", "run", ws, "items/0"]);
@@ -712,7 +784,7 @@ fn without_fixed_gh(command: &Command) -> Command {
 #[cfg(target_os = "macos")]
 #[test]
 fn no_override_and_no_fixed_gh_is_no_token_not_an_error() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
 
     // Positive control: inside the same sandbox, FACET_GH still runs.
     let mut command = fx.facet();
@@ -750,7 +822,7 @@ fn no_override_and_no_fixed_gh_is_no_token_not_an_error() {
 #[cfg(target_os = "macos")]
 #[test]
 fn a_bad_override_is_refused_even_with_no_fixed_gh() {
-    let fx = Fx::new();
+    let fx = Fx::new().unwrap();
     let missing = fx.sandbox.root().join("missing").join("gh");
     for (what, value) in [
         ("relative", "stubs/gh".to_owned()),

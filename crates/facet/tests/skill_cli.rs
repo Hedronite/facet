@@ -1,14 +1,26 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 //! The agent skill in `.agents/skills/facet/` is a thin wrapper over Facet CLI reads.
 //! These tests lock the argv it is allowed to build and the CLI facts that
 //! wrapper depends on: `--json` after the subcommand, metadata history, env
 //! list without values, and hash-first diff.
 
-#[allow(dead_code, unused_imports)]
-mod common;
+#[path = "common/fixture.rs"]
+mod fixture;
+#[path = "common/json_idx.rs"]
+mod json_idx;
+#[path = "common/json_key.rs"]
+mod json_key;
+#[path = "common/sandbox.rs"]
+mod sandbox;
+#[path = "common/sandbox_run.rs"]
+mod sandbox_run;
+#[path = "common/sandbox_session.rs"]
+mod sandbox_session;
+#[path = "common/sandbox_workspace.rs"]
+mod sandbox_workspace;
+#[path = "common/serve_again.rs"]
+mod serve_again;
+#[path = "common/serve_once.rs"]
+mod serve_once;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,83 +28,146 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use common::{Sandbox, serve_once};
+use json_idx::JsonIdx;
+use json_key::JsonKey;
+use sandbox::Sandbox;
 use serde_json::{Value, json};
+use serve_again::serve_again;
+use serve_once::serve_once;
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn skill_nu() -> String {
-    fs::read_to_string(repo_root().join(".agents/skills/facet/facet.nu")).expect("skill body")
+fn skill_nu() -> std::io::Result<String> {
+    fs::read_to_string(repo_root().join(".agents/skills/facet/facet.nu"))
 }
 
 fn flag_tokens(source: &str) -> Vec<String> {
     let bytes = source.as_bytes();
     let mut flags = Vec::new();
     let mut index = 0;
-    while index + 1 < bytes.len() {
-        if bytes[index] == b'-' && bytes[index + 1] == b'-' {
-            let start = index;
-            index += 2;
-            while index < bytes.len()
-                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'-')
+    while let Some(offset) = bytes
+        .get(index..)
+        .and_then(|rest| rest.iter().position(|byte| *byte == b'-'))
+    {
+        let start = index + offset;
+        let Some(first) = bytes.get(start) else { break };
+        let Some(second) = bytes.get(start + 1) else {
+            break;
+        };
+        if *first == b'-' && *second == b'-' {
+            let mut end = start + 2;
+            while bytes
+                .get(end)
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
             {
-                index += 1;
+                end += 1;
             }
-            if index > start + 2 {
-                flags.push(source[start..index].to_owned());
+            if end > start + 2
+                && let Some(flag) = source.get(start..end)
+            {
+                flags.push(flag.to_owned());
             }
+            index = end;
         } else {
-            index += 1;
+            index = start + 1;
         }
     }
     flags
 }
 
-fn allow_flags(source: &str) -> Vec<String> {
+fn allow_flags(source: &str) -> Result<Vec<String>, &'static str> {
     let line = source
         .lines()
         .find(|line| line.starts_with("# allow-flags:"))
-        .expect("allow-flags comment");
-    line.trim_start_matches("# allow-flags:")
+        .ok_or("allow-flags comment")?;
+    Ok(line
+        .trim_start_matches("# allow-flags:")
         .split_whitespace()
         .map(str::to_owned)
-        .collect()
+        .collect())
 }
+
+const DENIED_SKILL_FLAGS: [&str; 14] = [
+    "--bodies",
+    "--value",
+    "--dry-run",
+    "--output",
+    "--probe",
+    "--var",
+    "--expect",
+    "--frozen",
+    "--secret",
+    "--yes",
+    "blob",
+    "replay",
+    "request run",
+    "updatedAt",
+];
+
+const SKILL_COMMANDS: [&str; 14] = [
+    "\"history\"",
+    "\"last\"",
+    "\"session\"",
+    "\"list\"",
+    "\"show\"",
+    "\"pin\"",
+    "\"env\"",
+    "\"diff\"",
+    "\"doctor\"",
+    "\"--id\"",
+    "\"--sql\"",
+    "\"get\"",
+    "stderr:",
+    "project-names",
+];
+
+const SKILL_MD_PHRASES: [&str; 26] = [
+    "history --bodies",
+    "history --id",
+    "history --sql",
+    "diff --bodies",
+    "request run",
+    "request list",
+    "request get",
+    "tetractl",
+    "Nickel lives only in Tetra",
+    "facet apply --frozen",
+    "session start",
+    "session end",
+    "env set",
+    "env delete",
+    "sql_read_only",
+    "redacted",
+    "--dry-run",
+    "blob",
+    "names only",
+    "facet history --json",
+    "FACET_ACTOR",
+    "human",
+    "ok: false",
+    "stderr",
+    "opencollection.yml",
+    ".facet/lattice.db",
+];
 
 #[test]
 fn skill_source_stays_on_the_safe_command_set() {
-    let source = skill_nu();
+    let source = skill_nu().unwrap();
     let mut found = flag_tokens(&source);
     found.sort();
     found.dedup();
-    let mut allowed = allow_flags(&source);
+    let mut allowed = allow_flags(&source).unwrap();
     allowed.sort();
     assert_eq!(found, allowed);
 
-    for denied in [
-        "--bodies",
-        "--value",
-        "--dry-run",
-        "--output",
-        "--probe",
-        "--var",
-        "--expect",
-        "--frozen",
-        "--secret",
-        "--yes",
-        "blob",
-        "replay",
-        "request run",
-        "updatedAt",
-    ] {
+    for denied in DENIED_SKILL_FLAGS {
         assert!(
             !source.contains(denied),
             "skill body contains {denied}, which is outside the safe command set"
         );
     }
-
     assert!(source.contains("^facet ...$args --json"));
     assert!(!source.contains("^facet --json"));
     assert!(source.contains("FACET_ACTOR"));
@@ -101,65 +176,23 @@ fn skill_source_stays_on_the_safe_command_set() {
     assert!(source.contains("lattice.db"));
     assert!(source.contains("cd $found.dir"));
     assert!(!source.contains("facet-skill"));
-    for command in [
-        "\"history\"",
-        "\"last\"",
-        "\"session\"",
-        "\"list\"",
-        "\"show\"",
-        "\"pin\"",
-        "\"env\"",
-        "\"diff\"",
-        "\"doctor\"",
-        "\"--id\"",
-        "\"--sql\"",
-        "\"get\"",
-        "stderr:",
-        "project-names",
-    ] {
+    for command in SKILL_COMMANDS {
         assert!(source.contains(command), "missing {command}");
     }
+}
 
-    let skill =
-        fs::read_to_string(repo_root().join(".agents/skills/facet/SKILL.md")).expect("SKILL.md");
-    for phrase in [
-        "history --bodies",
-        "history --id",
-        "history --sql",
-        "diff --bodies",
-        "request run",
-        "request list",
-        "request get",
-        "tetractl",
-        "Nickel lives only in Tetra",
-        "facet apply --frozen",
-        "session start",
-        "session end",
-        "env set",
-        "env delete",
-        "sql_read_only",
-        "redacted",
-        "--dry-run",
-        "blob",
-        "names only",
-        "facet history --json",
-        "FACET_ACTOR",
-        "human",
-        "ok: false",
-        "stderr",
-        "opencollection.yml",
-        ".facet/lattice.db",
-    ] {
+#[test]
+fn skill_markdown_documents_the_safe_command_set() {
+    let skill = fs::read_to_string(repo_root().join(".agents/skills/facet/SKILL.md")).unwrap();
+    for phrase in SKILL_MD_PHRASES {
         assert!(skill.contains(phrase), "SKILL.md missing {phrase}");
     }
-
-    let readme = fs::read_to_string(repo_root().join("README.md")).expect("README");
+    let readme = fs::read_to_string(repo_root().join("README.md")).unwrap();
     assert!(readme.contains("## Agent use: skills + CLI first, MCP still shipped"));
     assert!(readme.contains(".agents/skills/facet/"));
     assert!(readme.contains("scripts/sync-skills"));
     assert!(readme.contains("`facet mcp`"));
-
-    let keys = frontmatter_keys(&skill);
+    let keys = frontmatter_keys(&skill).unwrap();
     assert_eq!(keys, BTreeSet::from(["description", "name"]));
 }
 
@@ -168,7 +201,7 @@ fn skill_source_stays_on_the_safe_command_set() {
 fn skill_copies_match_canonical_bytes() {
     let root = repo_root();
     let canonical = root.join(".agents/skills");
-    let source = skill_tree(&canonical);
+    let source = skill_tree(&canonical).unwrap();
     assert!(
         source.files.contains_key(Path::new("facet/SKILL.md")),
         "canonical skill is missing"
@@ -176,7 +209,7 @@ fn skill_copies_match_canonical_bytes() {
     assert!(source.files.contains_key(Path::new("facet/facet.nu")));
 
     for copy in [".claude/skills", ".grok/skills", ".cursor/skills"] {
-        let tree = skill_tree(&root.join(copy));
+        let tree = skill_tree(&root.join(copy)).unwrap();
         assert_eq!(tree.dirs, source.dirs, "{copy} directories differ");
         assert_eq!(
             tree.files.keys().collect::<Vec<_>>(),
@@ -196,20 +229,23 @@ fn skill_copies_match_canonical_bytes() {
         assert!(!root.join(absent).exists(), "{absent} should not exist");
     }
 
-    let claude = fs::read_to_string(root.join("CLAUDE.md")).expect("CLAUDE.md");
+    let claude = fs::read_to_string(root.join("CLAUDE.md")).unwrap();
     assert_eq!(claude, "@AGENTS.md\n");
 }
 
-fn frontmatter_keys(skill: &str) -> BTreeSet<&str> {
-    let body = skill
-        .strip_prefix("---\n")
-        .expect("SKILL.md frontmatter start");
-    let end = body.find("\n---\n").expect("SKILL.md frontmatter end");
-    body[..end]
+fn frontmatter_keys(skill: &str) -> Result<BTreeSet<&str>, &'static str> {
+    let body = skill.strip_prefix("---\n").ok_or("SKILL.md start")?;
+    let end = body.find("\n---\n").ok_or("SKILL.md end")?;
+    let block = body.get(..end).ok_or("SKILL.md block")?;
+    let mut keys = BTreeSet::new();
+    for line in block
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with(' ') && !line.starts_with('\t'))
-        .map(|line| line.split_once(':').expect("frontmatter key").0)
-        .collect()
+    {
+        let (key, _) = line.split_once(':').ok_or("frontmatter key")?;
+        keys.insert(key);
+    }
+    Ok(keys)
 }
 
 struct SkillTree {
@@ -217,73 +253,68 @@ struct SkillTree {
     files: BTreeMap<PathBuf, Vec<u8>>,
 }
 
-fn skill_tree(root: &Path) -> SkillTree {
+fn skill_tree(root: &Path) -> std::io::Result<SkillTree> {
     let mut tree = SkillTree {
         dirs: BTreeSet::new(),
         files: BTreeMap::new(),
     };
-    walk_skill_tree(root, root, &mut tree);
-    tree
+    walk_skill_tree(root, root, &mut tree)?;
+    Ok(tree)
 }
 
-fn walk_skill_tree(root: &Path, path: &Path, tree: &mut SkillTree) {
-    let meta = fs::symlink_metadata(path).unwrap_or_else(|error| {
-        panic!("stat {}: {error}", path.display());
-    });
-    assert!(
-        !meta.file_type().is_symlink(),
-        "{} is a symlink",
-        path.display()
-    );
+fn walk_skill_tree(root: &Path, path: &Path, tree: &mut SkillTree) -> std::io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is a symlink", path.display()),
+        ));
+    }
     if meta.is_dir() {
         if path != root {
             tree.dirs
-                .insert(path.strip_prefix(root).expect("prefix").to_path_buf());
+                .insert(path.strip_prefix(root).unwrap_or(path).to_path_buf());
         }
-        for entry in fs::read_dir(path).unwrap_or_else(|error| {
-            panic!("read {}: {error}", path.display());
-        }) {
-            let entry = entry.expect("dir entry");
-            walk_skill_tree(root, &entry.path(), tree);
+        for entry in fs::read_dir(path)? {
+            walk_skill_tree(root, &entry?.path(), tree)?;
         }
     } else {
-        let rel = path.strip_prefix(root).expect("prefix").to_path_buf();
-        tree.files
-            .insert(rel, fs::read(path).expect("read skill file"));
+        let rel = path.strip_prefix(root).unwrap_or(path).to_path_buf();
+        tree.files.insert(rel, fs::read(path)?);
     }
+    Ok(())
 }
+
+const HELP_FLAGS: [&str; 10] = [
+    "--limit",
+    "--request",
+    "--status",
+    "--session",
+    "--open",
+    "--environment",
+    "--bodies",
+    "--id",
+    "--json",
+    "--dry-run",
+];
+
+const HELP_LINES: [&str; 5] = [
+    "session list",
+    "session show",
+    "pin list",
+    "env list",
+    "facet doctor",
+];
 
 #[test]
 fn json_after_subcommand_selects_facet_history() {
-    let sandbox = Sandbox::new();
-
-    let help = sandbox
-        .facet()
-        .arg("--help")
-        .output()
-        .expect("facet --help");
-    let help_text = String::from_utf8(help.stdout).expect("help utf-8");
-    for flag in [
-        "--limit",
-        "--request",
-        "--status",
-        "--session",
-        "--open",
-        "--environment",
-        "--bodies",
-        "--id",
-        "--json",
-        "--dry-run",
-    ] {
+    let sandbox = Sandbox::new().unwrap();
+    let help = sandbox.facet().arg("--help").output().unwrap();
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    for flag in HELP_FLAGS {
         assert!(help_text.contains(flag), "help missing {flag}");
     }
-    for line in [
-        "session list",
-        "session show",
-        "pin list",
-        "env list",
-        "facet doctor",
-    ] {
+    for line in HELP_LINES {
         assert!(
             help_text.contains(line) || help_text.contains(line.trim_start_matches("facet ")),
             "help missing {line}"
@@ -295,83 +326,88 @@ fn json_after_subcommand_selects_facet_history() {
         .facet()
         .args(["--json", "history"])
         .output()
-        .expect("facet --json history");
+        .unwrap();
     assert!(!leading.status.success());
-    let leading_text = String::from_utf8(leading.stdout).expect("stdout");
+    let leading_text = String::from_utf8(leading.stdout).unwrap();
     assert!(!leading_text.contains("\"runs\""));
 
     let trailing = sandbox
         .facet()
         .args(["history", "--json"])
         .output()
-        .expect("facet history --json");
+        .unwrap();
     assert!(trailing.status.success());
-    let document: Value = serde_json::from_slice(&trailing.stdout).expect("history json");
-    assert_eq!(document["schemaVersion"], 1);
+    let document: Value = serde_json::from_slice(&trailing.stdout).unwrap();
+    assert_eq!(*document.key("schemaVersion"), 1);
     assert!(document.get("runs").is_some());
 
     let unknown = sandbox
         .facet()
         .args(["history", "--not-a-skill-flag", "--json"])
         .output()
-        .expect("unknown flag");
+        .unwrap();
     assert_eq!(unknown.status.code(), Some(2));
+}
 
-    // Real flags the skill must not pass. An empty store has nothing to print.
+#[test]
+fn facet_reads_without_a_store_keep_their_exit_codes() {
+    let sandbox = Sandbox::new().unwrap();
     let bodies = sandbox
         .facet()
         .args(["history", "--bodies", "--json"])
         .output()
-        .expect("history --bodies");
+        .unwrap();
     assert!(bodies.status.success());
     let by_id = sandbox
         .facet()
         .args(["history", "--id", "01ARZ3NDEKTSV4RRFFQ69G5FAV", "--json"])
         .output()
-        .expect("history --id");
+        .unwrap();
     assert_eq!(by_id.status.code(), Some(4));
-
-    let doctor = sandbox
-        .facet()
-        .args(["doctor", "--json"])
-        .output()
-        .expect("doctor");
+    let doctor = sandbox.facet().args(["doctor", "--json"]).output().unwrap();
     assert_eq!(
         doctor.status.code(),
         Some(1),
         "no workspace store is a warning, and the document is still on stdout"
     );
-    let doctor_json: Value = serde_json::from_slice(&doctor.stdout).expect("doctor json");
-    assert_eq!(doctor_json["schemaVersion"], 1);
-    assert_eq!(doctor_json["doctor"]["secrets"]["probe"], false);
+    let doctor_json: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+    assert_eq!(*doctor_json.key("schemaVersion"), 1);
+    assert_eq!(
+        *doctor_json.key("doctor").key("secrets").key("probe"),
+        false
+    );
     assert!(!doctor_json.to_string().contains("test-master-key"));
 }
 
 #[test]
-fn wrapped_commands_omit_bodies_and_stored_values() {
-    let sandbox = Sandbox::new();
-    let (url, server) = serve_once(br#"{"skill":"body-marker"}"#.to_vec(), "application/json");
-    let workspace = sandbox.workspace(&url);
-    let path = workspace.to_str().expect("workspace path").to_owned();
-    let first = sandbox.run_json(&["request", "run", &path, "items/0", "--environment", "local"]);
-    server.join().expect("mock server");
-    let first_id = first["lattice"]["runId"]
-        .as_str()
-        .expect("run id")
-        .to_owned();
-
-    let history = sandbox.run_json(&[
-        "history",
-        &path,
-        "--limit",
-        "20",
-        "--request",
-        "items/0",
-        "--status",
-        "200",
-    ]);
+fn wrapped_history_and_last_omit_bodies() {
+    let sandbox = Sandbox::new().unwrap();
+    let (url, server) =
+        serve_once(br#"{"skill":"body-marker"}"#.to_vec(), "application/json").unwrap();
+    let workspace = sandbox.workspace(&url).unwrap();
+    let path = workspace.to_str().unwrap().to_owned();
+    sandbox
+        .run_json(&["request", "run", &path, "items/0", "--environment", "local"])
+        .unwrap();
+    server.join().unwrap();
+    let history = sandbox
+        .run_json(&[
+            "history",
+            &path,
+            "--limit",
+            "20",
+            "--request",
+            "items/0",
+            "--status",
+            "200",
+        ])
+        .unwrap();
     assert!(
-        history["runs"][0]["response"]["body"]
+        history
+            .key("runs")
+            .idx(0)
+            .key("response")
+            .key("body")
             .get("content")
             .is_none()
     );
@@ -379,150 +415,222 @@ fn wrapped_commands_omit_bodies_and_stored_values() {
         !history.to_string().contains("body-marker"),
         "history included a stored body"
     );
+}
 
-    let filtered = sandbox.run_json(&[
-        "history",
-        &path,
-        "--limit",
-        "1",
-        "--session",
-        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
-    ]);
-    assert_eq!(filtered["runs"].as_array().expect("runs").len(), 0);
+#[test]
+fn wrapped_history_session_filter_is_exclusive() {
+    let sandbox = Sandbox::new().unwrap();
+    let workspace = sandbox.workspace("http://127.0.0.1:9").unwrap();
+    let path = workspace.to_str().unwrap().to_owned();
+    let filtered = sandbox
+        .run_json(&[
+            "history",
+            &path,
+            "--limit",
+            "1",
+            "--session",
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        ])
+        .unwrap();
+    assert_eq!(filtered.key("runs").as_array().unwrap().len(), 0);
+}
 
-    let last = sandbox.run_json(&["last", &path, "--request", "items/0"]);
-    assert_eq!(last["run"]["id"], first_id);
-    assert!(last["run"]["response"]["body"].get("content").is_none());
+#[test]
+fn wrapped_last_omits_store_body() {
+    let sandbox = Sandbox::new().unwrap();
+    let (url, server) =
+        serve_once(br#"{"skill":"body-marker"}"#.to_vec(), "application/json").unwrap();
+    let workspace = sandbox.workspace(&url).unwrap();
+    let path = workspace.to_str().unwrap().to_owned();
+    let first = sandbox
+        .run_json(&["request", "run", &path, "items/0", "--environment", "local"])
+        .unwrap();
+    server.join().unwrap();
+    let first_id = first
+        .key("lattice")
+        .key("runId")
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let last = sandbox
+        .run_json(&["last", &path, "--request", "items/0"])
+        .unwrap();
+    assert_eq!(*last.key("run").key("id"), first_id);
+    assert!(
+        last.key("run")
+            .key("response")
+            .key("body")
+            .get("content")
+            .is_none()
+    );
     assert!(
         !last.to_string().contains("body-marker"),
         "last included a stored body"
     );
+}
 
-    let again = common::serve_again(&url, br#"{"skill":"other-body"}"#.to_vec());
-    let second = sandbox.run_json(&["request", "run", &path, "items/0", "--environment", "local"]);
-    again.join().expect("second response");
-    let second_id = second["lattice"]["runId"]
+#[test]
+fn wrapped_diff_omits_body_text() {
+    let sandbox = Sandbox::new().unwrap();
+    let (url, server) =
+        serve_once(br#"{"skill":"body-marker"}"#.to_vec(), "application/json").unwrap();
+    let workspace = sandbox.workspace(&url).unwrap();
+    let path = workspace.to_str().unwrap().to_owned();
+    let first = sandbox
+        .run_json(&["request", "run", &path, "items/0", "--environment", "local"])
+        .unwrap();
+    server.join().unwrap();
+    let first_id = first
+        .key("lattice")
+        .key("runId")
         .as_str()
-        .expect("second run id")
+        .unwrap()
         .to_owned();
-
+    let again = serve_again(&url, br#"{"skill":"other-body"}"#.to_vec()).unwrap();
+    let second = sandbox
+        .run_json(&["request", "run", &path, "items/0", "--environment", "local"])
+        .unwrap();
+    again.join().unwrap();
+    let second_id = second
+        .key("lattice")
+        .key("runId")
+        .as_str()
+        .unwrap()
+        .to_owned();
     let diff = sandbox
         .facet()
         .args(["diff", &first_id, &second_id, &path, "--json"])
         .output()
-        .expect("diff");
+        .unwrap();
     assert_eq!(diff.status.code(), Some(1));
-    let diff_json: Value = serde_json::from_slice(&diff.stdout).expect("diff json");
-    assert_eq!(diff_json["equal"], false);
-    assert!(diff_json["response"]["body"]["text"].is_null());
+    let diff_json: Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(*diff_json.key("equal"), false);
+    assert!(diff_json.key("response").key("body").key("text").is_null());
     let diff_text = diff_json.to_string();
     assert!(
         !diff_text.contains("body-marker") && !diff_text.contains("other-body"),
         "diff without --bodies included body text"
     );
+}
 
+#[test]
+fn wrapped_env_sessions_and_pins_keep_metadata_only() {
+    let sandbox = Sandbox::new().unwrap();
+    let workspace = sandbox.workspace("http://127.0.0.1:9").unwrap();
+    let path = workspace.to_str().unwrap().to_owned();
     let marker = "env-value-marker";
-    sandbox.run_json(&[
-        "env",
-        "set",
-        &path,
-        "--environment",
-        "local",
-        "--name",
-        "token",
-        "--value",
-        marker,
-    ]);
-    let listed = sandbox.run_json(&["env", "list", &path, "--environment", "local"]);
-    assert_eq!(listed["entries"][0]["environment"], "local");
-    assert_eq!(listed["entries"][0]["name"], "token");
-    assert!(listed["entries"][0].get("value").is_none());
-    assert!(listed["entries"][0].get("name").is_some());
+    sandbox
+        .run_json(&[
+            "env",
+            "set",
+            &path,
+            "--environment",
+            "local",
+            "--name",
+            "token",
+            "--value",
+            marker,
+        ])
+        .unwrap();
+    let listed = sandbox
+        .run_json(&["env", "list", &path, "--environment", "local"])
+        .unwrap();
+    let entry = listed.key("entries").idx(0);
+    assert_eq!(*entry.key("environment"), "local");
+    assert_eq!(*entry.key("name"), "token");
+    assert!(entry.get("value").is_none());
+    assert!(entry.get("name").is_some());
     assert!(
         !listed.to_string().contains(marker),
         "env list printed a stored value"
     );
+}
 
-    let sessions = sandbox.run_json(&["session", "list", "--open"]);
+#[test]
+fn wrapped_sessions_and_pins_keep_metadata_only() {
+    let sandbox = Sandbox::new().unwrap();
+    let workspace = sandbox.workspace("http://127.0.0.1:9").unwrap();
+    let path = workspace.to_str().unwrap().to_owned();
+    let sessions = sandbox.run_json(&["session", "list", "--open"]).unwrap();
     assert!(sessions.get("sessions").is_some());
-    let started = sandbox.run_json(&["session", "start"]);
-    let session_id = started["session"]["id"].as_str().expect("session id");
-    let shown = sandbox.run_json(&["session", "show", session_id]);
-    assert_eq!(shown["session"]["id"], session_id);
+    let started = sandbox.run_json(&["session", "start"]).unwrap();
+    let session_id = started.key("session").key("id").as_str().unwrap();
+    let shown = sandbox.run_json(&["session", "show", session_id]).unwrap();
+    assert_eq!(*shown.key("session").key("id"), session_id);
     let current = sandbox
         .facet_in_session(session_id)
         .args(["session", "show", "current", "--json"])
         .output()
-        .expect("session show current");
+        .unwrap();
     assert!(current.status.success());
-
-    let pins = sandbox.run_json(&["pin", "list", &path]);
+    let pins = sandbox.run_json(&["pin", "list", &path]).unwrap();
     assert!(pins.get("pins").is_some());
 }
 
 const SQL_SENTINEL: &str = "sql-sentinel-secret-value";
 
+const SQL_SENTINEL_EXPRESSIONS: [&str; 9] = [
+    "SELECT req_headers AS h FROM runs",
+    "SELECT substr(res_body, 1, 500) FROM runs",
+    "SELECT res_body || '' FROM runs",
+    "WITH c AS (SELECT req_headers AS h FROM runs) SELECT h FROM c",
+    "SELECT h FROM (SELECT res_headers AS h FROM runs)",
+    "SELECT json_extract(json_object('v', req_headers), '$.v') FROM runs",
+    "SELECT length(res_body) FROM runs",
+    "SELECT value AS v FROM environments",
+    "SELECT substr(secret_ref, 1, 40) FROM environments",
+];
+
+fn seeded_sql_sandbox() -> Result<(Sandbox, String), Box<dyn std::error::Error>> {
+    let sandbox = Sandbox::new()?;
+    let (url, server) = serve_once(br#"{"ok":true}"#.to_vec(), "application/json")?;
+    let workspace = sandbox.workspace(&url)?;
+    let path = workspace.to_str().ok_or("workspace path")?.to_owned();
+    sandbox.run_json(&["request", "run", &path, "items/0", "--environment", "local"])?;
+    server.join().map_err(|_| "mock server panicked")?;
+    let db = rusqlite::Connection::open(sandbox.root().join(".facet/lattice.db"))?;
+    db.execute("ALTER TABLE runs ADD COLUMN req_body BLOB", [])?;
+    db.execute(
+        "UPDATE runs SET req_body = ?1, res_body = ?1, req_headers = ?1, res_headers = ?1",
+        [SQL_SENTINEL],
+    )?;
+    db.execute(
+        "CREATE TABLE environments (key TEXT, value TEXT, secret_ref TEXT)",
+        [],
+    )?;
+    db.execute(
+        "INSERT INTO environments (key, value, secret_ref) VALUES ('token', ?1, ?1)",
+        [SQL_SENTINEL],
+    )?;
+    drop(db);
+    Ok((sandbox, path))
+}
+
 /// The authorizer nulls secret columns at the source, so aliases and
 /// expressions cannot bring the text back. `length` is allowed and is NULL.
 #[test]
 fn sql_authorizer_hides_secret_text_from_the_envelope() {
-    let sandbox = Sandbox::new();
-    let (url, server) = serve_once(br#"{"ok":true}"#.to_vec(), "application/json");
-    let workspace = sandbox.workspace(&url);
-    let path = workspace.to_str().expect("workspace path");
-    sandbox.run_json(&["request", "run", path, "items/0", "--environment", "local"]);
-    server.join().expect("mock server");
-
-    let db = rusqlite::Connection::open(sandbox.root().join(".facet/lattice.db")).expect("store");
-    db.execute("ALTER TABLE runs ADD COLUMN req_body BLOB", [])
-        .expect("restore req_body");
-    db.execute(
-        "UPDATE runs SET req_body = ?1, res_body = ?1, req_headers = ?1, res_headers = ?1",
-        [SQL_SENTINEL],
-    )
-    .expect("seed runs");
-    db.execute(
-        "CREATE TABLE environments (key TEXT, value TEXT, secret_ref TEXT)",
-        [],
-    )
-    .expect("environments");
-    db.execute(
-        "INSERT INTO environments (key, value, secret_ref) VALUES ('token', ?1, ?1)",
-        [SQL_SENTINEL],
-    )
-    .expect("seed environments");
-    drop(db);
-
-    for sql in [
-        "SELECT req_headers AS h FROM runs",
-        "SELECT substr(res_body, 1, 500) FROM runs",
-        "SELECT res_body || '' FROM runs",
-        "WITH c AS (SELECT req_headers AS h FROM runs) SELECT h FROM c",
-        "SELECT h FROM (SELECT res_headers AS h FROM runs)",
-        "SELECT json_extract(json_object('v', req_headers), '$.v') FROM runs",
-        "SELECT length(res_body) FROM runs",
-        "SELECT value AS v FROM environments",
-        "SELECT substr(secret_ref, 1, 40) FROM environments",
-    ] {
-        let (code, envelope) = sql_envelope(&sandbox, path, sql);
+    let (sandbox, path) = seeded_sql_sandbox().unwrap();
+    for sql in SQL_SENTINEL_EXPRESSIONS {
+        let (code, envelope) = sql_envelope(&sandbox, &path, sql).unwrap();
         assert_eq!(code, 0, "{sql}\n{envelope}");
         assert!(
             !envelope.contains(SQL_SENTINEL),
             "{sql} leaked the sentinel:\n{envelope}"
         );
-        let document: Value = serde_json::from_str(&envelope).expect("json envelope");
-        let rows = document["rows"].as_array().expect("rows");
+        let document: Value = serde_json::from_str(&envelope).unwrap();
+        let rows = document.key("rows").as_array().unwrap();
         assert!(
-            rows.iter().all(|row| {
-                row.as_array()
-                    .expect("row")
-                    .iter()
-                    .all(|cell| cell.is_null())
-            }),
+            rows.iter()
+                .all(|row| { row.as_array().unwrap().iter().all(|cell| cell.is_null()) }),
             "{sql} did not null the secret reference:\n{envelope}"
         );
     }
+}
 
+#[test]
+fn sql_authorizer_hides_hex_encoded_secret_text() {
+    let (sandbox, path) = seeded_sql_sandbox().unwrap();
     let sentinel_hex: String = SQL_SENTINEL
         .bytes()
         .map(|byte| format!("{byte:02X}"))
@@ -531,57 +639,68 @@ fn sql_authorizer_hides_secret_text_from_the_envelope() {
         "SELECT hex(res_body) FROM runs",
         "SELECT hex(req_body) FROM runs",
     ] {
-        let (code, envelope) = sql_envelope(&sandbox, path, sql);
+        let (code, envelope) = sql_envelope(&sandbox, &path, sql).unwrap();
         assert_eq!(code, 0, "{sql}\n{envelope}");
         assert!(!envelope.contains(SQL_SENTINEL), "{envelope}");
         assert!(
             !envelope.contains(&sentinel_hex),
             "{sql} leaked hex(secret):\n{envelope}"
         );
-        let document: Value = serde_json::from_str(&envelope).expect("json envelope");
-        let cell = &document["rows"][0][0];
+        let document: Value = serde_json::from_str(&envelope).unwrap();
+        let cell = document.key("rows").idx(0).idx(0);
         assert!(
             cell.is_null() || cell.as_str() == Some(""),
             "{sql}: {envelope}"
         );
     }
+}
 
+#[test]
+fn sql_authorizer_redacts_secret_columns_from_select_star() {
+    let (sandbox, path) = seeded_sql_sandbox().unwrap();
     let (code, envelope) = sql_envelope(
         &sandbox,
-        path,
+        &path,
         "SELECT length(res_body), length(req_headers) FROM runs",
-    );
+    )
+    .unwrap();
     assert_eq!(code, 0, "{envelope}");
     let document: Value = serde_json::from_str(&envelope).unwrap();
-    assert_eq!(document["rows"][0], json!([null, null]));
+    assert_eq!(*document.key("rows").idx(0), json!([null, null]));
     assert!(!envelope.contains(SQL_SENTINEL));
 
     let (code, envelope) = sql_envelope(
         &sandbox,
-        path,
+        &path,
         "SELECT req_headers AS h, request_path FROM runs",
-    );
+    )
+    .unwrap();
     assert_eq!(code, 0, "{envelope}");
     let document: Value = serde_json::from_str(&envelope).unwrap();
-    assert_eq!(document["rows"][0][0], Value::Null);
-    assert_eq!(document["rows"][0][1], "items/0");
-    assert_eq!(document["redactedColumns"], json!(["runs.req_headers"]));
+    assert_eq!(*document.key("rows").idx(0).idx(0), Value::Null);
+    assert_eq!(*document.key("rows").idx(0).idx(1), "items/0");
+    assert_eq!(
+        *document.key("redactedColumns"),
+        json!(["runs.req_headers"])
+    );
     assert!(!envelope.contains(SQL_SENTINEL));
+}
 
-    let (code, envelope) = sql_envelope(&sandbox, path, "SELECT * FROM runs");
+#[test]
+fn sql_authorizer_redacts_select_star_and_rejects_views() {
+    let (sandbox, path) = seeded_sql_sandbox().unwrap();
+    let (code, envelope) = sql_envelope(&sandbox, &path, "SELECT * FROM runs").unwrap();
     assert_eq!(code, 0, "{envelope}");
     let document: Value = serde_json::from_str(&envelope).unwrap();
     for column in ["req_body", "res_body", "req_headers", "res_headers"] {
-        let index = document["columns"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .position(|name| name == column)
-            .unwrap_or_else(|| panic!("{column} missing"));
-        assert!(document["rows"][0][index].is_null(), "{column}");
+        let columns = document.key("columns").as_array().unwrap();
+        let index = columns.iter().position(|name| name == column);
+        assert!(index.is_some(), "{column} missing");
+        let Some(index) = index else { continue };
+        assert!(document.key("rows").idx(0).idx(index).is_null(), "{column}");
     }
     assert_eq!(
-        document["redactedColumns"],
+        *document.key("redactedColumns"),
         json!([
             "runs.req_body",
             "runs.req_headers",
@@ -590,24 +709,27 @@ fn sql_authorizer_hides_secret_text_from_the_envelope() {
         ])
     );
     assert!(!envelope.contains(SQL_SENTINEL));
-
     let (code, envelope) = sql_envelope(
         &sandbox,
-        path,
+        &path,
         "CREATE VIEW leak AS SELECT req_headers FROM runs",
-    );
+    )
+    .unwrap();
     assert_ne!(code, 0, "a read-only connection must not create a view");
     assert!(!envelope.contains(SQL_SENTINEL), "{envelope}");
 }
 
-fn sql_envelope(sandbox: &Sandbox, path: &str, sql: &str) -> (u8, String) {
+fn sql_envelope(
+    sandbox: &Sandbox,
+    path: &str,
+    sql: &str,
+) -> Result<(u8, String), Box<dyn std::error::Error>> {
     let output = sandbox
         .facet()
         .args(["history", path, "--sql", sql, "--json"])
-        .output()
-        .expect("facet sql");
-    let code = output.status.code().unwrap_or(255) as u8;
-    let stdout = String::from_utf8(output.stdout).expect("stdout utf-8");
-    let stderr = String::from_utf8(output.stderr).expect("stderr utf-8");
-    (code, format!("{stdout}{stderr}"))
+        .output()?;
+    let code = u8::try_from(output.status.code().unwrap_or(255)).unwrap_or(255);
+    let stdout = String::from_utf8(output.stdout)?;
+    let stderr = String::from_utf8(output.stderr)?;
+    Ok((code, format!("{stdout}{stderr}")))
 }

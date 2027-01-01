@@ -1,10 +1,6 @@
-#![expect(
-    clippy::expect_used,
-    reason = "pre-existing expect() sites encode validated invariants in this module"
-)]
 //! `facet request run`: execute through the shared core and HTTP engine
 //! exactly as `probe request run` does, then record the run in Lattice.
-//! `facet replay` reuses [`execute`] and [`render`] with its own resolution.
+//! `facet replay` reuses [`render`] and the run helpers with its own resolution.
 
 use std::{
     borrow::Cow,
@@ -15,7 +11,6 @@ use std::{
 
 use facet_record::{
     Hydration, RecordPolicy, RecordRequest, Recording, Redactor, Zeroizing, actor_from_env,
-    child::ChildError,
     file_root::{self, Outside},
     overlay_secrets, record, record_policy, recording_disabled, request_preview_json,
     session_from_env,
@@ -25,15 +20,16 @@ use probe_core::{
     HttpRequest, TransportLock, resolve_environment_with_overrides, resolve_request,
     resolve_request_strict,
 };
-use probe_http::{ExecutionOptions, HttpError, HttpResponse};
+use probe_http::{ExecutionOptions, HttpEngine, HttpError, HttpResponse};
 use probe_opencollection::LoadedWorkspace;
 use serde_json::{Value, json};
 
 use crate::{
     CommandOutput, FacetError, args,
     expect::{EXPECT_FAIL_LABEL, Expectation},
+    json_ext,
     presentation::{response_human, response_json},
-    workspace::{WorkspaceInput, load, overrides_from_parsed},
+    workspace::{ConfigOverrides, WorkspaceInput, load, overrides_from_parsed},
 };
 
 const VALUE_FLAGS: &[&str] = &[
@@ -53,11 +49,91 @@ const SWITCH_FLAGS: &[&str] = &[
     "--allow-file-outside-root",
 ];
 
+/// Whether unresolved variables fail the resolution.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StrictMode {
+    Lenient,
+    Strict,
+}
+
+fn strict_mode(parsed: &args::Parsed) -> StrictMode {
+    if parsed.switch("--strict-variables") {
+        StrictMode::Strict
+    } else {
+        StrictMode::Lenient
+    }
+}
+
+fn outside_mode(parsed: &args::Parsed) -> Outside {
+    if parsed.switch("--allow-file-outside-root") {
+        Outside::Allow
+    } else {
+        Outside::Refuse
+    }
+}
+
 /// One executed request: when it started, how long it took, and the outcome.
 pub(crate) struct Execution {
     pub(crate) started_at: i64,
     pub(crate) elapsed_ms: i64,
     pub(crate) result: Result<HttpResponse, HttpError>,
+}
+
+/// Owned options parsed from one `request run` command line.
+struct RunOptions {
+    input: WorkspaceInput,
+    selector: String,
+    environment: Option<String>,
+    output: Option<PathBuf>,
+    strict: StrictMode,
+    variables: Vec<(String, String)>,
+    tags: Vec<String>,
+    should_record: bool,
+    overrides: ConfigOverrides,
+    expect: Option<Expectation>,
+    dry_run: bool,
+    outside: Outside,
+}
+
+/// The rendered outcome row passed to [`render`].
+pub(crate) struct RenderRow<'a> {
+    pub(crate) request: &'a HttpRequest,
+    pub(crate) execution: Execution,
+    pub(crate) output: Option<&'a Path>,
+    pub(crate) lattice_json: Value,
+    pub(crate) lattice_human: String,
+    pub(crate) warnings: Vec<String>,
+    pub(crate) redactor: &'a Redactor,
+}
+
+#[derive(Clone, Copy)]
+struct RecordPlan<'a> {
+    options: &'a RunOptions,
+    request: &'a HttpRequest,
+    execution: &'a Execution,
+    hydration: &'a Hydration,
+    policy: RecordPolicy,
+    miss: bool,
+}
+
+struct FinishRun<'a> {
+    options: &'a RunOptions,
+    request: &'a HttpRequest,
+    execution: Execution,
+    hydration: &'a Hydration,
+    policy: RecordPolicy,
+    redactor: &'a Redactor,
+}
+
+enum TransportAccess {
+    Direct,
+    Locked,
+}
+
+struct TransportPolicy<'a> {
+    access: TransportAccess,
+    fallback_lock: TransportLock,
+    known: &'a [Zeroizing<String>],
 }
 
 /// `request run`. Everything it prints, success or error, goes through one
@@ -77,6 +153,103 @@ fn run_unredacted(
     stdin: &mut impl Read,
     redactor: &mut Redactor,
 ) -> Result<CommandOutput, FacetError> {
+    let options = parse_run_options(args)?;
+    let loaded = load(&options.input, stdin)?;
+    execute_run(&options, &loaded, redactor)
+}
+
+fn execute_run(
+    options: &RunOptions,
+    loaded: &LoadedWorkspace,
+    redactor: &mut Redactor,
+) -> Result<CommandOutput, FacetError> {
+    let hydrated = hydrate_run(options, loaded)?;
+    *redactor = Redactor::new(
+        hydrated
+            .hydration
+            .redact
+            .iter()
+            .map(|value| value.to_string()),
+    );
+    let request = resolve_run_request(options, loaded, &hydrated)?;
+    let base = options.input.base_directory();
+    let sendable = confine_files(
+        &request,
+        base.as_deref(),
+        &options.selector,
+        options.outside,
+    )?;
+    if options.dry_run {
+        return Ok(dry_run_result(
+            &request,
+            &hydrated.hydration,
+            options.environment.as_deref(),
+        ));
+    }
+    let execution = send(
+        &sendable,
+        &hydrated.hydration,
+        options.input.base_directory(),
+        options.output.as_deref(),
+    )?;
+    finish_run(FinishRun {
+        options,
+        request: &request,
+        execution,
+        hydration: &hydrated.hydration,
+        policy: hydrated.policy,
+        redactor,
+    })
+}
+
+fn resolve_run_request<'a>(
+    options: &RunOptions,
+    loaded: &'a LoadedWorkspace,
+    hydrated: &HydratedRun,
+) -> Result<Cow<'a, HttpRequest>, FacetError> {
+    let raw = lookup_request(loaded, &options.selector)?;
+    resolve_selected(
+        loaded,
+        raw,
+        options.environment.as_deref(),
+        &hydrated.merged,
+        options.strict,
+    )
+}
+
+struct HydratedRun {
+    hydration: Hydration,
+    merged: Vec<(String, String)>,
+    policy: RecordPolicy,
+}
+
+fn hydrate_run(options: &RunOptions, loaded: &LoadedWorkspace) -> Result<HydratedRun, FacetError> {
+    let base = options.input.base_directory();
+    let raw = lookup_request(loaded, &options.selector)?;
+    let policy = policy_for(&options.input, &options.selector)?;
+    let mut hydration = hydrate(
+        base.as_deref(),
+        options.environment.as_deref(),
+        raw,
+        loaded,
+        &options.variables,
+    )?;
+    let mut merged = hydration.merged(&options.variables);
+    add_auth_token(
+        loaded,
+        raw,
+        options.environment.as_deref(),
+        &mut hydration,
+        &mut merged,
+    )?;
+    Ok(HydratedRun {
+        hydration,
+        merged,
+        policy,
+    })
+}
+
+fn parse_run_options(args: &[String]) -> Result<RunOptions, FacetError> {
     let parsed = args::parse(args, VALUE_FLAGS, SWITCH_FLAGS)?;
     if parsed.switch("--no-subprocess") {
         facet_record::child::disable();
@@ -86,129 +259,148 @@ fn run_unredacted(
             "request run requires <path> and <selector>",
         ));
     };
-    let input = WorkspaceInput::from_argument(path);
-    let environment = parsed.value("--environment")?.map(str::to_owned);
-    let output = parsed.value("--output")?.map(PathBuf::from);
-    let strict_variables = parsed.switch("--strict-variables");
-    let variables = parse_vars(&parsed)?;
-    let mut tags: Vec<String> = parsed
-        .values("--tag")
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let should_record = !parsed.switch("--no-record") && !recording_disabled();
-    let overrides = overrides_from_parsed(&parsed)?;
-    let expect = parsed
-        .value("--expect")?
-        .map(Expectation::parse)
-        .transpose()?;
-    let dry_run = parsed.switch("--dry-run");
-    let allow_outside = parsed.switch("--allow-file-outside-root");
-    if dry_run && (expect.is_some() || output.is_some()) {
+    let options = RunOptions {
+        input: WorkspaceInput::from_argument(path),
+        selector: selector.clone(),
+        environment: parsed.value("--environment")?.map(str::to_owned),
+        output: parsed.value("--output")?.map(PathBuf::from),
+        strict: strict_mode(&parsed),
+        variables: parse_vars(&parsed)?,
+        tags: parsed
+            .values("--tag")
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        should_record: !parsed.switch("--no-record") && !recording_disabled(),
+        overrides: overrides_from_parsed(&parsed)?,
+        expect: parsed
+            .value("--expect")?
+            .map(Expectation::parse)
+            .transpose()?,
+        dry_run: parsed.switch("--dry-run"),
+        outside: outside_mode(&parsed),
+    };
+    validate_dry_run(&options)?;
+    Ok(options)
+}
+
+fn validate_dry_run(options: &RunOptions) -> Result<(), FacetError> {
+    if options.dry_run && (options.expect.is_some() || options.output.is_some()) {
         return Err(FacetError::invalid_arguments(
             "--dry-run sends nothing; it cannot be combined with --expect or --output",
         ));
     }
+    Ok(())
+}
 
-    let loaded = load(&input, stdin)?;
-    let base = input.base_directory();
-    let raw = lookup_request(&loaded, selector)?;
-    let policy = policy_for(&input, selector)?;
-    let mut hydration = hydrate(
-        base.as_deref(),
-        environment.as_deref(),
-        raw,
-        &loaded,
-        &variables,
-    )?;
-    let mut merged_variables = hydration.merged(&variables);
-    add_auth_token(
-        &loaded,
-        raw,
-        environment.as_deref(),
-        &mut hydration,
-        &mut merged_variables,
-    )?;
-    *redactor = Redactor::new(hydration.redact.iter().map(|value| value.to_string()));
-    let request = resolve_selected(
-        &loaded,
-        raw,
-        environment.as_deref(),
-        &merged_variables,
-        strict_variables,
-    )?;
-    let sendable = confine_files(&request, base.as_deref(), selector, allow_outside)?;
-    if dry_run {
-        let preview = dry_run_output(&request, &hydration, environment.is_some());
-        return Ok(case_warnings(&hydration)
-            .into_iter()
-            .fold(preview, CommandOutput::warn));
-    }
-    let execution = send(
-        &sendable,
-        &hydration,
-        input.base_directory(),
-        output.as_deref(),
-    )?;
+fn dry_run_result(
+    request: &HttpRequest,
+    hydration: &Hydration,
+    environment: Option<&str>,
+) -> CommandOutput {
+    let preview = dry_run_output(request, hydration, environment);
+    case_warnings(hydration)
+        .into_iter()
+        .fold(preview, CommandOutput::warn)
+}
+
+fn finish_run(run: FinishRun<'_>) -> Result<CommandOutput, FacetError> {
+    let FinishRun {
+        options,
+        request,
+        execution,
+        hydration,
+        policy,
+        redactor,
+    } = run;
+    let miss = expect_miss(options.expect.as_ref(), &execution);
+    let recording = record_run(&RecordPlan {
+        options,
+        request,
+        execution: &execution,
+        hydration,
+        policy,
+        miss: miss.is_some(),
+    });
+    let (lattice_json, lattice_human) = with_secrets(
+        recording.json(),
+        recording.human(),
+        hydration,
+        options.environment.as_deref(),
+    );
+    let warnings = case_warnings(hydration)
+        .into_iter()
+        .chain(recording.warning())
+        .collect();
+    let rendered = render(RenderRow {
+        request,
+        execution,
+        output: options.output.as_deref(),
+        lattice_json,
+        lattice_human,
+        warnings,
+        redactor,
+    })?;
+    Ok(apply_miss(rendered, miss))
+}
+
+pub(crate) fn expect_miss(
+    expect: Option<&Expectation>,
+    execution: &Execution,
+) -> Option<FacetError> {
     let status = execution
         .result
         .as_ref()
         .ok()
         .map(|response| response.status);
-    let miss = expect.as_ref().and_then(|expect| expect.miss(status));
-    if miss.is_some() {
+    expect.and_then(|expect| expect.miss(status))
+}
+
+pub(crate) fn apply_miss(rendered: CommandOutput, miss: Option<FacetError>) -> CommandOutput {
+    match miss {
+        Some(error) => rendered.fail(error),
+        None => rendered,
+    }
+}
+
+fn record_run(plan: &RecordPlan<'_>) -> Recording {
+    let RecordPlan {
+        options,
+        request,
+        execution,
+        hydration,
+        policy,
+        miss,
+    } = *plan;
+    if !options.should_record {
+        return Recording::Skipped("disabled");
+    }
+    let mut tags = options.tags.clone();
+    if miss {
         // Auto-tag, no schema: `history --tag expect:fail` answers "what
         // failed this session" without --sql.
         tags.push(EXPECT_FAIL_LABEL.to_owned());
     }
-
-    let recording = if should_record {
-        let root = input.base_directory();
-        let actor = actor_from_env();
-        let session = session_from_env();
-        record(&RecordRequest {
-            root: root.as_deref(),
-            overrides: &overrides,
-            selector,
-            environment: environment.as_deref(),
-            request: &request,
-            started_at: execution.started_at,
-            elapsed_ms: execution.elapsed_ms,
-            result: &execution.result,
-            output: output.as_deref(),
-            tags: &tags,
-            actor: &actor,
-            session: session.as_deref(),
-            replayed_from: None,
-            var_names: &var_names(&variables),
-            redact: &hydration.redact,
-            policy,
-        })
-    } else {
-        Recording::Skipped("disabled")
-    };
-
-    let (lattice_json, lattice_human) = with_secrets(
-        recording.json(),
-        recording.human(),
-        &hydration,
-        environment.is_some(),
-    );
-    let rendered = render(
-        &request,
-        execution,
-        output.as_deref(),
-        lattice_json,
-        lattice_human,
-        case_warnings(&hydration)
-            .into_iter()
-            .chain(recording.warning())
-            .collect(),
-        redactor,
-    )?;
-    Ok(match miss {
-        Some(error) => rendered.fail(error),
-        None => rendered,
+    let root = options.input.base_directory();
+    let actor = actor_from_env();
+    let session = session_from_env();
+    record(&RecordRequest {
+        root: root.as_deref(),
+        overrides: &options.overrides,
+        selector: &options.selector,
+        environment: options.environment.as_deref(),
+        request,
+        started_at: execution.started_at,
+        elapsed_ms: execution.elapsed_ms,
+        result: &execution.result,
+        output: options.output.as_deref(),
+        tags: &tags,
+        actor: &actor,
+        session: session.as_deref(),
+        replayed_from: None,
+        var_names: &var_names(&options.variables),
+        redact: &hydration.redact,
+        policy,
     })
 }
 
@@ -218,54 +410,85 @@ fn run_unredacted(
 pub(crate) fn dry_run_output(
     request: &HttpRequest,
     hydration: &Hydration,
-    environment_selected: bool,
+    environment: Option<&str>,
 ) -> CommandOutput {
     let preview = request_preview_json(request, &hydration.redact);
-    // Human view shows enabled query parameters on the URL line, as sent.
-    let query: Vec<String> = preview["query"]
-        .as_array()
+    let mut human = dry_run_human(&preview);
+    let lattice_seed = json!({
+        "recorded": false,
+        "reason": "dry_run",
+        "requestHash": json_ext::field(&preview, "requestHash").clone(),
+    });
+    let (lattice_json, lattice_human) = with_secrets(
+        lattice_seed,
+        "not recorded (dry_run)".to_owned(),
+        hydration,
+        environment,
+    );
+    human.push_str(&format!("Lattice: {lattice_human}\n"));
+    let mut request_preview = preview;
+    json_ext::remove(&mut request_preview, "requestHash");
+    let mut document = json!({ "dryRun": true, "request": request_preview });
+    json_ext::set(&mut document, "lattice", lattice_json);
+    CommandOutput::new(human, document)
+}
+
+fn dry_run_human(preview: &Value) -> String {
+    let url = preview_url(preview);
+    let method = json_ext::opt_text(preview, "method").unwrap_or("<unset>");
+    let mut human = format!("{method} {url}\nHeaders:\n");
+    preview_headers(&mut human, preview);
+    human.push('\n');
+    preview_body(&mut human, preview);
+    human
+}
+
+fn preview_url(preview: &Value) -> String {
+    let query: Vec<String> = preview
+        .get("query")
+        .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
-                .filter(|item| item["disabled"] != true)
+                .filter(|item| !json_ext::flag(item, "disabled"))
                 .map(|item| {
                     format!(
                         "{}={}",
-                        item["name"].as_str().unwrap_or(""),
-                        item["value"].as_str().unwrap_or("")
+                        json_ext::text(item, "name"),
+                        json_ext::text(item, "value")
                     )
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let url = preview["url"].as_str().unwrap_or("<unset>");
-    let url = if query.is_empty() {
+    let url = json_ext::opt_text(preview, "url").unwrap_or("<unset>");
+    if query.is_empty() {
         url.to_owned()
     } else {
         format!("{url}?{}", query.join("&"))
-    };
-    let mut human = format!(
-        "{} {url}
-Headers:
-",
-        preview["method"].as_str().unwrap_or("<unset>")
-    );
-    match preview["headers"].as_array() {
+    }
+}
+
+fn preview_headers(human: &mut String, preview: &Value) {
+    match preview.get("headers").and_then(Value::as_array) {
         Some(headers) if !headers.is_empty() => {
             for header in headers {
                 human.push_str(&format!(
                     "  {}: {}\n",
-                    header["name"].as_str().unwrap_or(""),
-                    header["value"].as_str().unwrap_or("")
+                    json_ext::text(header, "name"),
+                    json_ext::text(header, "value")
                 ));
             }
         }
         _ => human.push_str("  (none)\n"),
     }
-    human.push('\n');
+}
+
+fn preview_body(human: &mut String, preview: &Value) {
+    let body = json_ext::field(preview, "body");
     match (
-        preview["body"]["content"].as_str(),
-        preview["body"]["sizeBytes"].as_u64(),
+        body.get("content").and_then(Value::as_str),
+        body.get("sizeBytes").and_then(Value::as_u64),
     ) {
         (Some(content), _) => {
             human.push_str(content);
@@ -276,25 +499,6 @@ Headers:
         (None, Some(size)) => human.push_str(&format!("Body omitted ({size} bytes)\n")),
         (None, None) => human.push_str("(no body)\n"),
     }
-    let mut lattice_json = json!({
-        "recorded": false,
-        "reason": "dry_run",
-        "requestHash": preview["requestHash"],
-    });
-    let (lattice_json, lattice_human) = with_secrets(
-        std::mem::take(&mut lattice_json),
-        "not recorded (dry_run)".to_owned(),
-        hydration,
-        environment_selected,
-    );
-    human.push_str(&format!("Lattice: {lattice_human}\n"));
-    let mut json = json!({ "dryRun": true, "request": preview });
-    json["request"]
-        .as_object_mut()
-        .expect("preview is an object")
-        .remove("requestHash");
-    json["lattice"] = lattice_json;
-    CommandOutput::new(human, json)
 }
 
 /// Secret hydration (Goal 5): Lattice environment values for the names the
@@ -344,77 +548,30 @@ pub(crate) fn add_auth_token(
     hydration: &mut Hydration,
     merged_variables: &mut Vec<(String, String)>,
 ) -> Result<(), FacetError> {
-    if !wants_auth_token(request, merged_variables) {
-        return Ok(());
-    }
-    // Rendered with a stand-in that no allowed URL can hold where the
-    // authority ends, so a `{{githubToken}}` in the host or port refuses.
-    let mut stand_in = merged_variables.clone();
-    stand_in.push(("githubToken".to_owned(), "<githubToken>".to_owned()));
-    let rendered = resolve_selected(loaded, request, environment, &stand_in, false)?;
-    let url = rendered.url.as_deref().unwrap_or_default();
-    if !is_github_api(url) {
-        return Err(FacetError::github_token_host_refused(url_host(url)));
-    }
-    if !hydration.lock.is_locked() {
-        hydration.lock = TransportLock::SecretReferenced;
-    }
-    hydration.references_secret = true;
-    if facet_record::child::disabled() {
-        return Err(FacetError::subprocess(&ChildError::Disabled));
-    }
-    let token = facet_record::auth_token_for(request, merged_variables)
-        .map_err(|error| FacetError::subprocess(&error))?;
-    if let Some(token) = token {
-        merged_variables.push(("githubToken".to_owned(), token.to_string()));
-        hydration.redact.push(token);
-        hydration.hydrated.push("githubToken".to_owned());
-        hydration.source = Some("gh");
-    }
-    Ok(())
+    let rendered = render_github_token_url(loaded, request, environment, merged_variables)?;
+    facet_record::add_github_token(request, &rendered, merged_variables, hydration)
+        .map_err(|error| FacetError::github_token(&error))
 }
 
-/// Whether [`facet_record::auth_token_for`] would ask `gh`: the
-/// Authorization header references `{{githubToken}}` and no non-empty
-/// variable supplies it. Decided without running `gh`.
-fn wants_auth_token(request: &HttpRequest, variables: &[(String, String)]) -> bool {
-    request.headers.iter().any(|header| {
+/// Renders the request URL with a `githubToken` stand-in when the request
+/// references it, so a token placed in the authority still refuses.
+fn render_github_token_url(
+    loaded: &LoadedWorkspace,
+    request: &HttpRequest,
+    environment: Option<&str>,
+    merged_variables: &[(String, String)],
+) -> Result<String, FacetError> {
+    let references_token = request.headers.iter().any(|header| {
         header.name.eq_ignore_ascii_case("authorization")
             && header.value.contains("{{githubToken}}")
-    }) && !variables
-        .iter()
-        .any(|(name, value)| name == "githubToken" && !value.is_empty())
-}
-
-/// `https://api.github.com`, ignoring ASCII case, with no userinfo, port
-/// 443 or none, and nothing after the authority but a path, query or
-/// fragment. Anything else, including a URL that does not parse, is not.
-fn is_github_api(url: &str) -> bool {
-    const ORIGIN: &str = "https://api.github.com";
-    let Some(origin) = url.get(..ORIGIN.len()) else {
-        return false;
-    };
-    if !origin.eq_ignore_ascii_case(ORIGIN) {
-        return false;
+    });
+    if !references_token {
+        return Ok(request.url.clone().unwrap_or_default());
     }
-    let rest = &url[ORIGIN.len()..];
-    let rest = rest.strip_prefix(":443").unwrap_or(rest);
-    rest.is_empty() || rest.starts_with(['/', '?', '#'])
-}
-
-/// The host of `url` for an error: the authority without userinfo or
-/// port, or `None` when there is none. Never the path or query.
-fn url_host(url: &str) -> Option<&str> {
-    let (_, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = match host.rfind(':') {
-        Some(colon) if !host[colon..].contains(']') => &host[..colon],
-        _ => host,
-    };
-    (!host.is_empty()).then_some(host)
+    let mut stand_in = merged_variables.to_vec();
+    stand_in.push(("githubToken".to_owned(), "<githubToken>".to_owned()));
+    let rendered = resolve_selected(loaded, request, environment, &stand_in, StrictMode::Lenient)?;
+    Ok(rendered.url.clone().unwrap_or_default())
 }
 
 /// One warning per referenced name that is only a case away from a
@@ -439,10 +596,10 @@ pub(crate) fn with_secrets(
     mut lattice_json: Value,
     mut lattice_human: String,
     hydration: &Hydration,
-    environment_selected: bool,
+    environment: Option<&str>,
 ) -> (Value, String) {
-    if environment_selected {
-        lattice_json["secrets"] = hydration.json();
+    if environment.is_some() {
+        json_ext::set(&mut lattice_json, "secrets", hydration.json());
     }
     if let Some(note) = hydration.human() {
         lattice_human = format!("{lattice_human} · {note}");
@@ -477,19 +634,14 @@ pub(crate) fn var_names(variables: &[(String, String)]) -> Vec<String> {
 /// The request as sent: every file body and multipart file part checked
 /// against the collection root by [`file_root::confine`] and rewritten to its
 /// canonical path. The caller keeps `request` for its hash, preview and
-/// record. `allow_outside` is `--allow-file-outside-root`, which only
-/// `request run` and `replay` take; the TUI and MCP never pass it.
+/// record. `outside` is `Allow` only for `--allow-file-outside-root`, which
+/// only `request run` and `replay` take; the TUI and MCP never allow it.
 pub(crate) fn confine_files(
     request: &HttpRequest,
     base_directory: Option<&Path>,
     selector: &str,
-    allow_outside: bool,
+    outside: Outside,
 ) -> Result<HttpRequest, FacetError> {
-    let outside = if allow_outside {
-        Outside::Allow
-    } else {
-        Outside::Refuse
-    };
     file_root::confine(request, base_directory, outside)
         .map_err(|error| FacetError::file_body_outside_root(selector, error))
 }
@@ -507,43 +659,30 @@ pub(crate) fn send(
         TransportLock::Open if hydration.references_secret => TransportLock::SecretReferenced,
         lock => lock,
     };
+    let access = if hydration.references_secret {
+        TransportAccess::Locked
+    } else {
+        TransportAccess::Direct
+    };
     execute_transport(
         request,
         base_directory,
         output,
-        hydration.references_secret,
-        lock,
-        &hydration.redact,
+        TransportPolicy {
+            access,
+            fallback_lock: lock,
+            known: &hydration.redact,
+        },
     )
 }
 
 /// Executes one resolved request on a fresh single-thread runtime, with
 /// Ctrl-C cancellation and optional streaming to `output`.
-#[allow(dead_code)]
-pub(crate) fn execute(
-    request: &HttpRequest,
-    base_directory: Option<PathBuf>,
-    output: Option<&Path>,
-) -> Result<Execution, FacetError> {
-    execute_transport(
-        request,
-        base_directory,
-        output,
-        false,
-        TransportLock::Open,
-        &[],
-    )
-}
-
-/// `lock` and `known` go to `api_fallback`, which stays off unless `lock` is
-/// `Open` and keeps every `known` value off `gh`'s argv.
 fn execute_transport(
     request: &HttpRequest,
     base_directory: Option<PathBuf>,
     output: Option<&Path>,
-    lock_transport: bool,
-    lock: TransportLock,
-    known: &[Zeroizing<String>],
+    policy: TransportPolicy<'_>,
 ) -> Result<Execution, FacetError> {
     let options = ExecutionOptions {
         base_directory,
@@ -553,39 +692,12 @@ fn execute_transport(
         .enable_all()
         .build()
         .map_err(|error| FacetError::runtime(&error))?;
-    let engine = facet_record::http_engine_from_env();
-
     let started_at = now_ms();
     let clock = Instant::now();
-    let mut result = runtime.block_on(async {
-        let engine = engine?;
-        if lock_transport {
-            if let Some(output) = output {
-                engine
-                    .execute_cancellable_to_file_locked(
-                        request,
-                        &options,
-                        output,
-                        tokio::signal::ctrl_c(),
-                    )
-                    .await
-            } else {
-                engine
-                    .execute_cancellable_locked(request, &options, tokio::signal::ctrl_c())
-                    .await
-            }
-        } else if let Some(output) = output {
-            engine
-                .execute_cancellable_to_file(request, &options, output, tokio::signal::ctrl_c())
-                .await
-        } else {
-            engine
-                .execute_cancellable(request, &options, tokio::signal::ctrl_c())
-                .await
-        }
-    });
+    let mut result = runtime.block_on(dispatch_engine(request, &options, output, policy.access));
     if result.is_err()
-        && let Some(Ok(response)) = facet_record::api_fallback(request, lock, known)
+        && let Some(Ok(response)) =
+            facet_record::api_fallback(request, policy.fallback_lock, policy.known)
     {
         result = Ok(response);
     }
@@ -597,23 +709,78 @@ fn execute_transport(
     })
 }
 
+async fn dispatch_engine(
+    request: &HttpRequest,
+    options: &ExecutionOptions,
+    output: Option<&Path>,
+    access: TransportAccess,
+) -> Result<HttpResponse, HttpError> {
+    let engine = facet_record::http_engine_from_env()?;
+    match access {
+        TransportAccess::Locked => dispatch_locked(&engine, request, options, output).await,
+        TransportAccess::Direct => dispatch_direct(&engine, request, options, output).await,
+    }
+}
+
+async fn dispatch_locked(
+    engine: &HttpEngine,
+    request: &HttpRequest,
+    options: &ExecutionOptions,
+    output: Option<&Path>,
+) -> Result<HttpResponse, HttpError> {
+    match output {
+        Some(output) => {
+            engine
+                .execute_cancellable_to_file_locked(
+                    request,
+                    options,
+                    output,
+                    tokio::signal::ctrl_c(),
+                )
+                .await
+        }
+        None => {
+            engine
+                .execute_cancellable_locked(request, options, tokio::signal::ctrl_c())
+                .await
+        }
+    }
+}
+
+async fn dispatch_direct(
+    engine: &HttpEngine,
+    request: &HttpRequest,
+    options: &ExecutionOptions,
+    output: Option<&Path>,
+) -> Result<HttpResponse, HttpError> {
+    match output {
+        Some(output) => {
+            engine
+                .execute_cancellable_to_file(request, options, output, tokio::signal::ctrl_c())
+                .await
+        }
+        None => {
+            engine
+                .execute_cancellable(request, options, tokio::signal::ctrl_c())
+                .await
+        }
+    }
+}
+
 /// Renders the upstream response document plus Facet's `lattice` field
 /// (`lattice_json` / `lattice_human`), or the upstream error envelope with
 /// `error.details.lattice` on a transport failure. URLs and response
 /// headers go through `redactor` here; the caller redacts the rest.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the ledger/render row carries one argument per persisted field"
-)]
-pub(crate) fn render(
-    request: &HttpRequest,
-    execution: Execution,
-    output: Option<&Path>,
-    lattice_json: Value,
-    lattice_human: String,
-    warnings: Vec<String>,
-    redactor: &Redactor,
-) -> Result<CommandOutput, FacetError> {
+pub(crate) fn render(row: RenderRow<'_>) -> Result<CommandOutput, FacetError> {
+    let RenderRow {
+        request,
+        execution,
+        output,
+        lattice_json,
+        lattice_human,
+        warnings,
+        redactor,
+    } = row;
     match execution.result {
         Ok(response) => {
             let human = format!(
@@ -621,12 +788,10 @@ pub(crate) fn render(
                 response_human(request, &response, output, redactor),
             );
             let mut json = response_json(request, &response, output, redactor);
-            json["lattice"] = lattice_json;
-            let mut command = CommandOutput::new(human, json);
-            for warning in warnings {
-                command = command.warn(warning);
-            }
-            Ok(command)
+            json_ext::set(&mut json, "lattice", lattice_json);
+            Ok(warnings
+                .into_iter()
+                .fold(CommandOutput::new(human, json), CommandOutput::warn))
         }
         Err(error) => {
             Err(FacetError::http(&error).with_details(json!({ "lattice": lattice_json })))
@@ -642,10 +807,10 @@ pub(crate) fn lookup_request<'a>(
     let key = loaded
         .request_key(selector)
         .ok_or_else(|| FacetError::request_not_found(selector))?;
-    Ok(loaded
+    loaded
         .workspace()
         .request(key)
-        .expect("repository request key must resolve"))
+        .ok_or_else(|| FacetError::request_not_found(selector))
 }
 
 /// Mirrors `probe-cli`'s interpolation rules over an already looked-up
@@ -655,20 +820,20 @@ pub(crate) fn resolve_selected<'a>(
     request: &'a HttpRequest,
     environment: Option<&str>,
     variables: &[(String, String)],
-    strict_variables: bool,
+    strict: StrictMode,
 ) -> Result<Cow<'a, HttpRequest>, FacetError> {
     let workspace = loaded.workspace();
-    if environment.is_some() || !variables.is_empty() || strict_variables {
+    if environment.is_some() || !variables.is_empty() || strict == StrictMode::Strict {
         let environment =
             resolve_environment_with_overrides(workspace.environments(), environment, variables)
-                .map_err(FacetError::configuration)?;
-        if strict_variables {
+                .map_err(|error| FacetError::configuration(&error))?;
+        if strict == StrictMode::Strict {
             resolve_request_strict(request, &environment)
         } else {
             resolve_request(request, &environment)
         }
         .map(Cow::Owned)
-        .map_err(FacetError::configuration)
+        .map_err(|error| FacetError::configuration(&error))
     } else {
         Ok(Cow::Borrowed(request))
     }
@@ -700,65 +865,63 @@ items:
           value: "Bearer {{githubToken}}"
 "#;
 
-    #[test]
-    fn github_api_url_is_https_api_github_com_only() {
-        for url in [
-            "https://api.github.com",
-            "https://api.github.com/",
-            "https://api.github.com/user",
-            "https://API.GitHub.COM/user",
-            "https://api.github.com:443/user",
-            "https://api.github.com?x=1",
-            "https://api.github.com#x",
-        ] {
-            assert!(is_github_api(url), "{url} should be allowed");
-        }
-        for url in [
-            "",
-            "api.github.com/user",
-            "http://api.github.com/user",
-            "https://api.github.com:8443/user",
-            "https://api.github.com:4430/user",
-            "https://api.github.com:/user",
-            "https://api.github.com./user",
+    const ALLOWED_URLS: &[&str] = &[
+        "https://api.github.com",
+        "https://api.github.com/",
+        "https://api.github.com/user",
+        "https://API.GitHub.COM/user",
+        "https://api.github.com:443/user",
+        "https://api.github.com?x=1",
+        "https://api.github.com#x",
+    ];
+
+    const REFUSED_URLS: &[(&str, Option<&str>)] = &[
+        ("", None),
+        ("api.github.com/user", None),
+        ("http://api.github.com/user", Some("api.github.com")),
+        ("https://api.github.com:8443/user", Some("api.github.com")),
+        ("https://api.github.com:4430/user", Some("api.github.com")),
+        ("https://api.github.com:/user", Some("api.github.com")),
+        ("https://api.github.com./user", Some("api.github.com.")),
+        (
             "https://api.github.com.invalid/user",
+            Some("api.github.com.invalid"),
+        ),
+        (
             "https://api.github.community/user",
-            "https://user@api.github.com/user",
+            Some("api.github.community"),
+        ),
+        ("https://user@api.github.com/user", Some("api.github.com")),
+        (
             "https://user:pass@api.github.com/user",
-            "https://api.github.com@127.0.0.1/user",
-            "https://api.github.com\\@127.0.0.1/user",
+            Some("api.github.com"),
+        ),
+        ("https://api.github.com@127.0.0.1/user", Some("127.0.0.1")),
+        ("https://api.github.com\\@127.0.0.1/user", Some("127.0.0.1")),
+        (
             "https://api.github.com<githubToken>/user",
-            "https://github.com/user",
-            "http://127.0.0.1:9/user",
-            " https://api.github.com/user",
-        ] {
-            assert!(!is_github_api(url), "{url} should be refused");
-        }
-    }
+            Some("api.github.com<githubToken>"),
+        ),
+        ("https://github.com/user", Some("github.com")),
+        ("http://127.0.0.1:9/user", Some("127.0.0.1")),
+        ("http://127.0.0.1:9/x?q=1", Some("127.0.0.1")),
+        ("https://u:p@evil.test/x", Some("evil.test")),
+        ("https://[::1]:8080/x", Some("[::1]")),
+        ("https://[::1]/x", Some("[::1]")),
+        ("not a url", None),
+        ("https:///x", None),
+        (" https://api.github.com/user", Some("api.github.com")),
+    ];
 
-    #[test]
-    fn refused_host_is_named_without_userinfo_port_or_path() {
-        assert_eq!(url_host("http://127.0.0.1:9/x?q=1"), Some("127.0.0.1"));
-        assert_eq!(url_host("https://u:p@evil.test/x"), Some("evil.test"));
-        assert_eq!(url_host("https://[::1]:8080/x"), Some("[::1]"));
-        assert_eq!(url_host("https://[::1]/x"), Some("[::1]"));
-        assert_eq!(url_host("not a url"), None);
-        assert_eq!(url_host("https:///x"), None);
+    fn ensure_eq<A: PartialEq<B> + std::fmt::Debug, B: std::fmt::Debug>(
+        actual: &A,
+        expected: &B,
+        message: &str,
+    ) {
+        assert!(actual == expected, "{message}: {actual:?} != {expected:?}");
     }
-
-    #[test]
-    fn a_supplied_github_token_never_asks_gh() {
-        let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes()).unwrap();
-        let request = lookup_request(&loaded, "items/0").unwrap();
-        assert!(wants_auth_token(request, &[]));
-        assert!(wants_auth_token(
-            request,
-            &[("githubToken".to_owned(), String::new())]
-        ));
-        assert!(!wants_auth_token(
-            request,
-            &[("githubToken".to_owned(), "user-value".to_owned())]
-        ));
+    macro_rules! check {
+        ($condition:expr, $message:expr $(,)?) => {{ ensure_eq(&$condition, &true, $message) }};
     }
 
     /// Runs [`stub_gh_child`] in a child process with a stub `gh` at
@@ -766,7 +929,13 @@ items:
     /// touches the network.
     #[test]
     fn gh_token_is_injected_only_for_github_api() {
-        let dir = tempfile::tempdir().unwrap();
+        if let Err(error) = run_gh_child() {
+            assert!(error.is_empty(), "stub gh child failed: {error}");
+        }
+    }
+
+    fn run_gh_child() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
         let marker = dir.path().join("gh-ran");
         let gh = dir.path().join("gh");
         std::fs::write(
@@ -776,25 +945,28 @@ items:
                 marker.display()
             ),
         )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let child = Command::new(std::env::current_exe().unwrap())
+        .map_err(|error| error.to_string())?;
+        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| error.to_string())?;
+        let current = std::env::current_exe().map_err(|error| error.to_string())?;
+        let child = Command::new(current)
             .args(["--exact", "run::tests::stub_gh_child", "--ignored"])
             .args(["--nocapture", "--test-threads=1"])
             .env("FACET_GH", &gh)
             .env_remove("FACET_NO_SUBPROCESS")
             .env(CHILD, &marker)
             .output()
-            .unwrap();
-        assert!(
+            .map_err(|error| error.to_string())?;
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        check!(
             child.status.success(),
-            "stub gh child failed:\n{}",
-            String::from_utf8_lossy(&child.stdout)
+            &format!("stub gh child failed: {stdout}"),
         );
-        assert!(
-            String::from_utf8_lossy(&child.stdout).contains("1 passed"),
-            "the stub gh child test should run"
+        check!(
+            stdout.contains("1 passed"),
+            "the stub gh child test should run",
         );
+        Ok(())
     }
 
     #[test]
@@ -804,61 +976,175 @@ items:
             return;
         };
         let marker = Path::new(&marker);
-        let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes()).unwrap();
-        let request = lookup_request(&loaded, "items/0").unwrap();
-        let token = |merged: &[(String, String)]| {
-            merged
-                .iter()
-                .any(|(name, value)| name == "githubToken" && value == GH_TOKEN)
-        };
+        if let Err(error) = run_stub_checks(marker) {
+            assert!(error.is_empty(), "stub gh child failed: {error}");
+        }
+    }
 
-        // A loopback URL: refused before gh runs, nothing injected.
+    fn run_stub_checks(marker: &Path) -> Result<(), String> {
+        let loaded = load(&WorkspaceInput::Stdin, &mut COLLECTION.as_bytes())
+            .map_err(|error| error.message)?;
+        let template = lookup_request(&loaded, "items/0")
+            .map_err(|error| error.message)?
+            .clone();
+        assert_refused_urls(&loaded, &template, marker)?;
+        assert_supplied_token_skips_gh(&loaded, &template, marker)?;
+        assert_allowed_urls(&loaded, &template, marker)?;
+        assert_allowed_keeps_existing_lock(&loaded, &template)?;
+        assert_empty_token_asks_gh(&loaded, &template)
+    }
+
+    fn request_with_url(template: &HttpRequest, url: &str) -> HttpRequest {
+        let mut request = template.clone();
+        request.url = Some(url.to_owned());
+        request
+    }
+
+    fn uses_gh_token(merged: &[(String, String)]) -> bool {
+        merged
+            .iter()
+            .any(|(name, value)| name == "githubToken" && value == GH_TOKEN)
+    }
+
+    fn assert_refused_urls(
+        loaded: &LoadedWorkspace,
+        template: &HttpRequest,
+        marker: &Path,
+    ) -> Result<(), String> {
+        for (url, expected_host) in REFUSED_URLS {
+            let request = request_with_url(template, url);
+            let mut hydration = Hydration::default();
+            let mut merged = Vec::new();
+            let error = match add_auth_token(loaded, &request, None, &mut hydration, &mut merged) {
+                Ok(()) => return Err(format!("{url} should refuse the gh token")),
+                Err(error) => error,
+            };
+            check!(
+                error.category == "github_token_host_refused",
+                &format!("{url} category"),
+            );
+            match expected_host {
+                Some(host) => check!(
+                    error.details == Some(json!({ "host": host })),
+                    &format!("{url} host details"),
+                ),
+                None => check!(error.details.is_none(), &format!("{url} no details")),
+            }
+            check!(
+                !marker.exists(),
+                &format!("{url}: gh ran for a refused host")
+            );
+            check!(!uses_gh_token(&merged), &format!("{url}: token injected"));
+            check!(
+                hydration.redact.is_empty() && hydration.hydrated.is_empty(),
+                &format!("{url}: hydration mutated"),
+            );
+            check!(
+                !hydration.lock.is_locked() && !hydration.references_secret,
+                &format!("{url}: lock raised"),
+            );
+        }
+        Ok(())
+    }
+
+    fn assert_supplied_token_skips_gh(
+        loaded: &LoadedWorkspace,
+        template: &HttpRequest,
+        marker: &Path,
+    ) -> Result<(), String> {
+        let request = request_with_url(template, "https://api.github.com/user");
         let mut hydration = Hydration::default();
-        let mut merged = vec![("base".to_owned(), "http://127.0.0.1:9".to_owned())];
-        let error = add_auth_token(&loaded, request, None, &mut hydration, &mut merged)
-            .expect_err("a loopback URL should refuse the gh token");
-        assert_eq!(error.category, "github_token_host_refused");
-        assert_eq!(error.details, Some(json!({ "host": "127.0.0.1" })));
-        assert!(!marker.exists(), "gh ran for a refused host");
-        assert!(
-            !token(&merged),
-            "the gh token was injected for a refused host"
+        let mut merged = vec![("githubToken".to_owned(), "user-value".to_owned())];
+        add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
+            .map_err(|error| error.message)?;
+        check!(!marker.exists(), "gh ran for a supplied githubToken",);
+        check!(
+            merged == [("githubToken".to_owned(), "user-value".to_owned())],
+            "supplied token overwritten",
         );
-        assert!(hydration.redact.is_empty() && hydration.hydrated.is_empty());
-        assert!(!hydration.lock.is_locked() && !hydration.references_secret);
+        check!(
+            hydration.redact.is_empty() && hydration.hydrated.is_empty(),
+            "supplied token hydrated",
+        );
+        check!(
+            !hydration.lock.is_locked() && !hydration.references_secret,
+            "supplied token locked",
+        );
+        Ok(())
+    }
 
-        // https://api.github.com: gh runs, the token is merged last and
-        // redacted, and the request becomes a locked secret request, which
-        // `send` sends on the locked transport for run and replay alike.
-        let mut hydration = Hydration::default();
-        let mut merged = vec![("base".to_owned(), "https://API.github.com".to_owned())];
-        add_auth_token(&loaded, request, None, &mut hydration, &mut merged)
-            .expect("api.github.com should take the gh token");
-        assert!(marker.exists(), "gh should run for api.github.com");
-        assert!(
-            token(&merged),
-            "the gh token should be in the merged variables"
-        );
-        assert!(
-            hydration
-                .redact
-                .iter()
-                .any(|value| value.as_str() == GH_TOKEN)
-        );
-        assert_eq!(hydration.hydrated, ["githubToken"]);
-        assert_eq!(hydration.source, Some("gh"));
-        assert_eq!(hydration.lock, TransportLock::SecretReferenced);
-        assert!(hydration.lock.is_locked());
-        assert!(hydration.references_secret);
+    fn assert_allowed_urls(
+        loaded: &LoadedWorkspace,
+        template: &HttpRequest,
+        marker: &Path,
+    ) -> Result<(), String> {
+        for url in ALLOWED_URLS {
+            let request = request_with_url(template, url);
+            let mut hydration = Hydration::default();
+            let mut merged = Vec::new();
+            add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
+                .map_err(|error| format!("{url} should take the gh token: {}", error.message))?;
+            check!(marker.exists(), &format!("{url}: gh did not run"));
+            check!(
+                uses_gh_token(&merged),
+                &format!("{url}: token missing from variables"),
+            );
+            check!(
+                hydration
+                    .redact
+                    .iter()
+                    .any(|value| value.as_str() == GH_TOKEN),
+                &format!("{url}: token not redacted"),
+            );
+            check!(
+                hydration.hydrated == ["githubToken"],
+                &format!("{url}: hydrated names"),
+            );
+            check!(hydration.source == Some("gh"), &format!("{url}: source"),);
+            check!(
+                hydration.lock == TransportLock::SecretReferenced
+                    && hydration.lock.is_locked()
+                    && hydration.references_secret,
+                &format!("{url}: lock"),
+            );
+        }
+        Ok(())
+    }
 
-        // An existing lock is kept, never lowered.
+    fn assert_allowed_keeps_existing_lock(
+        loaded: &LoadedWorkspace,
+        template: &HttpRequest,
+    ) -> Result<(), String> {
+        let request = request_with_url(template, "https://api.github.com/user");
         let mut hydration = Hydration {
             lock: TransportLock::VarUnclassified,
             ..Hydration::default()
         };
-        let mut merged = vec![("base".to_owned(), "https://api.github.com".to_owned())];
-        add_auth_token(&loaded, request, None, &mut hydration, &mut merged).unwrap();
-        assert_eq!(hydration.lock, TransportLock::VarUnclassified);
-        assert!(hydration.references_secret);
+        let mut merged = Vec::new();
+        add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
+            .map_err(|error| error.message)?;
+        check!(
+            hydration.lock == TransportLock::VarUnclassified,
+            "existing lock lowered",
+        );
+        check!(hydration.references_secret, "secret flag not raised");
+        Ok(())
+    }
+
+    fn assert_empty_token_asks_gh(
+        loaded: &LoadedWorkspace,
+        template: &HttpRequest,
+    ) -> Result<(), String> {
+        let request = request_with_url(template, "https://api.github.com/user");
+        let mut hydration = Hydration::default();
+        let mut merged = vec![("githubToken".to_owned(), String::new())];
+        add_auth_token(loaded, &request, None, &mut hydration, &mut merged)
+            .map_err(|error| error.message)?;
+        check!(uses_gh_token(&merged), "empty override did not ask gh");
+        check!(
+            hydration.lock == TransportLock::SecretReferenced,
+            "empty override lock",
+        );
+        Ok(())
     }
 }

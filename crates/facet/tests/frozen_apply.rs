@@ -1,18 +1,20 @@
-#![expect(
-    clippy::expect_used,
-    reason = "test fixtures operate on known-good inputs"
-)]
 //! Hermetic `facet apply --frozen` tests. HOME + FACET_CONFIG_DIR live in the
 //! sandbox so nothing writes the operator `~/.facet/lattice.db`.
 
-#[allow(dead_code, unused_imports)]
-mod common;
+#[path = "common/json_idx.rs"]
+mod json_idx;
+#[path = "common/json_key.rs"]
+mod json_key;
+#[path = "common/sandbox.rs"]
+mod sandbox;
 
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use common::*;
+use json_idx::JsonIdx;
+use json_key::JsonKey;
+use sandbox::Sandbox;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -48,37 +50,33 @@ const LIB: &str = r#"
 "#;
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(64);
-    for b in digest {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn write_world(root: &Path) {
-    fs::write(root.join("lib.ncl"), LIB).unwrap();
-    fs::write(root.join("world.ncl"), WORLD).unwrap();
+fn write_world(root: &Path) -> std::io::Result<()> {
+    fs::write(root.join("lib.ncl"), LIB)?;
+    fs::write(root.join("world.ncl"), WORLD)?;
+    Ok(())
 }
 
-fn snapshot(root: &Path) -> Value {
+fn snapshot(root: &Path) -> std::io::Result<Value> {
     let mut sources = serde_json::Map::new();
     for name in ["lib.ncl", "world.ncl"] {
-        sources.insert(
-            name.to_owned(),
-            json!(fs::read_to_string(root.join(name)).unwrap()),
-        );
+        sources.insert(name.to_owned(), json!(fs::read_to_string(root.join(name))?));
     }
-    json!({"entry": "world.ncl", "sources": sources})
+    Ok(json!({"entry": "world.ncl", "sources": sources}))
 }
 
-fn bundle(root: &Path) -> Value {
-    let snap = snapshot(root);
-    let entry = snap["sources"]["world.ncl"].as_str().unwrap();
+fn bundle(root: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    let snap = snapshot(root)?;
+    let entry = snap
+        .key("sources")
+        .key("world.ncl")
+        .as_str()
+        .ok_or("world.ncl snapshot missing")?;
     let module_hash = sha256_hex(entry.as_bytes());
-    json!({
+    Ok(json!({
         "schemaVersion": 1,
         "path": "world.ncl",
         "moduleHash": module_hash,
@@ -93,32 +91,31 @@ fn bundle(root: &Path) -> Value {
             "spec": {"kind":"docs_eod","date":"2026-09-12","required_briefs":[]}
         }],
         "calls": {"opencollection":"1.0.0"}
-    })
+    }))
 }
 
-fn init_store(sandbox: &Sandbox) {
-    let out = sandbox
-        .facet()
-        .args(["history", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "init lattice: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn init_store(sandbox: &Sandbox) -> Result<(), Box<dyn std::error::Error>> {
+    let out = sandbox.facet().args(["history", "--json"]).output()?;
+    if out.status.code() != Some(0) {
+        return Err(format!("init lattice: {}", String::from_utf8_lossy(&out.stderr)).into());
+    }
+    Ok(())
 }
 
-fn run_frozen(sandbox: &Sandbox, extra: &[&str], body: &Value) -> std::process::Output {
-    init_store(sandbox);
+fn run_frozen(
+    sandbox: &Sandbox,
+    extra: &[&str],
+    body: &Value,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    init_store(sandbox)?;
     let path = sandbox.root().join("bundle.json");
-    fs::write(&path, serde_json::to_vec(body).unwrap()).unwrap();
+    fs::write(&path, serde_json::to_vec(body)?)?;
+    let path = path.to_string_lossy().into_owned();
     let mut cmd = sandbox.facet();
     cmd.env("HOME", sandbox.root());
-    cmd.args(["apply", "--frozen", path.to_str().unwrap()]);
+    cmd.args(["apply", "--frozen", path.as_str()]);
     cmd.args(extra);
-    cmd.output().unwrap()
+    Ok(cmd.output()?)
 }
 
 fn lockfile_package_names(lock: &str) -> Vec<&str> {
@@ -148,7 +145,7 @@ fn lockfile_package_names(lock: &str) -> Vec<&str> {
 #[test]
 fn frozen_apply_graph_excludes_hedron_ncl_and_nickel_vm() {
     let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
-    let lock = fs::read_to_string(&lock_path).expect("Cargo.lock should be readable");
+    let lock = fs::read_to_string(&lock_path).unwrap();
     let names = lockfile_package_names(&lock);
     assert!(
         !names.is_empty(),
@@ -164,10 +161,10 @@ fn frozen_apply_graph_excludes_hedron_ncl_and_nickel_vm() {
 
 #[test]
 fn apply_frozen_json_and_human_and_quiet() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let body = bundle(sandbox.root());
-    let json_out = run_frozen(&sandbox, &["--json"], &body);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let body = bundle(sandbox.root()).unwrap();
+    let json_out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(
         json_out.status.code(),
         Some(0),
@@ -175,14 +172,14 @@ fn apply_frozen_json_and_human_and_quiet() {
         String::from_utf8_lossy(&json_out.stderr)
     );
     let v: Value = serde_json::from_slice(&json_out.stdout).unwrap();
-    assert_eq!(v["schemaVersion"], 1);
-    assert_eq!(v["path"], "world.ncl");
-    assert_eq!(v["contractSet"], "k8s-1.34-h3s-0.9.1");
-    assert_eq!(v["action"]["cluster"]["skipped"], true);
-    assert_eq!(v["action"]["intent"]["skipped"], true);
+    assert_eq!(*v.key("schemaVersion"), 1);
+    assert_eq!(*v.key("path"), "world.ncl");
+    assert_eq!(*v.key("contractSet"), "k8s-1.34-h3s-0.9.1");
+    assert_eq!(*v.key("action").key("cluster").key("skipped"), true);
+    assert_eq!(*v.key("action").key("intent").key("skipped"), true);
     assert!(json_out.stderr.is_empty());
 
-    let human = run_frozen(&sandbox, &[], &body);
+    let human = run_frozen(&sandbox, &[], &body).unwrap();
     assert_eq!(human.status.code(), Some(0));
     let line = String::from_utf8_lossy(&human.stdout);
     assert!(line.starts_with("ok world.ncl (moduleHash="));
@@ -190,17 +187,17 @@ fn apply_frozen_json_and_human_and_quiet() {
     assert!(line.contains("intent.put=0"));
     assert!(line.ends_with("\n"));
 
-    let quiet = run_frozen(&sandbox, &["-q"], &body);
+    let quiet = run_frozen(&sandbox, &["-q"], &body).unwrap();
     assert_eq!(quiet.status.code(), Some(0));
     assert!(quiet.stdout.is_empty());
 }
 
 #[test]
 fn apply_frozen_stdin() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    init_store(&sandbox);
-    let body = bundle(sandbox.root());
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    init_store(&sandbox).unwrap();
+    let body = bundle(sandbox.root()).unwrap();
     let mut child = sandbox.facet();
     child.env("HOME", sandbox.root());
     child.args(["apply", "--frozen", "-", "--json"]);
@@ -221,15 +218,50 @@ fn apply_frozen_stdin() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["schemaVersion"], 1);
+    assert_eq!(*v.key("schemaVersion"), 1);
+}
+
+fn row_tags(row: &Value) -> Vec<String> {
+    row.key("tags")
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tag| tag.as_str())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn assert_frozen_session_row(row: &Value) {
+    assert_eq!(*row.key("method"), "NCL", "method");
+    assert_eq!(*row.key("requestPath"), "ncl:apply", "requestPath");
+    assert_eq!(*row.key("actor"), "agent:qa", "actor");
+    assert_eq!(
+        *row.key("sessionId"),
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "sessionId"
+    );
+    let tags = row_tags(row);
+    assert!(
+        tags.iter().any(|tag| tag.starts_with("ncl:module:")),
+        "module tag: {tags:?}"
+    );
+    assert!(
+        tags.iter().any(|tag| tag.starts_with("ncl:export:")),
+        "export tag: {tags:?}"
+    );
+    assert!(
+        tags.iter()
+            .any(|tag| tag == "ncl:contracts:k8s-1.34-h3s-0.9.1"),
+        "contracts tag: {tags:?}"
+    );
 }
 
 #[test]
 fn apply_frozen_session_and_actor_and_lattice_row() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let body = bundle(sandbox.root());
-    init_store(&sandbox);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let body = bundle(sandbox.root()).unwrap();
+    init_store(&sandbox).unwrap();
     let path = sandbox.root().join("bundle.json");
     fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
     let out = sandbox
@@ -253,32 +285,15 @@ fn apply_frozen_session_and_actor_and_lattice_row() {
         .output()
         .unwrap();
     let v: Value = serde_json::from_slice(&hist.stdout).unwrap();
-    let row = &v["runs"][0];
-    assert_eq!(row["method"], "NCL");
-    assert_eq!(row["requestPath"], "ncl:apply");
-    assert_eq!(row["actor"], "agent:qa");
-    assert_eq!(row["sessionId"], "01ARZ3NDEKTSV4RRFFQ69G5FAV");
-    let tags = row["tags"].as_array().unwrap();
-    assert!(
-        tags.iter()
-            .any(|t| t.as_str().unwrap().starts_with("ncl:module:"))
-    );
-    assert!(
-        tags.iter()
-            .any(|t| t.as_str().unwrap().starts_with("ncl:export:"))
-    );
-    assert!(
-        tags.iter()
-            .any(|t| t.as_str().unwrap() == "ncl:contracts:k8s-1.34-h3s-0.9.1")
-    );
+    assert_frozen_session_row(v.key("runs").idx(0));
 }
 
 #[test]
 fn apply_frozen_e5_empty_hedron_db() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let body = bundle(sandbox.root());
-    init_store(&sandbox);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let body = bundle(sandbox.root()).unwrap();
+    init_store(&sandbox).unwrap();
     let path = sandbox.root().join("bundle.json");
     fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
     let out = sandbox
@@ -290,9 +305,10 @@ fn apply_frozen_e5_empty_hedron_db() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["error"]["category"], "invalid_arguments");
+    assert_eq!(*v.key("error").key("category"), "invalid_arguments");
     assert!(
-        v["error"]["message"]
+        v.key("error")
+            .key("message")
             .as_str()
             .unwrap()
             .contains("FACET_HEDRON_DB is empty")
@@ -301,11 +317,11 @@ fn apply_frozen_e5_empty_hedron_db() {
 
 #[test]
 fn apply_frozen_e7_bad_spec_without_db_skips_shape() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let mut body = bundle(sandbox.root());
-    body["intent"][0]["spec"]["date"] = json!(1);
-    let out = run_frozen(&sandbox, &["--json"], &body);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let mut body = bundle(sandbox.root()).unwrap();
+    *body.pointer_mut("/intent/0/spec/date").unwrap() = json!(1);
+    let out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(
         out.status.code(),
         Some(0),
@@ -313,17 +329,17 @@ fn apply_frozen_e7_bad_spec_without_db_skips_shape() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["action"]["intent"]["skipped"], true);
+    assert_eq!(*v.key("action").key("intent").key("skipped"), true);
 }
 
 #[test]
 fn apply_frozen_e4_bad_date_with_db() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
     let db = sandbox.root().join("hedron.sqlite");
-    let mut body = bundle(sandbox.root());
-    body["intent"][0]["spec"]["date"] = json!(1);
-    init_store(&sandbox);
+    let mut body = bundle(sandbox.root()).unwrap();
+    *body.pointer_mut("/intent/0/spec/date").unwrap() = json!(1);
+    init_store(&sandbox).unwrap();
     let path = sandbox.root().join("bundle.json");
     fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
     let out = sandbox
@@ -340,9 +356,10 @@ fn apply_frozen_e4_bad_date_with_db() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["error"]["category"], "invalid_arguments");
+    assert_eq!(*v.key("error").key("category"), "invalid_arguments");
     assert!(
-        v["error"]["message"]
+        v.key("error")
+            .key("message")
             .as_str()
             .unwrap()
             .contains("intent spec shape:")
@@ -351,12 +368,12 @@ fn apply_frozen_e4_bad_date_with_db() {
 
 #[test]
 fn apply_frozen_e6_unknown_kind_with_db() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
     let db = sandbox.root().join("hedron.sqlite");
-    let mut body = bundle(sandbox.root());
-    body["intent"][0]["spec"]["kind"] = json!("nope");
-    init_store(&sandbox);
+    let mut body = bundle(sandbox.root()).unwrap();
+    *body.pointer_mut("/intent/0/spec/kind").unwrap() = json!("nope");
+    init_store(&sandbox).unwrap();
     let path = sandbox.root().join("bundle.json");
     fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
     let out = sandbox
@@ -369,7 +386,8 @@ fn apply_frozen_e6_unknown_kind_with_db() {
     assert_eq!(out.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
-        v["error"]["message"]
+        v.key("error")
+            .key("message")
             .as_str()
             .unwrap()
             .contains("unknown desired state kind")
@@ -378,26 +396,36 @@ fn apply_frozen_e6_unknown_kind_with_db() {
 
 #[test]
 fn apply_frozen_schema_errors() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let mut body = bundle(sandbox.root());
-    body["nope"] = json!(1);
-    let out = run_frozen(&sandbox, &["--json"], &body);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let mut body = bundle(sandbox.root()).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .insert("nope".to_owned(), json!(1));
+    let out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(out.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["error"]["category"], "invalid_arguments");
+    assert_eq!(*v.key("error").key("category"), "invalid_arguments");
     assert!(
-        v["error"]["message"]
+        v.key("error")
+            .key("message")
             .as_str()
             .unwrap()
             .starts_with("frozen bundle:")
     );
 
-    let mut body = bundle(sandbox.root());
-    body["moduleHash"] = json!("deadbeef");
-    let out = run_frozen(&sandbox, &["--json"], &body);
+    let mut body = bundle(sandbox.root()).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .insert("moduleHash".to_owned(), json!("deadbeef"));
+    let out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(out.status.code(), Some(2));
+}
 
+#[test]
+fn apply_frozen_cli_errors() {
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
     let out = sandbox
         .facet()
         .env("HOME", sandbox.root())
@@ -406,7 +434,7 @@ fn apply_frozen_schema_errors() {
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["error"]["category"], "invalid_workspace");
+    assert_eq!(*v.key("error").key("category"), "invalid_workspace");
 
     let out = sandbox
         .facet()
@@ -429,54 +457,54 @@ fn apply_frozen_schema_errors() {
 
 #[test]
 fn apply_frozen_never_ncl_invalid() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let mut body = bundle(sandbox.root());
-    body["varNames"] = json!(["a=b"]);
-    let out = run_frozen(&sandbox, &["--json"], &body);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let mut body = bundle(sandbox.root()).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .insert("varNames".to_owned(), json!(["a=b"]));
+    let out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(out.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_ne!(v["error"]["category"], "ncl_invalid");
-    assert_ne!(v["error"]["exitCode"], 5);
+    assert_ne!(*v.key("error").key("category"), "ncl_invalid");
+    assert_ne!(*v.key("error").key("exitCode"), 5);
 }
 
-fn history_apply_rows(sandbox: &Sandbox) -> Vec<Value> {
+fn history_apply_rows(sandbox: &Sandbox) -> Result<Vec<Value>, Box<dyn std::error::Error>> {
     let hist = sandbox
         .facet()
         .env("HOME", sandbox.root())
         .args(["history", "--json"])
-        .output()
-        .unwrap();
-    assert_eq!(
-        hist.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&hist.stderr)
-    );
-    let v: Value = serde_json::from_slice(&hist.stdout).unwrap();
-    v["runs"]
+        .output()?;
+    if hist.status.code() != Some(0) {
+        return Err(format!(
+            "history apply rows failed: {}",
+            String::from_utf8_lossy(&hist.stderr)
+        )
+        .into());
+    }
+    let v: Value = serde_json::from_slice(&hist.stdout)?;
+    Ok(v.key("runs")
         .as_array()
-        .unwrap()
+        .ok_or("runs array missing")?
         .iter()
-        .filter(|row| row["requestPath"] == "ncl:apply")
+        .filter(|row| row.key("requestPath") == "ncl:apply")
         .cloned()
-        .collect()
+        .collect())
 }
 
-fn blob_bytes(sandbox: &Sandbox, hash: &str) -> Vec<u8> {
-    fs::read(sandbox.root().join(".facet/blobs").join(hash)).unwrap_or_else(|error| {
-        panic!("blob {hash}: {error}");
-    })
+fn blob_bytes(sandbox: &Sandbox, hash: &str) -> std::io::Result<Vec<u8>> {
+    fs::read(sandbox.root().join(".facet/blobs").join(hash))
 }
 
 #[test]
 fn apply_frozen_intent_put() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
     let db = sandbox.root().join("hedron.db");
-    hedron_core::Store::open(&db).expect("create empty hedrondb schema");
-    let body = bundle(sandbox.root());
-    init_store(&sandbox);
+    hedron_core::Store::open(&db).unwrap();
+    let body = bundle(sandbox.root()).unwrap();
+    init_store(&sandbox).unwrap();
     let path = sandbox.root().join("bundle.json");
     fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
     let out = sandbox
@@ -493,18 +521,54 @@ fn apply_frozen_intent_put() {
         String::from_utf8_lossy(&out.stderr)
     );
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["action"]["intent"]["skipped"], false);
-    assert_eq!(v["action"]["intent"]["put"], 1);
-    assert_eq!(v["action"]["intent"]["names"], json!(["test-docs-eod"]));
+    assert_eq!(*v.key("action").key("intent").key("skipped"), false);
+    assert_eq!(*v.key("action").key("intent").key("put"), 1);
+    assert_eq!(
+        *v.key("action").key("intent").key("names"),
+        json!(["test-docs-eod"])
+    );
+}
+
+fn assert_row_matches_golden(row: &Value, golden: &Value) {
+    for key in [
+        "method",
+        "requestPath",
+        "requestHash",
+        "url",
+        "actor",
+        "tags",
+        "varNames",
+    ] {
+        assert_eq!(row.key(key), golden.key(key), "{key}");
+    }
+    assert_eq!(
+        row.key("request").key("body").key("hash").as_str(),
+        golden.key("requestBodyHash").as_str(),
+        "request body hash"
+    );
+    assert_eq!(
+        row.key("request").key("body").key("sizeBytes").as_u64(),
+        golden.key("requestBodySizeBytes").as_u64(),
+        "request body size"
+    );
+    assert_eq!(
+        row.key("response").key("body").key("hash").as_str(),
+        golden.key("responseBodyHash").as_str(),
+        "response body hash"
+    );
+    assert_eq!(
+        row.key("response").key("body").key("sizeBytes").as_u64(),
+        golden.key("responseBodySizeBytes").as_u64(),
+        "response body size"
+    );
 }
 
 #[test]
 fn apply_frozen_lattice_blob_parity_with_ncl_apply() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    init_store(&sandbox);
-
-    let frozen = bundle(sandbox.root());
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    init_store(&sandbox).unwrap();
+    let frozen = bundle(sandbox.root()).unwrap();
     let path = sandbox.root().join("bundle.json");
     fs::write(&path, serde_json::to_vec(&frozen).unwrap()).unwrap();
     let frozen_out = sandbox
@@ -519,65 +583,45 @@ fn apply_frozen_lattice_blob_parity_with_ncl_apply() {
         "{}",
         String::from_utf8_lossy(&frozen_out.stderr)
     );
-
-    let rows = history_apply_rows(&sandbox);
+    let rows = history_apply_rows(&sandbox).unwrap();
     assert_eq!(rows.len(), 1, "one ncl:apply row");
-    let row = &rows[0];
+    let row = rows.idx(0);
     let golden: Value =
         serde_json::from_str(include_str!("fixtures/frozen_apply_lattice_apply_row.json")).unwrap();
-
-    for key in [
-        "method",
-        "requestPath",
-        "requestHash",
-        "url",
-        "actor",
-        "tags",
-        "varNames",
-    ] {
-        assert_eq!(row[key], golden[key], "{key}");
-    }
-    assert_eq!(
-        row["request"]["body"]["hash"].as_str().unwrap(),
-        golden["requestBodyHash"].as_str().unwrap()
-    );
-    assert_eq!(
-        row["request"]["body"]["sizeBytes"].as_u64().unwrap(),
-        golden["requestBodySizeBytes"].as_u64().unwrap()
-    );
-    assert_eq!(
-        row["response"]["body"]["hash"].as_str().unwrap(),
-        golden["responseBodyHash"].as_str().unwrap()
-    );
-    assert_eq!(
-        row["response"]["body"]["sizeBytes"].as_u64().unwrap(),
-        golden["responseBodySizeBytes"].as_u64().unwrap()
-    );
-    let req_hash = row["request"]["body"]["hash"].as_str().unwrap();
-    let res_hash = row["response"]["body"]["hash"].as_str().unwrap();
-    assert!(!blob_bytes(&sandbox, req_hash).is_empty());
-    assert!(!blob_bytes(&sandbox, res_hash).is_empty());
+    assert_row_matches_golden(row, &golden);
+    let req_hash = row.key("request").key("body").key("hash").as_str().unwrap();
+    let res_hash = row
+        .key("response")
+        .key("body")
+        .key("hash")
+        .as_str()
+        .unwrap();
+    assert!(!blob_bytes(&sandbox, req_hash).unwrap().is_empty());
+    assert!(!blob_bytes(&sandbox, res_hash).unwrap().is_empty());
 }
 
 #[test]
 fn apply_frozen_more_schema_and_cli_errors() {
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let mut body = bundle(sandbox.root());
-    body["schemaVersion"] = json!("1");
-    let out = run_frozen(&sandbox, &["--json"], &body);
+    let sandbox = Sandbox::new().unwrap();
+    write_world(sandbox.root()).unwrap();
+    let mut body = bundle(sandbox.root()).unwrap();
+    body.as_object_mut()
+        .unwrap()
+        .insert("schemaVersion".to_owned(), json!("1"));
+    let out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(out.status.code(), Some(2));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
-        v["error"]["message"]
+        v.key("error")
+            .key("message")
             .as_str()
             .unwrap()
             .starts_with("frozen bundle:")
     );
 
-    let mut body = bundle(sandbox.root());
-    body["sourceSnapshot"]["entry"] = json!("lib.ncl");
-    let out = run_frozen(&sandbox, &["--json"], &body);
+    let mut body = bundle(sandbox.root()).unwrap();
+    *body.pointer_mut("/sourceSnapshot/entry").unwrap() = json!("lib.ncl");
+    let out = run_frozen(&sandbox, &["--json"], &body).unwrap();
     assert_eq!(out.status.code(), Some(2));
 
     let out = sandbox
@@ -602,32 +646,7 @@ fn apply_frozen_more_schema_and_cli_errors() {
 mod cluster_pki;
 
 #[cfg(unix)]
-#[test]
-fn apply_frozen_cluster_post_against_mock_https() {
-    use std::process::{Command, Stdio};
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    use base64::{Engine as _, prelude::BASE64_STANDARD};
-
-    let sandbox = Sandbox::new();
-    write_world(sandbox.root());
-    let tls = sandbox.root().join("tls");
-    fs::create_dir_all(&tls).unwrap();
-    let pki = cluster_pki::Pki::new(&["127.0.0.1"]);
-    assert!(!pki.client_pem().is_empty());
-    let ca_pem = tls.join("ca.pem");
-    let server_key = tls.join("server.key");
-    let server_pem = tls.join("server.pem");
-    fs::write(&ca_pem, &pki.ca).unwrap();
-    fs::write(&server_pem, &pki.server_cert).unwrap();
-    fs::write(&server_key, &pki.server_key).unwrap();
-    let ready = tls.join("ready");
-    let log = tls.join("server.log");
-    let server_py = sandbox.root().join("k8s_mock.py");
-    fs::write(
-        &server_py,
-        r#"import http.server, ssl, sys, pathlib
+const K8S_MOCK_PY: &str = r#"import http.server, ssl, sys, pathlib
 port = int(sys.argv[1])
 server_cert, server_key, ca, ready = sys.argv[2:6]
 class H(http.server.BaseHTTPRequestHandler):
@@ -651,36 +670,93 @@ ctx.verify_mode = ssl.CERT_OPTIONAL
 httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
 pathlib.Path(ready).write_text("ok")
 httpd.handle_request()
-"#,
-    )
-    .unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let log_file = fs::File::create(&log).unwrap();
-    let mut child = Command::new("python3")
-        .args([
-            server_py.to_str().unwrap(),
-            &port.to_string(),
-            server_pem.to_str().unwrap(),
-            server_key.to_str().unwrap(),
-            ca_pem.to_str().unwrap(),
-            ready.to_str().unwrap(),
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log_file.try_clone().unwrap()))
-        .stderr(Stdio::from(log_file))
-        .spawn()
-        .unwrap();
+"#;
+
+#[cfg(unix)]
+struct MockHttps {
+    child: std::process::Child,
+    log: std::path::PathBuf,
+    port: u16,
+}
+
+#[cfg(unix)]
+impl Drop for MockHttps {
+    fn drop(&mut self) {
+        drop(self.child.kill());
+        drop(self.child.wait());
+    }
+}
+
+#[cfg(unix)]
+macro_rules! ensure {
+    ($condition:expr, $message:expr) => {
+        if !$condition {
+            return Err(String::from($message).into());
+        }
+    };
+}
+
+#[cfg(unix)]
+fn wait_ready(ready: &Path, log: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready.exists() {
-        assert!(
-            Instant::now() < deadline,
-            "https mock never became ready: {}",
-            fs::read_to_string(&log).unwrap_or_default()
-        );
-        thread::sleep(Duration::from_millis(20));
+        if Instant::now() >= deadline {
+            let text = fs::read_to_string(log).unwrap_or_default();
+            return Err(format!("https mock never became ready: {text}").into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn start_mock_https(
+    sandbox: &Sandbox,
+    pki: &cluster_pki::Pki,
+) -> Result<MockHttps, Box<dyn std::error::Error>> {
+    use std::process::{Command, Stdio};
+    let tls = sandbox.root().join("tls");
+    fs::create_dir_all(&tls)?;
+    let ca_pem = tls.join("ca.pem");
+    let server_key = tls.join("server.key");
+    let server_pem = tls.join("server.pem");
+    fs::write(&ca_pem, &pki.ca)?;
+    fs::write(&server_pem, &pki.server_cert)?;
+    fs::write(&server_key, &pki.server_key)?;
+    let ready = tls.join("ready");
+    let log = tls.join("server.log");
+    let server_py = sandbox.root().join("k8s_mock.py");
+    fs::write(&server_py, K8S_MOCK_PY)?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    let log_file = fs::File::create(&log)?;
+    let child = Command::new("python3")
+        .args([
+            server_py.to_string_lossy().as_ref(),
+            &port.to_string(),
+            server_pem.to_string_lossy().as_ref(),
+            server_key.to_string_lossy().as_ref(),
+            ca_pem.to_string_lossy().as_ref(),
+            ready.to_string_lossy().as_ref(),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file.try_clone()?))
+        .stderr(Stdio::from(log_file))
+        .spawn()?;
+    let mock = MockHttps { child, log, port };
+    wait_ready(&ready, &mock.log)?;
+    Ok(mock)
+}
+
+#[cfg(unix)]
+fn write_kubeconfig(
+    sandbox: &Sandbox,
+    pki: &cluster_pki::Pki,
+    port: u16,
+) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    use base64::{Engine as _, prelude::BASE64_STANDARD};
     let b64 = |pem: &str| BASE64_STANDARD.encode(pem.as_bytes());
     let kube = sandbox.root().join("kubeconfig");
     fs::write(
@@ -694,38 +770,63 @@ users:\n- name: u\n  user:\n    client-certificate-data: {}\n    client-key-data
             b64(&pki.client_cert),
             b64(&pki.client_key)
         ),
-    )
-    .unwrap();
-    let mut body = bundle(sandbox.root());
-    body["cluster"] = json!([{
+    )?;
+    Ok(kube)
+}
+
+#[cfg(unix)]
+fn run_cluster_apply(
+    sandbox: &Sandbox,
+    kube: &Path,
+) -> Result<std::process::Output, Box<dyn std::error::Error>> {
+    let mut body = bundle(sandbox.root())?;
+    *body.pointer_mut("/cluster").ok_or("cluster path")? = json!([{
         "apiVersion": "v1",
         "kind": "Pod",
         "metadata": {"name": "web", "namespace": "default"}
     }]);
-    init_store(&sandbox);
+    init_store(sandbox)?;
     let path = sandbox.root().join("bundle.json");
-    fs::write(&path, serde_json::to_vec(&body).unwrap()).unwrap();
-    let out = sandbox
+    fs::write(&path, serde_json::to_vec(&body)?)?;
+    let path = path.to_string_lossy().into_owned();
+    let output = sandbox
         .facet()
         .env("HOME", sandbox.root())
-        .env("FACET_KUBECONFIG", &kube)
-        .args(["apply", "--frozen", path.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "stdout={} stderr={} server={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr),
-        fs::read_to_string(&log).unwrap_or_default()
+        .env("FACET_KUBECONFIG", kube)
+        .args(["apply", "--frozen", path.as_str(), "--json"])
+        .output()?;
+    Ok(output)
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_frozen_cluster_post_against_mock_https() -> Result<(), Box<dyn std::error::Error>> {
+    let sandbox = Sandbox::new()?;
+    write_world(sandbox.root())?;
+    let pki = cluster_pki::Pki::new(&["127.0.0.1"])?;
+    ensure!(
+        !pki.client_pem().is_empty(),
+        "client pem should not be empty"
     );
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["action"]["cluster"]["skipped"], false);
-    assert_eq!(v["action"]["cluster"]["posted"], 1);
-    assert_eq!(v["action"]["cluster"]["results"][0]["kind"], "Pod");
-    assert_eq!(v["action"]["cluster"]["results"][0]["name"], "web");
-    assert_eq!(v["action"]["cluster"]["results"][0]["status"], 201);
+    let mock = start_mock_https(&sandbox, &pki)?;
+    let kube = write_kubeconfig(&sandbox, &pki, mock.port)?;
+    let out = run_cluster_apply(&sandbox, &kube)?;
+    let log_text = fs::read_to_string(&mock.log).unwrap_or_default();
+    ensure!(
+        out.status.code() == Some(0),
+        format!(
+            "stdout={} stderr={} server={log_text}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    );
+    let v: Value = serde_json::from_slice(&out.stdout)?;
+    let cluster = v.key("action").key("cluster");
+    ensure!(*cluster.key("skipped") == false, "cluster skipped");
+    ensure!(*cluster.key("posted") == 1, "cluster posted count");
+    let result = cluster.key("results").idx(0);
+    ensure!(*result.key("kind") == "Pod", "result kind");
+    ensure!(*result.key("name") == "web", "result name");
+    ensure!(*result.key("status") == 201, "result status");
+    Ok(())
 }
