@@ -2,7 +2,7 @@
 
 Facet is the terminal-native fork of Probe: the same core, CLI contract, and
 OpenCollection YAML, with **`facet-lattice`** underneath to remember every run.
-Upstream is `crizant/probe`; this fork lives at `VirtualMachinist/facet` and
+Upstream is `crizant/probe`; this fork lives at `Hedronite/facet` and
 stays cherry-pickable in both directions.
 
 This document is the canonical reference for everything Facet adds. Everything
@@ -57,7 +57,7 @@ Install paths for strangers: [install.md](install.md) (`facet-lattice` on crates
 
 ```bash
 cargo build --release -p probe-cli -p facet-cli
-facet --version   # facet 0.8.0 (probe 0.5.9)
+facet --version   # facet 0.10.0 (probe 0.5.9)
 probe --version   # probe 0.5.9
 ```
 
@@ -189,13 +189,13 @@ more" was blank; this is what Facet put there.
 
 | # | Item | On `main` | PR |
 | --- | --- | --- | --- |
-| 1 | **Session lifecycle** | `facet session start/end/list/show`; mint-if-missing; `history --session` | [#8](https://github.com/VirtualMachinist/facet/pull/8) |
-| 2 | **Recall** | `history --id`; filters `--session/--environment/--tag/--hash`; TUI `:history` grid hydrates + yank | #8 + [#9](https://github.com/VirtualMachinist/facet/pull/9) |
-| 3 | **Replay** | `facet replay` = **current YAML** + recorded env; `--frozen` refuses (exit 1) | [#10](https://github.com/VirtualMachinist/facet/pull/10) |
+| 1 | **Session lifecycle** | `facet session start/end/list/show`; mint-if-missing; `history --session` | [#8](https://github.com/Hedronite/facet/pull/8) |
+| 2 | **Recall** | `history --id`; filters `--session/--environment/--tag/--hash`; TUI `:history` grid hydrates + yank | #8 + [#9](https://github.com/Hedronite/facet/pull/9) |
+| 3 | **Replay** | `facet replay` = **current YAML** + recorded env; `--frozen` refuses (exit 1) | [#10](https://github.com/Hedronite/facet/pull/10) |
 | 4 | **Hash-first diff** | `facet diff`; exit 0/1/4/9; `durationMs`/`actor`/`tags` do not flip `equal` | #10 |
-| 5 | **Secret hydration** | Lattice env overlay as `--var` before resolve; `--var` wins; `facet env` | [#11](https://github.com/VirtualMachinist/facet/pull/11) |
-| 5′ | **`facet doctor`** | Preflight + `--sql` ATTACH refused | [#12](https://github.com/VirtualMachinist/facet/pull/12) |
-| 6 | **`--expect` + `--dry-run`** | Miss → exit **1** `expect_failed`; transport stays 6; `--dry-run` no network | [#13](https://github.com/VirtualMachinist/facet/pull/13) |
+| 5 | **Secret hydration** | Lattice env overlay as `--var` before resolve; `--var` wins; `facet env` | [#11](https://github.com/Hedronite/facet/pull/11) |
+| 5′ | **`facet doctor`** | Preflight + `--sql` ATTACH refused | [#12](https://github.com/Hedronite/facet/pull/12) |
+| 6 | **`--expect` + `--dry-run`** | Miss → exit **1** `expect_failed`; transport stays 6; `--dry-run` no network | [#13](https://github.com/Hedronite/facet/pull/13) |
 
 **Calls that landed:** replay truth is current YAML; overlay secrets now (no
 upstream provider hook); `--expect` is exit **1** (6 stays network); 0003 is
@@ -806,9 +806,11 @@ the machine store decrypts, and the `--value-stdin` buffer in buffers that
 are zeroed when they are dropped. Residual: to render a request, Facet
 hands `probe-core` plain copies of the merged variables, and the resolved
 request holds rendered values (URL, headers, body) in `probe-core` types
-that are not zeroed. The redactor that scrubs output keeps its own plain
-copies of the known values. Neither are the copies the HTTP client, TLS
-and the operating system make while sending zeroed. Zeroing is best effort: it shortens
+that remain unzeroed until they are dropped. The output `Redactor` holds
+its known secret copies and internal lookup tables in `Zeroizing` buffers
+that are wiped on drop (the redactor lives for the run). Copies the HTTP
+client, TLS stack, and the operating system make while sending are not
+zeroed. Zeroing is best effort: it shortens
 how long a value stays in freed memory, and it does not protect against a
 process that can read Facet's memory while it runs. `probe-core` is not
 changed to hold zeroed values.
