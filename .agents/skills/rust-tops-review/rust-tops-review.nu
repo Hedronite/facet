@@ -269,6 +269,7 @@ def "main style" [--base: string = "origin/main", --path: string = ".", --commit
     $command = $"($command) && ($extra.command)"
   }
   let findings = ($doc.data.findings | where {|f| in-ranges $f $ranges })
+  let complexity = ($doc.data.complexity? | default [] | where {|f| in-ranges ($f | upsert end $f.line) $ranges })
   let judgment = (
     $rules | where kind == "judgment" | where {|r| "review" in $r.skills } | sort-by id
     | each {|r| {id: $r.id, rule: $r.rule} }
@@ -281,6 +282,7 @@ def "main style" [--base: string = "origin/main", --path: string = ".", --commit
       includes_worktree: (not $committed_only)
       findings: $findings
       judgment: $judgment
+      complexity: $complexity
     }
   } | to json
 }

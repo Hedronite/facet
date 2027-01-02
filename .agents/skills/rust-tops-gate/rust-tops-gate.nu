@@ -28,6 +28,8 @@ def remedy-problem [text: string] {
     "add a test for the specified missing branch, not a tautology. Empty LCOV: the recorder never ran; fix the kit, do not skip."
   } else if ($text | str starts-with "crap:") {
     "reduce real branching or cover the risky arm. Do not extract foo_part_2. Empty CRAP JSON: the recorder never ran; fix the kit, do not skip."
+  } else if ($text | str starts-with "complexity:") {
+    "run `cargo tops complexity --path . --json`, fix the structural loop/recursion or under-claimed // tops:complexity annotation, or add a dated layer: complexity exemption."
   } else if ($text | str starts-with "mutation:") {
     "assert the behavior the mutant broke. Never --baseline skip."
   } else if ($text | str starts-with "laws:") {
@@ -209,7 +211,18 @@ def report-layers [report: record] {
       seconds: ([($layer.seconds? | default 0) 0] | math max)
       command: ($layer.argv? | default [] | each {|c| $c | str join " "} | str join " && ")
       ok: $passed
-      remedy: (if $passed or $verdict in ["not-run" "not-evaluated"] { "" } else { remedy-problem $hint })
+      remedy: (if $passed or $verdict in ["not-run" "not-evaluated"] {
+        ""
+      } else {
+        let base_remedy = (remedy-problem $hint)
+        let comp = ($layer.judged?.complexity? | default null)
+        if $id == "complexity" and $comp != null {
+          let hints = ($comp.findings? | default [] | each {|f| $"($f.file? | default ""):($f.line? | default 0) [($f.kind? | default "")] ($f.hint? | default "")" } | str join "; ")
+          if ($hints | is-empty) { $base_remedy } else { $"($base_remedy) ($hints)" }
+        } else {
+          $base_remedy
+        }
+      })
     }
   }
 }

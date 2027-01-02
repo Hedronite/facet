@@ -66,6 +66,8 @@ One JSON object: `ok`, `command` (the exact argv) and either `data` or `error`.
 - `TRAIT-4`: Public types derive the common traits that fit them: Clone, Eq, Hash, Default and so on.
 - `UNSAFE-5`: A safe function must not allow undefined behavior through any sequence of safe calls.
 
+When `cargo-tops` is on `PATH` and `rust-tops.yaml` exists, `data.complexity` reports structured asymptotic complexity findings and rewrite hints (including `complexity-underclaim`) without altering `ok` for advisory findings; when `cargo-tops` or `rust-tops.yaml` is absent, `data.complexity` is `[]`.
+
 Do not edit `rules.toml`. If a rule is wrong, tell the maintainer.
 
 If `nu` is not on PATH, there is no JSON. Treat `nu: command not found` as `{"ok":false,"command":"nu rust-tops-style.nu","error":"nu: command not found"}`.

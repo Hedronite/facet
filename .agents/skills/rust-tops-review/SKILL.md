@@ -22,6 +22,8 @@ MIT. The style rules are distilled from BeautifulRust v1.5.0 (40db61c6), rewritt
 
 1. Run `style`. It runs the style skill (`../rust-tops-style`) and keeps the findings on lines changed in the range. Fix each one, commit, and run it again.
 2. `data.judgment` lists the rules no tool decides, as `{id, rule}`. Answer every one against the diff.
+`style` also passes through `data.complexity` filtered to changed lines in the review diff, matching `rust-tops-style.nu check --base <ref>`.
+
 3. Write the answers as TOML, then run `answers <file>`:
 
 ```toml
