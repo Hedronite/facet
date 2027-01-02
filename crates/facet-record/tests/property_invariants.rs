@@ -144,3 +144,183 @@ proptest! {
         prop_assert!(first.bytes().all(|b| b.is_ascii_hexdigit()), "hex digits only");
     }
 }
+
+const REFERENCE_REDACTED: &str = "<redacted>";
+
+fn reference_percent_encode(value: &str, space: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte));
+            }
+            b' ' => out.push_str(space),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+fn reference_lower_hex(encoded: &str) -> String {
+    let mut out = String::with_capacity(encoded.len());
+    let mut hex_left = 0;
+    for character in encoded.chars() {
+        if hex_left > 0 {
+            out.push(character.to_ascii_lowercase());
+            hex_left -= 1;
+        } else {
+            if character == '%' {
+                hex_left = 2;
+            }
+            out.push(character);
+        }
+    }
+    out
+}
+
+fn reference_url_forms(value: &str) -> Vec<String> {
+    let Ok(mut parsed) = url::Url::parse("http://h/") else {
+        return Vec::new();
+    };
+    parsed.set_query(Some(value));
+    let query = parsed.query().unwrap_or_default().to_owned();
+    parsed.set_query(None);
+    parsed.set_path(&format!("/{value}"));
+    let path = parsed.path().get(1..).unwrap_or_default().to_owned();
+    vec![query, path]
+}
+
+fn reference_encoded_forms(value: &str) -> Vec<String> {
+    let mut forms = vec![value.to_owned()];
+    for space in ["%20", "+"] {
+        let upper = reference_percent_encode(value, space);
+        let lower = reference_lower_hex(&upper);
+        if !forms.contains(&upper) {
+            forms.push(upper);
+        }
+        if !forms.contains(&lower) {
+            forms.push(lower);
+        }
+    }
+    let serialized: String = url::form_urlencoded::byte_serialize(value.as_bytes()).collect();
+    if !forms.contains(&serialized) {
+        forms.push(serialized);
+    }
+    for form in reference_url_forms(value) {
+        if !forms.contains(&form) {
+            forms.push(form);
+        }
+    }
+    forms
+}
+
+fn reference_patterns(values: &[String]) -> Vec<String> {
+    let mut values_seen: Vec<String> = Vec::new();
+    let mut patterns: Vec<String> = Vec::new();
+    for value in values {
+        if value.len() < MIN_REDACT_LEN || values_seen.contains(value) {
+            continue;
+        }
+        for pattern in reference_encoded_forms(value) {
+            if !patterns.contains(&pattern) {
+                patterns.push(pattern);
+            }
+        }
+        patterns.sort_by_key(|pattern| std::cmp::Reverse(pattern.len()));
+        values_seen.push(value.clone());
+    }
+    patterns
+}
+
+fn reference_replace_bytes(haystack: &[u8], needle: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cursor = 0;
+    let mut found = false;
+    while let Some(relative) = haystack.get(cursor..).and_then(|tail| {
+        tail.windows(needle.len())
+            .position(|window| window == needle)
+    }) {
+        let index = cursor + relative;
+        out.extend_from_slice(haystack.get(cursor..index).unwrap_or_default());
+        out.extend_from_slice(REFERENCE_REDACTED.as_bytes());
+        cursor = index + needle.len();
+        found = true;
+    }
+    found.then(|| {
+        out.extend_from_slice(haystack.get(cursor..).unwrap_or_default());
+        out
+    })
+}
+
+fn reference_text<'a>(input: &'a str, patterns: &[String]) -> std::borrow::Cow<'a, str> {
+    let mut out = std::borrow::Cow::Borrowed(input);
+    for pattern in patterns {
+        if out.contains(pattern.as_str()) {
+            out = std::borrow::Cow::Owned(out.replace(pattern.as_str(), REFERENCE_REDACTED));
+        }
+    }
+    out
+}
+
+fn reference_bytes<'a>(input: &'a [u8], patterns: &[String]) -> std::borrow::Cow<'a, [u8]> {
+    let mut out = std::borrow::Cow::Borrowed(input);
+    for pattern in patterns {
+        if let Some(replaced) = reference_replace_bytes(&out, pattern.as_bytes()) {
+            out = std::borrow::Cow::Owned(replaced);
+        }
+    }
+    out
+}
+
+fn check_redactor_reference(secrets: &[String], text: &str, bytes: &[u8]) -> Result<(), String> {
+    let patterns = reference_patterns(secrets);
+    let redactor = facet_record::Redactor::new(secrets.iter().cloned());
+    let expected_text = reference_text(text, &patterns);
+    let actual_text = redactor.text(text);
+    if actual_text.as_ref() != expected_text.as_ref() {
+        return Err(format!(
+            "text mismatch for {secrets:?} on {text:?}: {:?} != {:?}",
+            actual_text.as_ref(),
+            expected_text.as_ref()
+        ));
+    }
+    if matches!(actual_text, std::borrow::Cow::Borrowed(_))
+        != matches!(expected_text, std::borrow::Cow::Borrowed(_))
+    {
+        return Err(format!("text Cow variant mismatch for {text:?}"));
+    }
+    let expected_bytes = reference_bytes(bytes, &patterns);
+    let actual_bytes = redactor.bytes(bytes);
+    if actual_bytes.as_ref() != expected_bytes.as_ref() {
+        return Err(format!("bytes mismatch on {bytes:?}"));
+    }
+    if matches!(actual_bytes, std::borrow::Cow::Borrowed(_))
+        != matches!(expected_bytes, std::borrow::Cow::Borrowed(_))
+    {
+        return Err(format!("bytes Cow variant mismatch on {bytes:?}"));
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(proptest_config())]
+
+    #[test]
+    fn property_redactor_matches_reference_longest_first(
+        secrets in prop::collection::vec("[A-Za-z0-9<>/ %+_-]{4,12}", 1..5),
+        payload in "[A-Za-z0-9<>/ %+_-]{0,120}",
+    ) {
+        check_redactor_reference(&secrets, &payload, payload.as_bytes())
+            .map_err(TestCaseError::fail)?;
+    }
+
+    #[test]
+    fn property_redactor_binary_overlapping_matches_reference(
+        left in "[ab]{4,8}",
+        right in "[ab]{4,8}",
+        bytes in prop::collection::vec(any::<u8>(), 0..160),
+    ) {
+        let secrets = vec![left.clone(), right.clone(), format!("{left}{right}")];
+        check_redactor_reference(&secrets, "", &bytes).map_err(TestCaseError::fail)?;
+    }
+}

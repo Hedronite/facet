@@ -13,7 +13,7 @@ agent:
 crate:
   class: "library-core"
   edition: "2024"
-  hot_paths: []
+  hot_paths: ["crate::workspace::Workspace::from_collection", "Workspace::request_ancestor_folders"]
   msrv: "1.95"
   name: "probe-core"
   unsafe_policy: "forbid"

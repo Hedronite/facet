@@ -2,7 +2,6 @@ use crate::{
     Collection, CollectionItem, CollectionMetadata, Environment, HttpRequest, ItemMetadata,
     arena::{Arena, ArenaKey},
 };
-use std::collections::BTreeMap;
 use std::{error::Error, fmt};
 
 /// Session-only generational key for an HTTP request in a loaded workspace.
@@ -71,6 +70,14 @@ pub struct WorkspaceFolder {
     pub children: Vec<WorkspaceItemRef>,
 }
 
+/// One request's slice inside the shared flat ancestor array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequestAncestorRange {
+    generation: u64,
+    start: usize,
+    len: usize,
+}
+
 /// An active, fully in-memory workspace.
 ///
 /// Requests and folders are stored once in generational arenas. Selecting an item by
@@ -81,7 +88,8 @@ pub struct Workspace {
     root_items: Vec<WorkspaceItemRef>,
     requests: Arena<HttpRequest>,
     folders: Arena<WorkspaceFolder>,
-    request_ancestors: BTreeMap<RequestKey, Vec<FolderKey>>,
+    request_ancestor_ranges: Vec<Option<RequestAncestorRange>>,
+    request_ancestors_flat: Vec<FolderKey>,
     environments: Vec<Environment>,
 }
 
@@ -128,13 +136,16 @@ impl Workspace {
     pub fn from_collection(collection: Collection) -> Self {
         let mut requests = Arena::default();
         let mut folders = Arena::default();
-        let mut request_ancestors = BTreeMap::new();
+        let mut request_ancestor_ranges = Vec::new();
+        let mut request_ancestors_flat = Vec::new();
+        let mut path = Vec::new();
         let root_items = index_items(
             collection.items,
             &mut requests,
             &mut folders,
-            &mut request_ancestors,
-            &[],
+            &mut request_ancestor_ranges,
+            &mut request_ancestors_flat,
+            &mut path,
         );
 
         Self {
@@ -142,7 +153,8 @@ impl Workspace {
             root_items,
             requests,
             folders,
-            request_ancestors,
+            request_ancestor_ranges,
+            request_ancestors_flat,
             environments: collection.environments,
         }
     }
@@ -179,7 +191,12 @@ impl Workspace {
     /// Adds a request at the workspace root and returns its new runtime key.
     pub fn add_root_request(&mut self, request: HttpRequest) -> RequestKey {
         let key = RequestKey::from(self.requests.insert(request));
-        self.request_ancestors.insert(key, Vec::new());
+        store_request_ancestors(
+            &mut self.request_ancestor_ranges,
+            &mut self.request_ancestors_flat,
+            key,
+            &[],
+        );
         self.root_items.push(WorkspaceItemRef::Request(key));
         key
     }
@@ -335,7 +352,7 @@ impl Workspace {
     /// the removed key can never resolve to the replacement.
     pub fn remove_request(&mut self, key: RequestKey) -> Option<HttpRequest> {
         let request = self.requests.remove(key.into())?;
-        self.request_ancestors.remove(&key);
+        clear_request_ancestors(&mut self.request_ancestor_ranges, key);
         self.root_items
             .retain(|item| *item != WorkspaceItemRef::Request(key));
         for folder in self.folders.values_mut() {
@@ -364,7 +381,12 @@ impl Workspace {
     /// presentation do not need to scan the collection tree.
     #[must_use]
     pub fn request_ancestor_folders(&self, key: RequestKey) -> Option<&[FolderKey]> {
-        self.request_ancestors.get(&key).map(Vec::as_slice)
+        let entry = self.request_ancestor_ranges.get(key.slot())?.as_ref()?;
+        if entry.generation != key.generation() {
+            return None;
+        }
+        let end = entry.start.checked_add(entry.len)?;
+        self.request_ancestors_flat.get(entry.start..end)
     }
 
     /// Returns collection environments in source order.
@@ -585,7 +607,7 @@ impl Workspace {
             match *item {
                 WorkspaceItemRef::Request(key) => {
                     let _ = self.requests.remove(key.into());
-                    self.request_ancestors.remove(&key);
+                    clear_request_ancestors(&mut self.request_ancestor_ranges, key);
                 }
                 WorkspaceItemRef::Folder(key) => {
                     if let Some(folder) = self.folders.remove(key.into()) {
@@ -597,36 +619,65 @@ impl Workspace {
     }
 
     fn rebuild_request_ancestors(&mut self) {
-        let mut ancestors = BTreeMap::new();
+        self.request_ancestor_ranges.fill(None);
+        self.request_ancestors_flat.clear();
+        let mut path = Vec::new();
         collect_request_ancestors(
             &self.folders,
             &self.root_items,
-            &mut ancestors,
-            &mut Vec::new(),
+            &mut self.request_ancestor_ranges,
+            &mut self.request_ancestors_flat,
+            &mut path,
         );
-        self.request_ancestors = ancestors;
     }
 }
 
 fn collect_request_ancestors(
     folders: &Arena<WorkspaceFolder>,
     items: &[WorkspaceItemRef],
-    output: &mut BTreeMap<RequestKey, Vec<FolderKey>>,
+    ranges: &mut Vec<Option<RequestAncestorRange>>,
+    flat: &mut Vec<FolderKey>,
     path: &mut Vec<FolderKey>,
 ) {
     for item in items {
         match *item {
             WorkspaceItemRef::Request(key) => {
-                output.insert(key, path.clone());
+                store_request_ancestors(ranges, flat, key, path);
             }
             WorkspaceItemRef::Folder(key) => {
                 if let Some(folder) = folders.get(key.into()) {
                     path.push(key);
-                    collect_request_ancestors(folders, &folder.children, output, path);
+                    collect_request_ancestors(folders, &folder.children, ranges, flat, path);
                     path.pop();
                 }
             }
         }
+    }
+}
+
+fn store_request_ancestors(
+    ranges: &mut Vec<Option<RequestAncestorRange>>,
+    flat: &mut Vec<FolderKey>,
+    key: RequestKey,
+    path: &[FolderKey],
+) {
+    let start = flat.len();
+    flat.extend_from_slice(path);
+    if ranges.len() <= key.slot() {
+        ranges.resize(key.slot() + 1, None);
+    }
+    if let Some(entry) = ranges.get_mut(key.slot()) {
+        *entry = Some(RequestAncestorRange {
+            generation: key.generation(),
+            start,
+            len: path.len(),
+        });
+    }
+}
+
+fn clear_request_ancestors(ranges: &mut [Option<RequestAncestorRange>], key: RequestKey) {
+    if let Some(entry) = ranges.get_mut(key.slot()) {
+        *entry = None;
     }
 }
 
@@ -670,12 +721,13 @@ fn index_items(
     items: Vec<CollectionItem>,
     requests: &mut Arena<HttpRequest>,
     folders: &mut Arena<WorkspaceFolder>,
-    request_ancestors: &mut BTreeMap<RequestKey, Vec<FolderKey>>,
-    ancestors: &[FolderKey],
+    ranges: &mut Vec<Option<RequestAncestorRange>>,
+    flat: &mut Vec<FolderKey>,
+    path: &mut Vec<FolderKey>,
 ) -> Vec<WorkspaceItemRef> {
     items
         .into_iter()
-        .map(|item| index_item(item, requests, folders, request_ancestors, ancestors))
+        .map(|item| index_item(item, requests, folders, ranges, flat, path))
         .collect()
 }
 
@@ -683,13 +735,14 @@ fn index_item(
     item: CollectionItem,
     requests: &mut Arena<HttpRequest>,
     folders: &mut Arena<WorkspaceFolder>,
-    request_ancestors: &mut BTreeMap<RequestKey, Vec<FolderKey>>,
-    ancestors: &[FolderKey],
+    ranges: &mut Vec<Option<RequestAncestorRange>>,
+    flat: &mut Vec<FolderKey>,
+    path: &mut Vec<FolderKey>,
 ) -> WorkspaceItemRef {
     match item {
         CollectionItem::HttpRequest(request) => {
             let key = RequestKey::from(requests.insert(*request));
-            request_ancestors.insert(key, ancestors.to_vec());
+            store_request_ancestors(ranges, flat, key, path);
             WorkspaceItemRef::Request(key)
         }
         CollectionItem::Folder(folder) => {
@@ -699,15 +752,9 @@ fn index_item(
                 children: Vec::new(),
             });
             let key = FolderKey::from(arena_key);
-            let mut child_ancestors = ancestors.to_vec();
-            child_ancestors.push(key);
-            let children = index_items(
-                folder.items,
-                requests,
-                folders,
-                request_ancestors,
-                &child_ancestors,
-            );
+            path.push(key);
+            let children = index_items(folder.items, requests, folders, ranges, flat, path);
+            path.pop();
             if let Some(indexed_folder) = folders.get_mut(arena_key) {
                 indexed_folder.key = key;
                 indexed_folder.children = children;
@@ -824,11 +871,16 @@ mod tests {
         assert_eq!(request_x_key.slot(), request_y_key.slot());
         assert_ne!(request_x_key.generation(), request_y_key.generation());
         assert!(workspace.request(request_x_key).is_none());
+        assert_eq!(workspace.request_ancestor_folders(request_x_key), None);
         assert_eq!(
             workspace
                 .request(request_y_key)
                 .and_then(|req| req.metadata.name.as_deref()),
             Some("Request Y")
+        );
+        assert_eq!(
+            workspace.request_ancestor_folders(request_y_key),
+            Some([].as_slice())
         );
         assert_eq!(
             workspace.root_items(),
@@ -872,7 +924,52 @@ mod tests {
         assert!(ws.rename_folder(child, "Renamed".to_owned()).is_ok());
         assert!(ws.remove_folder(folder).is_ok());
         assert!(ws.request(req).is_none());
+        assert_eq!(ws.request_ancestor_folders(req), None);
         assert_eq!((ws.folder_count(), ws.request_count()), (0, 0));
+    }
+
+    #[test]
+    fn deep_ancestors_and_slot_reuse_preserve_order_and_generations() {
+        let mut workspace = Workspace::from_collection(Collection {
+            items: vec![CollectionItem::Folder(Folder {
+                metadata: meta("Outer"),
+                items: vec![CollectionItem::Folder(Folder {
+                    metadata: meta("Inner"),
+                    items: vec![request("Nested")],
+                })],
+            })],
+            ..Collection::default()
+        });
+        let outer = first_folder(workspace.root_items());
+        let inner = outer
+            .and_then(|key| workspace.folder(key))
+            .and_then(|folder| first_folder(&folder.children));
+        let nested = inner
+            .and_then(|key| workspace.folder(key))
+            .and_then(|folder| first_request(&folder.children));
+        if let (Some(outer), Some(inner), Some(nested)) = (outer, inner, nested) {
+            assert_eq!(
+                workspace.request_ancestor_folders(nested),
+                Some([outer, inner].as_slice())
+            );
+            assert!(workspace.remove_request(nested).is_some());
+            assert_eq!(workspace.request_ancestor_folders(nested), None);
+            let replacement = workspace.insert_request(
+                WorkspaceParent::Folder(outer),
+                0,
+                http_request("Replacement"),
+            );
+            if let Ok(replacement) = replacement {
+                assert_eq!(
+                    workspace.request_ancestor_folders(replacement),
+                    Some([outer].as_slice())
+                );
+            } else {
+                assert_eq!(workspace.request_count(), 0);
+            }
+        } else {
+            assert_eq!(workspace.folder_count(), 2);
+        }
     }
 
     #[test]

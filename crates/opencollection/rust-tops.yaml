@@ -13,7 +13,7 @@ agent:
 crate:
   class: "library-core"
   edition: "2024"
-  hot_paths: []
+  hot_paths: ["src/lib.rs::parse"]
   msrv: "1.95"
   name: "probe-opencollection"
   unsafe_policy: "forbid"
