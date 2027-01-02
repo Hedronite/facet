@@ -13,7 +13,7 @@
 
 <p align="center">
   <a href="https://github.com/Hedronite/facet/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Hedronite/facet/ci.yml?branch=main&style=flat&colorA=1A1A1A&colorB=C9A227&label=ci" alt="CI"></a>
-  <a href="https://github.com/Hedronite/facet/releases/tag/v0.8.0"><img src="https://img.shields.io/badge/Facet-v0.8.0-C9A227?style=flat&colorA=1A1A1A" alt="Facet v0.8.0"></a>
+  <a href="https://github.com/Hedronite/facet/releases/tag/v0.10.0"><img src="https://img.shields.io/badge/Facet-v0.10.0-C9A227?style=flat&colorA=1A1A1A" alt="Facet v0.10.0"></a>
   <a href="https://crates.io/crates/facet-lattice"><img src="https://img.shields.io/crates/v/facet-lattice?style=flat&colorA=1A1A1A&colorB=C9A227" alt="facet-lattice on crates.io"></a>
   <a href="https://rustup.rs"><img src="https://img.shields.io/badge/Rust-1.95-F46623?style=flat&colorA=1A1A1A&logo=rust&logoColor=white" alt="Rust 1.95"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-C9A227?style=flat&colorA=1A1A1A" alt="License"></a>
@@ -45,7 +45,7 @@ Coding agents should use the bundled skill and the CLI ([Agent use](#agent-use))
 
 Collections stay YAML; Git stays the sync layer. No account or hosted control plane. The `facet` binary coexists with `probe` on `PATH`.
 
-**0.8.0** · OpenCollection YAML · Ratatui TUI · SQLite run history
+**0.10.0** · OpenCollection YAML · Ratatui TUI · SQLite run history
 
 ## Quick start
 
@@ -70,10 +70,10 @@ The Cargo package is **`facet-lattice`** (not `lattice` — that name on crates.
 
 The CLI is **not** `cargo install facet`. The Cargo package is `facet-cli`; the binary is `facet`.
 
-**v0.8.0 tag** (primary, Rust required):
+**v0.10.0 tag** (primary, Rust required):
 
 ```bash
-cargo install --git https://github.com/Hedronite/facet --tag v0.8.0 --locked --bin facet facet-cli
+cargo install --git https://github.com/Hedronite/facet --tag v0.10.0 --locked --bin facet facet-cli
 ```
 
 **From main** (secondary): `cargo install --git https://github.com/Hedronite/facet --locked --bin facet facet-cli`, or clone and `cargo build --release -p probe-cli -p facet-cli`. See [docs/install.md](docs/install.md).

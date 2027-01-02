@@ -6,6 +6,21 @@ separate version axes and do not move with this release.
 
 ## [Unreleased]
 
+### Added
+
+- TUI bundled-collection run recording.
+- Shared `facet-record` `{{githubToken}}` helper wired to the TUI and CLI with a fail-closed host check, transport lock, `FACET_NO_SUBPROCESS` guard, and zeroized redaction.
+- End-to-end binary acceptance suites and property-test suites across workspace crates.
+- Declared `crate.hot_paths` under cargo-tops 0.16.0 / Protocol 2.3.0.
+
+### Changed
+
+- All 10 workspace crates enforced at Rust-TOPS `enforce: "hard"` (`0` baselines, `0` exemptions, `0` workspace clippy warnings).
+- Measured performance optimizations: zero `Value::clone()` in OpenCollection parsing, flat parent-indexed Workspace ancestors, and zeroize-clean single-pass Redactor scanning.
+- Added `#[non_exhaustive]` and typed domain enums across core/http/lattice/importer crates.
+- Refreshed cargo-deny audit and yanked lockfile updates (`0` yanked warnings).
+- Updated README, docs/FACET.md, docs/install.md, and docs/custody-upgrade-runbook.md (fail-fast attestation verification and exact-archive checksum checks).
+
 ## [0.10.0] - 2026-11-30
 
 Changes since v0.9.0. `facet-lattice` stays 0.5.9.

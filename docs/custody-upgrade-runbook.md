@@ -14,15 +14,18 @@ Use this to upgrade a `facet` binary installed under a root-owned prefix (`<pref
 ## Verify the release
 
 ```bash
-V=<version>                                          # e.g. 0.8.0
+V=<version>                                          # e.g. 0.10.0
+archive=facet-cli-$V-macos-arm64.tar.gz              # macOS arm64 custody host; Linux: facet-cli-$V-linux-x64.tar.gz
 T=$(gh api repos/Hedronite/facet/commits/v$V --jq .sha)  # the commit the tag points at
-for f in facet-cli-$V-macos-arm64.tar.gz SHA256SUMS; do
-  gh attestation verify $f --repo Hedronite/facet \
+for f in "$archive" SHA256SUMS; do
+  gh attestation verify "$f" --repo Hedronite/facet \
     --signer-workflow Hedronite/facet/.github/workflows/release.yml \
-    --source-ref refs/tags/v$V --source-digest $T
+    --source-ref refs/tags/v$V --source-digest $T || exit 1
 done
-shasum -a 256 -c SHA256SUMS --ignore-missing         # the archive matches the attested digest list
+grep -F "  $archive" SHA256SUMS | shasum -a 256 -c  # exact archive line; prints OK or fails
 ```
+
+The block names `facet-cli-$V-macos-arm64.tar.gz` because this custody procedure targets a macOS arm64 custody host. To verify the same release on Linux, use `facet-cli-$V-linux-x64.tar.gz` as the archive and `sha256sum -c` in place of `shasum -a 256 -c`.
 
 `--repo` alone accepts an attestation from any workflow in the repo, built from any ref. The three pins tie it to `release.yml`, the `v<version>` tag and that tag's commit, so an archive built from a branch or another workflow fails here.
 
