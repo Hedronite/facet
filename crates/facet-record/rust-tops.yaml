@@ -192,6 +192,11 @@ layers:
     scope: "workspace"
     tier: 5
   -
+    enabled: false
+    id: "complexity"
+    scope: "lib"
+    tier: 0
+  -
     enabled: true
     id: "laws"
     scope: "workspace"
@@ -207,5 +212,5 @@ performance:
 protocol:
   adopted: "2026-09-24"
   id: "rust-tops"
-  spec_uri: "./PROTOCOL.md"
-  version: "2.1.0"
+  spec_uri: "https://github.com/Hedronite/rust-tops/blob/v0.16.0/PROTOCOL.md"
+  version: "2.3.0"

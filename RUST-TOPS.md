@@ -7,13 +7,13 @@ This repository adopts the Rust-TOPS protocol from
 
 | Item | Value |
 | --- | --- |
-| Protocol version | `2.1.0` |
-| Spec | <https://github.com/Hedronite/rust-tops/blob/v0.14.0/PROTOCOL.md> |
-| cargo-tops | 0.14.0 (`cargo install cargo-tops --version 0.14.0 --locked`) |
+| Protocol version | `2.3.0` |
+| Spec | <https://github.com/Hedronite/rust-tops/blob/v0.16.0/PROTOCOL.md> |
+| cargo-tops | 0.16.0 (`cargo install cargo-tops --version 0.16.0 --locked`) |
 | Workspace enforcement | **10/10 crates at `enforce: "hard"`** |
 | Baseline files | **0** (`crates/*/rust-tops-baseline.json` deleted) |
 | Exemptions in force | **0** (`exemptions: []` on all 10 crates) |
-| Workspace clippy gate | `cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D warnings` enforced by `cargo-tops v0.14.0` / Protocol `2.1.0` |
+| Workspace clippy gate | `cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D warnings` enforced by `cargo-tops v0.16.0` / Protocol `2.3.0` |
 
 ## Crates and thresholds
 
@@ -54,9 +54,10 @@ cargo tops gate --max-tier 1 --base origin/main --path <crate>
 cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
 
-Under Protocol `2.1.0`, `cargo-tops` computes CRAP natively via `syn` (no external
-`cargo-crap` binary). The workspace clippy command above is enforced by
-`cargo-tops v0.14.0` / Protocol `2.1.0`.
+Under Protocol `2.3.0`, `cargo-tops` computes CRAP natively via `syn` (no external
+`cargo-crap` binary) and supports the opt-in tier-0 `complexity` layer
+(`enabled: false` in all 10 crates). The workspace clippy command above is
+enforced by `cargo-tops v0.16.0` / Protocol `2.3.0`.
 
 ## Baseline v2 ledger
 

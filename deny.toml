@@ -4,7 +4,7 @@
 # (probe-desktop and its gpui-only unmaintained crates were retired in Phase F.)
 [advisories]
 ignore = [
-  # Review by 2027-01-31. No patched release exists (RUSTSEC-2024-0449).
+  # Review by 2027-07-31. No patched release exists (RUSTSEC-2024-0449).
   # `cargo tree -i unsafe-libyaml`:
   #   unsafe-libyaml v0.2.11
   #   ├── serde_yaml v0.9.34+deprecated
@@ -14,20 +14,21 @@ ignore = [
   #       ├── facet-record
   #       ├── probe-opencollection
   #       └── probe-yaak
-  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is an archived c2rust port of libyaml with no patched release. serde_yaml 0.9.34 (facet-cli, hedron-core) and serde_yaml_ng 0.10.0 (facet-record, probe-opencollection, probe-yaak) both still depend on it. Replacing the OpenCollection YAML stack and the git pin with a safe parser is not a small, behavior-preserving change. Review by 2027-01-31." },
+  { id = "RUSTSEC-2024-0449", reason = "unsafe-libyaml is an archived c2rust port of libyaml with no patched release. serde_yaml 0.9.34 (facet-cli, hedron-core git pin f6806fe21cb95b8b663f6bfef4e434d85bbb5c30) and serde_yaml_ng 0.10.0 (latest; facet-record, probe-opencollection, probe-yaak) both still depend on it. Replacing the OpenCollection YAML stack and the git pin with a safe parser is not a small, behavior-preserving change. Review by 2027-07-31." },
 
-  # Review by 2027-01-31. Folded into zbus 6; no standalone upgrade (RUSTSEC-2026-0370/0371/0372).
+  # Review by 2027-07-31. Folded into zbus 6; no standalone upgrade (RUSTSEC-2026-0370/0371/0372).
   # `cargo tree -i zvariant` / `zvariant_derive` / `zbus_names` all end at:
-  #   zbus v5.19.0
+  #   zbus v5.19.3
   #   ├── secret-service v5.2.0
   #   │   └── zbus-secret-service-keyring-store v1.0.1
   #   │       └── keyring v4.2.0
-  #   │           └── facet-lattice
+  #   │           └── facet-lattice v0.5.9
   #   └── zbus-secret-service-keyring-store v1.0.1 (*)
-  #   zbus_macros v5.19.0 → zbus v5.19.0 (*)
-  { id = "RUSTSEC-2026-0370", reason = "zvariant was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0 (and zbus_macros). keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
-  { id = "RUSTSEC-2026-0371", reason = "zbus_names was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 / zbus 5.19.0 (and zbus_macros). keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
-  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive was merged into zbus 6 and has no patched standalone release. It is only used by zvariant 5.14.0, which arrives via keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> zbus 5.19.0. keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-01-31." },
+  #   zvariant v5.15.2 → zbus v5.19.3; zbus_names v4.3.5 → zbus v5.19.3 / zbus_macros v5.19.3
+  #   zvariant_derive v5.15.1 → zvariant v5.15.2; zbus_macros v5.19.3 → zbus v5.19.3 (*)
+  { id = "RUSTSEC-2026-0370", reason = "zvariant was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 -> zbus 5.19.3 (and zbus_macros 5.19.3); zvariant is 5.15.2. keyring stable is 4.2.0 (5.0.0-beta.1 is pre-release only); keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-07-31." },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names was merged into zbus 6 and has no patched standalone release. The only path is keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 -> zbus 5.19.3 (and zbus_macros 5.19.3); zbus_names is 4.3.5. keyring stable is 4.2.0 (5.0.0-beta.1 is pre-release only); keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-07-31." },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive was merged into zbus 6 and has no patched standalone release. It is only used by zvariant 5.15.2, which arrives via keyring 4.2.0 -> zbus-secret-service-keyring-store 1.0.1 -> secret-service 5.2.0 -> zbus 5.19.3 (zbus_macros 5.19.3). keyring stable is 4.2.0 (5.0.0-beta.1 is pre-release only); keyring 4.2.0 and secret-service 5.2.0 still require zbus 5. Review by 2027-07-31." },
 ]
 
 [licenses]

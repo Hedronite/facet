@@ -488,6 +488,34 @@ def clippy-run [root: string, targets: list, warn: list] {
 
 # No `--base`, or `--audit`: the whole tree, every catalog lint, every judgment
 # rule. `--base <ref>` is writer mode: only what changed against `<ref>`.
+# Structured asymptotic complexity findings + rewrite hints when `cargo-tops` is
+# on PATH and `rust-tops.yaml` exists; `[]` otherwise so offline/unadopted trees
+# degrade cleanly without failing style checks.
+def complexity-findings [root: string] {
+  if not (have cargo-tops) { return [] }
+  if not (($root | path join "rust-tops.yaml") | path exists) { return [] }
+  let r = (^cargo-tops complexity --path $root --json | complete)
+  if $r.exit_code != 0 { return [] }
+  let doc = (try { $r.stdout | from json } catch { null })
+  if $doc == null { return [] }
+  $doc.functions? | default [] | each {|fn|
+    let file = ($fn.file? | default "")
+    let name = ($fn.name? | default "")
+    $fn.findings? | default [] | each {|f|
+      {
+        file: $file
+        name: $name
+        line: ($f.line? | default 0)
+        kind: ($f.kind? | default "")
+        confidence: ($f.confidence? | default "")
+        order: ($f.order? | default "")
+        message: ($f.message? | default "")
+        hint: ($f.hint? | default "")
+      }
+    }
+  } | flatten | sort-by file line kind name
+}
+
 def "main check" [--path: string = ".", --base: string, --committed-only, --audit] {
   let required = (required-nu $path)
   let found = (version | get version)
@@ -552,6 +580,7 @@ def "main check" [--path: string = ".", --base: string, --committed-only, --audi
     }
   }
   mut findings = ($from_lints ++ $from_probes | uniq-by file line col rule | sort-by file line col rule)
+  mut complexity = (complexity-findings $root)
 
   mut asked = $judgment
   # Every other hit counts by the line it starts on: a whole item is its span.
@@ -564,6 +593,7 @@ def "main check" [--path: string = ".", --base: string, --committed-only, --audi
       return (fail $command ($changed.error | str replace --all $root "."))
     }
     $findings = ($findings | where {|f| in-ranges $f $changed.ranges })
+    $complexity = ($complexity | where {|f| in-ranges ($f | upsert end $f.line) $changed.ranges })
     # A hit on a test-free lint stays only if a build without tests has it too.
     $findings = ($findings | where {|f| not ($f.rule in $free and (is-test-path $f.file)) })
     if ($findings | any {|f| $f.rule in $free }) {
@@ -585,6 +615,7 @@ def "main check" [--path: string = ".", --base: string, --committed-only, --audi
       base: (if $writer { $base } else { null })
       findings: $findings
       judgment: $asked
+      complexity: $complexity
     }
   } | to json
 }
