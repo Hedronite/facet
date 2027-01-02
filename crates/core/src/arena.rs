@@ -108,7 +108,9 @@ impl<T> Arena<T> {
     }
 }
 
+/// Field order keeps the generation and value tag in the same cache line.
 #[derive(Clone, Debug, PartialEq)]
+#[repr(C)]
 struct ArenaSlot<T> {
     generation: u64,
     value: Option<T>,

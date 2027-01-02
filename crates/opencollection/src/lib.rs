@@ -111,8 +111,7 @@ impl StdError for ParseError {
 /// declare OpenCollection `1.0.0`, or the projected models fail validation.
 pub fn parse(source: &str) -> Result<ParsedCollection, ParseError> {
     let document: Value = serde_yaml_ng::from_str(source).map_err(ParseError::new)?;
-    let wire: CollectionDocument =
-        serde_yaml_ng::from_value(document.clone()).map_err(ParseError::new)?;
+    let wire = CollectionDocument::deserialize(&document).map_err(ParseError::new)?;
     if wire.opencollection != "1.0.0" {
         return Err(ParseError::new(
             <serde_yaml_ng::Error as serde::de::Error>::custom(format!(
@@ -685,7 +684,7 @@ fn project_request_body(value: Value) -> Result<Option<RequestBody>, serde_yaml_
 }
 
 fn project_body(value: Value) -> Result<Option<Body>, serde_yaml_ng::Error> {
-    let kind: BodyKindDocument = serde_yaml_ng::from_value(value.clone())?;
+    let kind = BodyKindDocument::deserialize(&value)?;
 
     match kind.body_type.as_str() {
         "json" | "text" | "xml" | "sparql" => {
@@ -818,7 +817,7 @@ fn project_items(items: Vec<Value>) -> Result<Vec<CollectionItem>, serde_yaml_ng
 }
 
 fn project_item(value: Value) -> Result<Option<CollectionItem>, serde_yaml_ng::Error> {
-    let kind: ItemKindDocument = serde_yaml_ng::from_value(value.clone())?;
+    let kind = ItemKindDocument::deserialize(&value)?;
 
     match kind.info.item_type.as_deref() {
         Some("folder") => project_folder_item(value).map(Some),

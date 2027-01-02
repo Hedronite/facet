@@ -13,7 +13,7 @@ agent:
 crate:
   class: "library-core"
   edition: "2024"
-  hot_paths: []
+  hot_paths: ["crate::redact::Redactor::text", "crate::redact::Redactor::bytes"]
   msrv: "1.95"
   name: "facet-record"
   unsafe_policy: "forbid"
