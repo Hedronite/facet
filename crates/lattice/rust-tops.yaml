@@ -29,7 +29,7 @@ density:
     - "no trait or builder with a single impl"
     - "unwrap only for programmer-invariant bugs"
     - "tests may be table-driven; production may not be copy-pasted"
-enforce: "ratchet"
+enforce: "hard"
 exemptions: []
 gates:
   coverage:

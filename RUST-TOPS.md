@@ -10,66 +10,66 @@ This repository adopts the Rust-TOPS protocol from
 | Protocol version | `2.1.0` |
 | Spec | <https://github.com/Hedronite/rust-tops/blob/v0.14.0/PROTOCOL.md> |
 | cargo-tops | 0.14.0 (`cargo install cargo-tops --version 0.14.0 --locked`) |
+| Workspace enforcement | **10/10 crates at `enforce: "hard"`** |
+| Baseline files | **0** (`crates/*/rust-tops-baseline.json` deleted) |
+| Exemptions in force | **0** (`exemptions: []` on all 10 crates) |
+| Workspace clippy gate | `cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D warnings` enforced by `cargo-tops v0.14.0` / Protocol `2.1.0` |
 
 ## Crates and thresholds
 
 One row per `rust-tops.yaml`. The numbers are that file's `gates`.
 
-| Crate | Class | Instance | Line % | Region % | Per-file line % | CRAP threshold | Baseline entries |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `facet-cli` | `binary-cli` | `crates/facet/rust-tops.yaml` | 80 | 75 | 90 | 8 | ratchet (non-empty) |
-| `facet-lattice` | `library-core` | `crates/lattice/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
-| `facet-record` | `library-core` | `crates/facet-record/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
-| `facet-tui` | `binary-cli` | `crates/facet-tui/rust-tops.yaml` | 80 | 75 | 90 | 8 | ratchet (non-empty) |
-| `probe-cli` | `binary-cli` | `crates/cli/rust-tops.yaml` | 80 | 75 | 90 | 8 | ratchet (non-empty) |
-| `probe-core` | `library-core` | `crates/core/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
-| `probe-http` | `library-core` | `crates/http/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
-| `probe-opencollection` | `library-core` | `crates/opencollection/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
-| `probe-postman` | `library-core` | `crates/postman/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
-| `probe-yaak` | `library-core` | `crates/yaak/rust-tops.yaml` | 95 | 90 | 90 | 6 | 0 (empty, zero debt) |
+| Crate | Class | Instance | Line % | Region % | Per-file line % | CRAP threshold | Enforcement | Baseline entries |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `facet-cli` | `binary-cli` | `crates/facet/rust-tops.yaml` | 80 | 75 | 90 | 8 | hard | 0 (file deleted) |
+| `facet-lattice` | `library-core` | `crates/lattice/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+| `facet-record` | `library-core` | `crates/facet-record/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+| `facet-tui` | `binary-cli` | `crates/facet-tui/rust-tops.yaml` | 80 | 75 | 90 | 8 | hard | 0 (file deleted) |
+| `probe-cli` | `binary-cli` | `crates/cli/rust-tops.yaml` | 80 | 75 | 90 | 8 | hard | 0 (file deleted) |
+| `probe-core` | `library-core` | `crates/core/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+| `probe-http` | `library-core` | `crates/http/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+| `probe-opencollection` | `library-core` | `crates/opencollection/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+| `probe-postman` | `library-core` | `crates/postman/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+| `probe-yaak` | `library-core` | `crates/yaak/rust-tops.yaml` | 95 | 90 | 90 | 6 | hard | 0 (file deleted) |
+
+## Test-suite coverage by class
+
+- **7 `library-core` crates** (`probe-core`, `probe-http`, `facet-record`,
+  `facet-lattice`, `probe-opencollection`, `probe-postman`, `probe-yaak`):
+  real `proptest` `property_*` suites with `cases_ci: 256`.
+- **3 `binary-cli` crates** (`facet-cli`, `facet-tui`, `probe-cli`):
+  end-to-end `acceptance_*` binary suites.
+
+All 10 workspace crates are at literal zero debt: `0` CRAP functions above
+threshold, coverage above floors across crate and per-file metrics, `0` `src/`
+and `tests/` lints, `0` suppressions, `exemptions: []`, and `0` baseline
+entries under `enforce: "hard"`.
 
 ## Run the gate locally
 
 ```sh
 cargo tops migrate --check --path <crate>
 cargo tops check --path <crate>
-cargo tops baseline --check --path <crate>
-cargo tops gate --max-tier 1 --path <crate>
+cargo tops gate --max-tier 1 --base origin/main --path <crate>
+cargo +1.99.1 clippy --workspace --all-targets --all-features --locked -- -D warnings
 ```
 
 Under Protocol `2.1.0`, `cargo-tops` computes CRAP natively via `syn` (no external
-`cargo-crap` binary).
-
-All seven `library-core` crates (`probe-core`, `probe-http`, `facet-record`,
-`facet-lattice`, `probe-opencollection`, `probe-postman`, and `probe-yaak`) are
-at literal zero debt: `0` CRAP functions above threshold, coverage above floors
-across crate and per-file metrics, `0` `src/` and `tests/` lints, `0`
-suppressions, `exemptions: []`, and real `proptest` `property_*` suites
-(`cases_ci: 256`). They retain `enforce: ratchet` with empty v2 baselines until
-all workspace members reach zero clippy warnings under `cargo-tops 0.14.0`, at
-which point the workspace flips atomically to `enforce: hard`.
+`cargo-crap` binary). The workspace clippy command above is enforced by
+`cargo-tops v0.14.0` / Protocol `2.1.0`.
 
 ## Baseline v2 ledger
 
-Baseline: `crates/<member>/rust-tops-baseline.json`
-
-To refresh after an improvement (never to mask a regression), run the gate and
-then `cargo tops baseline --init --path <crate>` (or `cargo tops baseline --path <crate>`).
+There are **no baseline files** in the workspace: all 10
+`crates/*/rust-tops-baseline.json` files were deleted when every crate reached
+literal zero debt and `enforce: "hard"`. Hard mode does not accept baseline
+debt entries; regressions fail the gate directly.
 
 ## Exemptions in force
 
-Copy each `exemptions` entry of each `rust-tops.yaml` here. No `H-19`
-(`zeroize_confidential_buffers`) exemptions are in force.
-
-The seven zero-debt library-core crates (`probe-core`, `probe-http`,
-`facet-record`, `facet-lattice`, `probe-opencollection`, `probe-postman`, and
-`probe-yaak`) have `exemptions: []`. Exemptions remain only on the three
-`binary-cli` crates (`facet-cli`, `facet-tui`, and `probe-cli`):
-
-| Crates | Path | Layer | Reason | Owner | Expires |
-| --- | --- | --- | --- | --- | --- |
-| `facet-cli`, `facet-tui`, `probe-cli` | `**` | `property` | No test with a `property` name segment yet | `hedronite-team` | `2027-03-08` |
-| `facet-cli`, `facet-tui`, `probe-cli` | `**` | `acceptance` | No test with an `acceptance` name segment yet | `hedronite-team` | `2027-03-08` |
+**Zero exemptions are in force.** Every `crates/*/rust-tops.yaml` declares
+`exemptions: []`; no `H-19` (`zeroize_confidential_buffers`) or other
+exemption rows exist.
 
 ## Known deviations
 
@@ -80,11 +80,11 @@ The seven zero-debt library-core crates (`probe-core`, `probe-http`,
 
 ## Why each class
 
-- `facet-cli`: given with --class.
+- `facet-cli`: given with `--class` (`binary-cli`).
 - `facet-lattice`: it is a library and no other rule holds.
 - `facet-record`: it is a library and no other rule holds.
-- `facet-tui`: given with --class.
-- `probe-cli`: given with --class.
+- `facet-tui`: given with `--class` (`binary-cli`).
+- `probe-cli`: given with `--class` (`binary-cli`).
 - `probe-core`: it is a library and no other rule holds.
 - `probe-http`: it is a library and no other rule holds.
 - `probe-opencollection`: it is a library and no other rule holds.
